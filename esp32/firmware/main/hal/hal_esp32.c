@@ -1,0 +1,294 @@
+/**
+ * @file hal_esp32.c
+ * @brief `esp32/shared/hal/hal.h` 的 ESP32-S3 实现 —— 共享 UI 与真硬件之间唯一的门。
+ *
+ * 这一层刻意保持薄：像素上屏交给 `bsp_display.c`（ILI9341 SPI），触摸交给
+ * `bsp_touch.c`（FT6336G I2C），时间交给 `esp_timer`，日志转给 `ESP_LOGx`。
+ * 它只负责**把 HAL 的语义翻译成平台语义**，不掺业务。
+ *
+ * 两个容易搞错的语义，这里必须做对：
+ *   1. `hal_display_flush()` 是**同步**的：返回前像素必须已经交给面板
+ *      （共享 UI 紧接着就 `lv_display_flush_ready()` 复用缓冲）。
+ *   2. 指针坐标是**面板坐标**（320x240 横屏），raw→屏幕的旋转/镜像在这里做完，
+ *      共享 UI 拿到的永远是已经映射好的坐标。
+ */
+
+#include "hal/hal.h"
+
+#include <stdarg.h>
+#include <string.h>
+
+#include "bsp/bsp_display.h"
+#include "bsp/bsp_touch.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "hal/hal_esp32.h"
+
+static const char *TAG = "hal";
+
+/** 触摸轮询最小间隔：LVGL 的 indev 周期通常 30ms，限制到 8ms 足够且不打爆 I2C。 */
+#define TOUCH_MIN_INTERVAL_US (8 * 1000)
+
+static struct {
+    bool inited;
+    int64_t boot_us;          /**< 上电时刻（用于 uptime） */
+    int64_t unix_base_ms;     /**< 校准时刻的 Unix ms；0 = 未校准 */
+    int64_t base_uptime_ms;   /**< 校准时对应的 uptime，用于算差值 */
+    bool touch_ready;
+    bool touch_debug;
+    bool last_pressed;
+    int16_t last_x;
+    int16_t last_y;
+    int64_t last_touch_poll_us;
+} s_hal;
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 生命周期
+ *──────────────────────────────────────────────────────────────────────────*/
+
+const char *hal_platform_name(void) {
+    return "esp32s3";
+}
+
+int hal_init(void) {
+    if (s_hal.inited) {
+        return 0;
+    }
+    memset(&s_hal, 0, sizeof(s_hal));
+    s_hal.boot_us = esp_timer_get_time();
+    s_hal.last_x = HAL_DISPLAY_WIDTH / 2;
+    s_hal.last_y = HAL_DISPLAY_HEIGHT / 2;
+
+    esp_err_t err = bsp_display_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "面板初始化失败：%s", esp_err_to_name(err));
+        return -1;
+    }
+
+    /* 触摸失败不阻断启动：界面能显示、能看状态，只是点不动。
+     * 上板 bring-up 时这个区分很重要 —— 否则会误以为是固件整个挂了。 */
+    s_hal.touch_ready = (bsp_touch_init() == ESP_OK);
+    if (!s_hal.touch_ready) {
+        ESP_LOGW(TAG, "触摸不可用：界面仍会显示，但所有触摸交互失效");
+    }
+
+    s_hal.inited = true;
+    ESP_LOGI(TAG, "HAL 就绪：%s %dx%d，触摸=%s，时间=%s",
+             hal_platform_name(), HAL_DISPLAY_WIDTH, HAL_DISPLAY_HEIGHT,
+             s_hal.touch_ready ? "OK" : "FAIL",
+             s_hal.unix_base_ms != 0 ? "已校准" : "未校准");
+    return 0;
+}
+
+void hal_shutdown(void) {
+    if (!s_hal.inited) {
+        return;
+    }
+    bsp_display_backlight(false);
+    s_hal.inited = false;
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 显示
+ *──────────────────────────────────────────────────────────────────────────*/
+
+void hal_display_flush(const hal_rect_t *area, const uint16_t *pixels) {
+    if (area == NULL || pixels == NULL || area->w <= 0 || area->h <= 0) {
+        return;
+    }
+    /* bsp_display_flush 用的是**闭区间**（含两端），HAL 契约是半开区间，这里换算。 */
+    bsp_display_flush(area->x, area->y,
+                      area->x + area->w - 1, area->y + area->h - 1,
+                      pixels);
+}
+
+void hal_display_backlight(bool on) {
+    bsp_display_backlight(on);
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 时间
+ *──────────────────────────────────────────────────────────────────────────*/
+
+uint32_t hal_ticks_ms(void) {
+    return (uint32_t)((esp_timer_get_time() - s_hal.boot_us) / 1000);
+}
+
+void hal_delay_ms(uint32_t ms) {
+    if (ms == 0) {
+        taskYIELD();
+        return;
+    }
+    vTaskDelay(pdMS_TO_TICKS(ms));
+}
+
+void hal_esp32_set_unix_ms(int64_t unix_ms) {
+    s_hal.unix_base_ms = unix_ms;
+    s_hal.base_uptime_ms = (esp_timer_get_time() - s_hal.boot_us) / 1000;
+    ESP_LOGI(TAG, "时间已校准：unix_ms=%lld", (long long)unix_ms);
+}
+
+bool hal_esp32_time_valid(void) {
+    return s_hal.unix_base_ms != 0;
+}
+
+int64_t hal_time_unix_ms(void) {
+    if (s_hal.unix_base_ms == 0) {
+        return 0;
+    }
+    const int64_t uptime_ms = (esp_timer_get_time() - s_hal.boot_us) / 1000;
+    return s_hal.unix_base_ms + (uptime_ms - s_hal.base_uptime_ms);
+}
+
+bool hal_time_local(hal_datetime_t *out) {
+    if (out == NULL || s_hal.unix_base_ms == 0) {
+        return false;
+    }
+    const int64_t unix_ms = hal_time_unix_ms();
+    if (unix_ms <= 0) {
+        return false;
+    }
+
+    /*
+     * 不引入 newlib 的 time/localtime：它要拖进时区数据库，且我们只需要
+     * 「本地墙上时间」这一点点东西。M2 会把时区偏移做成可配置项（默认 +8）。
+     * 目前按固定东八区换算，够 UI 显示时钟用。
+     */
+    const int64_t tz_offset_s = 8 * 3600;
+    int64_t secs = unix_ms / 1000 + tz_offset_s;
+    if (secs < 0) {
+        secs = 0;
+    }
+
+    const int64_t days = secs / 86400;
+    int64_t rem = secs % 86400;
+    out->hour = (uint8_t)(rem / 3600);
+    rem %= 3600;
+    out->minute = (uint8_t)(rem / 60);
+    out->second = (uint8_t)(rem % 60);
+
+    /* 1970-01-01 是周四(4)。用"民用历法"的逐年/逐月扣减换算，避免时区库依赖。 */
+    int32_t year = 1970;
+    int64_t days_left = days;
+    for (;;) {
+        const bool leap = ((year % 4 == 0) && (year % 100 != 0)) || (year % 400 == 0);
+        const int32_t year_days = leap ? 366 : 365;
+        if (days_left < year_days) {
+            break;
+        }
+        days_left -= year_days;
+        year++;
+    }
+    const bool leap = ((year % 4 == 0) && (year % 100 != 0)) || (year % 400 == 0);
+    static const uint8_t month_days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int32_t month = 0;
+    for (;;) {
+        int32_t d = month_days[month];
+        if (month == 1 && leap) {
+            d = 29;
+        }
+        if (days_left < d) {
+            break;
+        }
+        days_left -= d;
+        month++;
+    }
+
+    out->year = (uint16_t)year;
+    out->month = (uint8_t)(month + 1);
+    out->day = (uint8_t)(days_left + 1);
+    /* 1970-01-01 周四；weekday 约定 0=周日 */
+    out->weekday = (uint8_t)((days + 4) % 7);
+    return true;
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 指针 / 触摸
+ *──────────────────────────────────────────────────────────────────────────*/
+
+void hal_esp32_set_touch_debug(bool on) {
+    s_hal.touch_debug = on;
+    ESP_LOGI(TAG, "触摸调试输出：%s", on ? "开" : "关");
+}
+
+bool hal_esp32_touch_debug(void) {
+    return s_hal.touch_debug;
+}
+
+bool hal_pointer_read(hal_pointer_t *out) {
+    if (out == NULL) {
+        return false;
+    }
+    out->pressed = false;
+    out->x = s_hal.last_x;
+    out->y = s_hal.last_y;
+
+    if (!s_hal.touch_ready) {
+        return false; /* 明确告诉共享层"没有输入设备" */
+    }
+
+    /* 限速：共享层可能被高频调用，别把 I2C 打满 */
+    const int64_t now_us = esp_timer_get_time();
+    if (now_us - s_hal.last_touch_poll_us < TOUCH_MIN_INTERVAL_US) {
+        out->pressed = s_hal.last_pressed;
+        return true;
+    }
+    s_hal.last_touch_poll_us = now_us;
+
+    bsp_touch_raw_t raw = {0};
+    if (bsp_touch_read_raw(&raw) != ESP_OK) {
+        /* I2C 瞬时失败按"没触碰"处理，不清空最后坐标 */
+        s_hal.last_pressed = false;
+        return true;
+    }
+
+    if (s_hal.touch_debug && raw.pressed != s_hal.last_pressed) {
+        bsp_touch_debug_dump(&raw);
+    }
+
+    if (raw.pressed) {
+        int16_t x = 0;
+        int16_t y = 0;
+        bsp_touch_apply_transform(raw.raw_x, raw.raw_y, bsp_touch_get_transform(), &x, &y);
+        s_hal.last_x = x;
+        s_hal.last_y = y;
+    }
+    s_hal.last_pressed = raw.pressed;
+
+    out->pressed = s_hal.last_pressed;
+    out->x = s_hal.last_x;
+    out->y = s_hal.last_y;
+    return true;
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 日志
+ *──────────────────────────────────────────────────────────────────────────*/
+
+void hal_log(hal_log_level_t level, const char *tag, const char *fmt, ...) {
+    esp_log_level_t esp_level = ESP_LOG_INFO;
+    switch (level) {
+        case HAL_LOG_DEBUG:
+            esp_level = ESP_LOG_DEBUG;
+            break;
+        case HAL_LOG_INFO:
+            esp_level = ESP_LOG_INFO;
+            break;
+        case HAL_LOG_WARN:
+            esp_level = ESP_LOG_WARN;
+            break;
+        case HAL_LOG_ERROR:
+            esp_level = ESP_LOG_ERROR;
+            break;
+        default:
+            esp_level = ESP_LOG_INFO;
+            break;
+    }
+
+    va_list args;
+    va_start(args, fmt);
+    esp_log_writev(esp_level, tag != NULL ? tag : "ui", fmt, args);
+    va_end(args);
+}
