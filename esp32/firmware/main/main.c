@@ -26,6 +26,7 @@
 #include "freertos/task.h"
 #include "hal/hal.h"
 #include "hal/hal_esp32.h"
+#include "net/net_link.h"
 #include "nvs_flash.h"
 #include "ui/ui_app.h"
 
@@ -95,14 +96,72 @@ static void lvgl_task(void *arg) {
     TickType_t last_wake = xTaskGetTickCount();
     uint32_t ticks = 0;
 
+    net_link_state_t last_state = NET_LINK_IDLE;
+
     for (;;) {
         ui_app_tick();
+
+        /* 每 15 拍（≈450ms）把网络状态投影到 UI：
+         * 气泡显示链路进度，状态环颜色跟着状态走。这是 M2 唯一可见的产出。 */
+        if ((ticks % 15) == 0) {
+            net_link_status_t st = {0};
+            net_link_get_status(&st);
+
+            char say[96];
+            if (net_link_take_say(say, sizeof(say))) {
+                /* bridge 推来的台词优先（冷启动的 state.say 和后续 say 都走这里） */
+                ui_set_bubble_text(say);
+            } else if (st.state != last_state) {
+                switch (st.state) {
+                    case NET_LINK_WIFI:
+                        ui_set_bubble_text("正在连接 WiFi…");
+                        ui_set_mood(UI_MOOD_THINKING);
+                        break;
+                    case NET_LINK_WS:
+                        ui_set_bubble_text("正在连接电脑…");
+                        ui_set_mood(UI_MOOD_THINKING);
+                        break;
+                    case NET_LINK_READY: {
+                        char line[96];
+                        if (st.pet_name[0] != '\0') {
+                            snprintf(line, sizeof(line), "已连上 %s（%s）", st.pet_name, st.ip);
+                        } else {
+                            snprintf(line, sizeof(line), "已连上电脑（%s）", st.ip);
+                        }
+                        ui_set_bubble_text(line);
+                        ui_set_mood(UI_MOOD_HAPPY);
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+
+            /* 连上之后，状态环/心情跟着 bridge 的投影走（休眠 > 干活 > 待机） */
+            if (st.state == NET_LINK_READY) {
+                if (st.sleeping) {
+                    ui_set_mood(UI_MOOD_SLEEPING);
+                } else if (st.work > 0) {
+                    ui_set_mood(UI_MOOD_WORKING);
+                } else if (st.work == 0) {
+                    ui_set_mood(UI_MOOD_IDLE);
+                }
+            }
+            last_state = st.state;
+        }
+
         ticks++;
         /* 每 30 秒报一次心跳：上板时用它确认"任务没死、帧还在跑" */
         if ((ticks % 1000) == 0) {
-            ESP_LOGI(TAG, "心跳：tick=%" PRIu32 " heap=%" PRIu32 " psram=%" PRIu32,
+            net_link_status_t st = {0};
+            net_link_get_status(&st);
+            ESP_LOGI(TAG,
+                     "心跳：tick=%" PRIu32 " heap=%" PRIu32 " psram=%" PRIu32
+                     " net=%s ip=%s rssi=%d rx=%" PRIu32 "/%" PRIu32 " reconnect=%" PRIu32,
                      ticks, (uint32_t)esp_get_free_heap_size(),
-                     (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+                     (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                     net_link_state_name(st.state), st.ip[0] ? st.ip : "-", (int)st.rssi,
+                     st.rx_text, st.rx_frames, st.reconnects);
         }
         vTaskDelayUntil(&last_wake, period);
     }
@@ -129,12 +188,12 @@ void app_main(void) {
      * 触摸映射已实测标定为 SWAP_MIRROR_Y（见 bsp_touch.h），日常启动不开这些，
      * 免得日志被刷爆、屏幕上多一个圆圈。 */
     s_bringup_touch = boot_key_held();
-    hal_esp32_set_touch_debug(s_bringup_touch);
+    dsh_hal_esp32_set_touch_debug(s_bringup_touch);
     if (s_bringup_touch) {
         ESP_LOGW(TAG, "BOOT 键按住：触摸诊断模式（串口打印候选映射 + 屏幕触摸光标）");
     }
 
-    if (hal_init() != 0) {
+    if (dsh_hal_init() != 0) {
         ESP_LOGE(TAG, "HAL 初始化失败，无法继续");
         return;
     }
@@ -161,7 +220,13 @@ void app_main(void) {
 
     /* 时间未校准：共享 UI 会显示 "--:--" 而不是 1970 年。M2 接网络后校时。 */
     ESP_LOGI(TAG, "时间%s（M2 接 SNTP / bridge 校时后才会显示时钟）",
-             hal_esp32_time_valid() ? "已校准" : "未校准");
+             dsh_hal_esp32_time_valid() ? "已校准" : "未校准");
+
+    /* 网络链路（Core0）。没有凭据文件时只打警告，屏幕照常工作。 */
+    const esp_err_t net_err = net_link_start();
+    if (net_err != ESP_OK && net_err != ESP_ERR_NOT_FOUND) {
+        ESP_LOGE(TAG, "网络启动失败：%s（界面继续运行）", esp_err_to_name(net_err));
+    }
 
     xTaskCreatePinnedToCore(lvgl_task, "lvgl", LVGL_TASK_STACK, NULL,
                             LVGL_TASK_PRIO, NULL, LVGL_TASK_CORE);

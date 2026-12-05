@@ -8,15 +8,28 @@
 #include <string.h>
 
 #include "hal/hal.h"
+#include "ui/fonts/dsh_pet_fonts.h"
 
 /*────────────────────────────────────────────────────────────────────────────
  * 字体
  *──────────────────────────────────────────────────────────────────────────*/
 
+/* 【为什么 body/small 用自建字库】
+ * bridge 的 `say` 台词、菜单项、状态提示都是中文，而 montserrat 只有 ASCII：
+ * 缺字时 LVGL 每秒刷几十行 "glyph dsc. not found for U+8FDE"，既看不见字又把
+ * 有用的串口日志淹掉。
+ *
+ * 注意：LVGL 自带的 lv_font_*_cjk 系列**不能用** —— 它们的名字有误导性，实际
+ * 只含 1000 个部首偏旁，实测 "中/文/连/已" 全部缺失。本工程的中文字库由
+ * tools/fontgen/gen-fonts.ps1 从系统黑体切出（GB2312 一级汉字 3755 个），
+ * 固件与 PC 模拟器共用 shared/ui/fonts/ 下同一份源码。
+ *
+ * title/tiny/icon 保持 montserrat：title 显示时钟数字，tiny 是坐标读数，
+ * icon 要的是 LV_SYMBOL_*（✓/✗/箭头），这些符号只在 montserrat 里。 */
 static const ui_fonts_t FONTS_DEFAULT = {
     .title = &lv_font_montserrat_16,
-    .body  = &lv_font_montserrat_14,
-    .small = &lv_font_montserrat_12,
+    .body  = &dsh_pet_font_16,
+    .small = &dsh_pet_font_14,
     .tiny  = &lv_font_montserrat_10,
     .icon  = &lv_font_montserrat_14,
 };
@@ -38,7 +51,7 @@ bool ui_fonts_override(const ui_fonts_t *fonts)
         return false;
     }
     if (s_initialized) {
-        hal_log(HAL_LOG_WARN, "ui.theme",
+        dsh_hal_log(DSH_HAL_LOG_WARN, "ui.theme",
                 "ui_fonts_override() called after ui_theme_init(); ignored (styles already bound)");
         return false;
     }
@@ -237,5 +250,5 @@ void ui_theme_init(void)
     init_stage_styles();
 
     s_initialized = true;
-    hal_log(HAL_LOG_INFO, "ui.theme", "theme ready (%d styles)", (int)UI_STYLE_COUNT);
+    dsh_hal_log(DSH_HAL_LOG_INFO, "ui.theme", "theme ready (%d styles)", (int)UI_STYLE_COUNT);
 }

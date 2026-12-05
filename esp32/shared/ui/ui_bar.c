@@ -2,7 +2,7 @@
  * @file ui_bar.c
  * @brief 底部底盘：左侧圆形「按住说话」、中间本地时钟、右侧圆形「菜单」。
  *
- * 时钟直接读 HAL 的墙钟（hal_time_local），这是 shared/ui 里唯一用到时间的地方；
+ * 时钟直接读 HAL 的墙钟（dsh_hal_time_local），这是 shared/ui 里唯一用到时间的地方；
  * 真机未对时时显示 "--:--"，不做假时间。
  */
 
@@ -72,9 +72,9 @@ static void menu_clicked_cb(lv_event_t *e)
 static void update_clock(lv_timer_t *timer)
 {
     (void)timer;
-    hal_datetime_t now;
+    dsh_hal_datetime_t now;
     char buf[16];
-    if (hal_time_local(&now)) {
+    if (dsh_hal_time_local(&now)) {
         snprintf(buf, sizeof(buf), "%02u:%02u", (unsigned)now.hour, (unsigned)now.minute);
     } else {
         snprintf(buf, sizeof(buf), "--:--");

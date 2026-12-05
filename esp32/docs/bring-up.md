@@ -144,16 +144,132 @@ idf.py -p COM3 flash monitor       # COM 号按实际改
 
 ---
 
-## 第 3 批 · WiFi + 推流
+## 第 3 批 · WiFi + 连接（M2）
 
-**状态：⬜ 未执行**
+**状态：🟡 连接链路 ✅ 通过；帧解码显示 ⬜ 待做（M3）**
 
 | 检查项 | 预期 | 实测 |
 |---|---|---|
-| 连上 WLAN，RSSI | > -65 dBm | |
-| 与 bridge 建 WS 成功 | 是 | |
-| `/state` 同步延迟 | < 1 s | |
-| 推流帧率 | ≥ 12 fps | |
+| 连上 WLAN（2.4GHz，SSID `RMi-1600`，802.11ax 路由器混合模式） | 能连 | ✅ 一次连上 |
+| RSSI | > -65 dBm | ✅ **-24 ~ -28 dBm**（同一房间） |
+| 拿到 IP | 是 | ✅ `10.217.235.153` |
+| 与 bridge 建 WS（带 token 鉴权） | 是 | ✅ token 通过，bridge 未回 401 |
+| `hello` 被 bridge 接受 | 是 | ✅ 收到 `welcome srv=0.1.0 maxfps=15` |
+| `welcome.state` 冷启动快照解析 | 是 | ✅ `pet=Claude anim=待机呼吸休闲 work=0 sleep=0 net.ok=1` |
+| 重连稳定性（> 30 s） | 不重连 | ✅ `reconnect=0` |
+| 动画帧流入（未解码，仅计数） | 持续 | ✅ 15,000 B/帧，≈15 fps 下行，40 s 内 ≈700 KB |
+| 中文上屏 | 无方框 | ✅ 自建字库，串口零 `glyph not found` |
+
+**为什么"帧在流但还没显示"**：M2 只做到"连接 + 协议会话 + 状态同步"。
+帧解码（JPEG → RGB565A8 → PSRAM 双缓冲 → LVGL 贴图）是 M3 的活，见
+`docs/frame-format.md`。当前固件收到 binary 帧只做 kind/长度统计与分片重组。
+
+### 3.1 踩坑一：WebSocket **文本帧必须用 TEXT opcode**（最隐蔽的一个）
+
+现象极具误导性：
+
+```
+板子：连接 bridge → 已发 hello
+bridge：hello_timeout/连接后 2 秒内没有 hello → 对端 close 握手
+```
+
+握手成功、token 通过、`hello` 显示"已发送"、甚至 `esp_transport_write()` 返回的
+字节数与长度完全一致 —— 但 bridge 就是收不到。
+
+根因在 IDF 的 `tcp_transport/transport_ws.c`：
+
+```c
+static int ws_write(esp_transport_handle_t t, const char *b, int len, int timeout_ms) {
+    if (len == 0) { ... PING ... }
+    return _ws_write(t, WS_OPCODE_BINARY | WS_FIN, WS_MASK, b, len, timeout_ms);
+}
+```
+
+`esp_transport_write()` 在 WS 层**固定按 BINARY 帧发送**，不管内容是 JSON。
+而 bridge 侧（Node `ws`）只把**文本帧**当协议消息解析，二进制帧走的是另一条路
+（帧数据），于是 JSON 被当成帧负载丢掉，bridge 自然认为没收到 hello。
+
+正确做法是用 `esp_transport_ws_send_raw()` 显式指定 opcode：
+
+```c
+esp_transport_ws_send_raw(ws, WS_TRANSPORT_OPCODES_TEXT | WS_TRANSPORT_OPCODES_FIN,
+                          json, len, 1000);
+```
+
+⚠️ 两个细节：
+1. `send_raw()` **不会自动补 FIN 位**，必须自己 `| WS_TRANSPORT_OPCODES_FIN`；
+2. 它不会替你加掩码 —— 但 `_ws_write` 内部固定传 `WS_MASK`，客户端方向是对的。
+
+**教训**：`esp_transport_write()` 是为"发送二进制数据"设计的；只要协议里有文本帧
+语义（本项目的统一信封就是这么定的），就必须走 `send_raw`。
+
+### 3.2 踩坑二：LVGL 自带的 "CJK 字体" 是**假的中文字库**
+
+`lv_conf.h` 里有四个看着很诱人的选项：
+
+```
+LV_FONT_SIMSUN_16_CJK               /**< 1000 most common CJK radicals */
+LV_FONT_SOURCE_HAN_SANS_SC_16_CJK   /**< 1338 most common CJK radicals */
+```
+
+打开后 app 体积涨了 1 MB，中文**依然是方框**。实测查 `cmap`：
+
+| 字 | 码点 | 在 LVGL "CJK 字库"里？ |
+|---|---|---|
+| 中 | U+4E2D | ❌ |
+| 文 | U+6587 | ❌ |
+| 连 | U+8FDE | ❌ |
+| 已 | U+5DF2 | ❌ |
+
+注释里的 **"radicals"（部首/偏旁）** 是字面意思：这些字库只有 1000–1338 个
+**部首字形**，不是常用汉字。所以必须自己切字库：
+
+- 源字体：`C:\Windows\Fonts\simhei.ttf`（单文件 TTF，黑体无衬线，小字号清晰）
+- 字符集：GB2312 **一级汉字 3755** + ASCII + 全角标点 = 3873 字
+- 工具：`lv_font_conv` 1.5.2（`esp32/tools/fontgen/`，可复现）
+- 产物：`shared/ui/fonts/dsh_pet_font_{16,14}.c`（固件与模拟器共用同一份）
+- 体积：16px ≈ 530 KB + 14px ≈ 400 KB，**常驻 flash 只读，不占 RAM**
+- 缺字行为：显示方框，不崩；补字只需改 `tools/fontgen/charset.txt` 重新生成
+
+> ⚠️ `lv_font_conv 1.5.2` 没有 `--symbols-file` / `--lv-font-name`；C 变量名由
+> **输出文件名**决定。而且字符集有 3873 个汉字，通过 `lv_font_conv.cmd` 垫片调用
+> 会走 `cmd.exe` 撞上命令行长度限制，必须 `node node_modules/lv_font_conv/lv_font_conv.js`
+> 直调。
+
+### 3.3 踩坑三：Windows 上 `argv` 是 GBK 的（差点冤枉字库）
+
+用 PC 模拟器做视觉验证时：
+
+```
+.\dsh_pet_pcsim.exe --bubble "中文测试" --shot docs\x.png
+```
+
+屏幕上出现方框，串口刷：
+
+```
+lv_draw_letter: glyph dsc. not found for U+132 / U+FF / U+270
+```
+
+`U+0132`、`U+00FF`、`U+0270` **根本不是汉字** —— 这是 GBK 字节被当成 UTF-8 解码
+的典型产物。Windows 上 `main(int argc, char**)` 拿到的参数是**系统 ANSI 代码页**
+（中文 Windows = GBK），不是 UTF-8。
+
+一度因此误判"字库坏了"，而 `--font-check` 显示 9 个探针全命中。修法：用
+`GetCommandLineW()` + `CommandLineToArgvW()` 取 UTF-16 原始命令行再转 UTF-8
+（`pc-sim/src/main.c` 的 `utf8_argv()`）。
+
+**固件不受影响**：设备侧文本来自 WebSocket JSON（UTF-8），不经过 argv。
+
+### 3.4 顺带的收获：符号撞车与诊断工具
+
+- **`hal_init` 与 esp_wifi 的 PHY 库撞名**：加 WiFi 后链接直接失败
+  （`libpp.a(hal_mac.o): multiple definition of 'hal_init'`）。`esp_wifi` 的 PHY/
+  BLE 都是预编译库，内部符号看不见也改不了 → 整个 HAL 接口统一加 `dsh_` 前缀
+  （161 处替换，理由写在 `shared/hal/hal.h` 头部，别改回去）。
+- **`scan/dsh_pet_pcsim.exe --font-check`**：中文字库自检。直接查 `cmap`，
+  打印 `box_w/box_h/adv_w`，并核对 `ui_fonts.body` 是否真指向中文字库。
+  比"截图看有没有方框"快得多，也不受上面那个 argv 编码问题干扰。
+
 
 ---
 

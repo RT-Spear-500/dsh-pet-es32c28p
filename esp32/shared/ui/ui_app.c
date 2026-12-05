@@ -3,7 +3,7 @@
  * @brief LVGL 初始化 / display & indev 注册 / flush 路径 / 基础手势 / 对外 API。
  *
  * 这个文件是「模拟器与真机共用同一条渲染路径」的关键：
- *   LVGL 渲染 → flush_cb → hal_display_flush() → 平台（SDL 纹理 / SPI DMA）
+ *   LVGL 渲染 → flush_cb → dsh_hal_display_flush() → 平台（SDL 纹理 / SPI DMA）
  * 所以模拟器里看到的局部刷新行为、缓冲几何、颜色格式，与真机一致；
  * 唯一被替换的是 hal_* 的实现。
  */
@@ -87,8 +87,8 @@ static void lv_log_forward_cb(lv_log_level_t level, const char *buf)
     memcpy(line, buf, len);
     line[len] = '\0';
 
-    hal_log_level_t hal_level = (level <= LV_LOG_LEVEL_ERROR) ? (hal_log_level_t)level : HAL_LOG_INFO;
-    hal_log(hal_level, "lvgl", "%s", line);
+    dsh_hal_log_level_t hal_level = (level <= LV_LOG_LEVEL_ERROR) ? (dsh_hal_log_level_t)level : DSH_HAL_LOG_INFO;
+    dsh_hal_log(hal_level, "lvgl", "%s", line);
 }
 
 /*────────────────────────────────────────────────────────────────────────────
@@ -97,14 +97,14 @@ static void lv_log_forward_cb(lv_log_level_t level, const char *buf)
 
 static void display_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
-    hal_rect_t rect;
+    dsh_hal_rect_t rect;
     rect.x = (int16_t)area->x1;
     rect.y = (int16_t)area->y1;
     rect.w = (int16_t)(area->x2 - area->x1 + 1);
     rect.h = (int16_t)(area->y2 - area->y1 + 1);
 
     /* RGB565：LVGL 的 px_map 就是本机字节序的 uint16_t 数组，行距 = w。 */
-    hal_display_flush(&rect, (const uint16_t *)px_map);
+    dsh_hal_display_flush(&rect, (const uint16_t *)px_map);
 
     /* 同步 flush：HAL 返回即数据已提交，LVGL 可以继续用这块缓冲。 */
     lv_display_flush_ready(disp);
@@ -128,11 +128,11 @@ static void handle_swipe_release(int16_t x, int16_t y)
     if (!ui_dock_visible()) {
         if (s_press_y >= HAL_DISPLAY_HEIGHT - SWIPE_BOTTOM_BAND && dy <= SWIPE_OPEN_DY &&
             adx <= SWIPE_MAX_DX) {
-            hal_log(HAL_LOG_DEBUG, "ui", "swipe up detected (dy=%d) -> open dock", (int)dy);
+            dsh_hal_log(DSH_HAL_LOG_DEBUG, "ui", "swipe up detected (dy=%d) -> open dock", (int)dy);
             s_pending_dock = 1;
         }
     } else if (dy >= SWIPE_CLOSE_DY && adx <= SWIPE_MAX_DX * 2) {
-        hal_log(HAL_LOG_DEBUG, "ui", "swipe down detected (dy=%d) -> close dock", (int)dy);
+        dsh_hal_log(DSH_HAL_LOG_DEBUG, "ui", "swipe down detected (dy=%d) -> close dock", (int)dy);
         s_pending_dock = -1;
     }
 }
@@ -181,8 +181,8 @@ static void debug_cursor_update(int32_t x, int32_t y, bool pressed)
 static void pointer_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 {
     (void)indev;
-    hal_pointer_t p;
-    const bool available = hal_pointer_read(&p);
+    dsh_hal_pointer_t p;
+    const bool available = dsh_hal_pointer_read(&p);
 
     if (!available) {
         data->point.x = 0;
@@ -263,13 +263,13 @@ int ui_app_init(void)
     }
 
     lv_init();
-    lv_tick_set_cb(hal_ticks_ms);
-    lv_delay_set_cb(hal_delay_ms);
+    lv_tick_set_cb(dsh_hal_ticks_ms);
+    lv_delay_set_cb(dsh_hal_delay_ms);
     lv_log_register_print_cb(lv_log_forward_cb);
 
     s_disp = lv_display_create(HAL_DISPLAY_WIDTH, HAL_DISPLAY_HEIGHT);
     if (s_disp == NULL) {
-        hal_log(HAL_LOG_ERROR, "ui", "lv_display_create() failed");
+        dsh_hal_log(DSH_HAL_LOG_ERROR, "ui", "lv_display_create() failed");
         return -1;
     }
     lv_display_set_color_format(s_disp, LV_COLOR_FORMAT_RGB565);
@@ -280,7 +280,7 @@ int ui_app_init(void)
 
     s_indev = lv_indev_create();
     if (s_indev == NULL) {
-        hal_log(HAL_LOG_ERROR, "ui", "lv_indev_create() failed");
+        dsh_hal_log(DSH_HAL_LOG_ERROR, "ui", "lv_indev_create() failed");
         return -1;
     }
     lv_indev_set_type(s_indev, LV_INDEV_TYPE_POINTER);
@@ -291,7 +291,7 @@ int ui_app_init(void)
 
     s_screen = lv_display_get_screen_active(s_disp);
     if (s_screen == NULL) {
-        hal_log(HAL_LOG_ERROR, "ui", "no active screen");
+        dsh_hal_log(DSH_HAL_LOG_ERROR, "ui", "no active screen");
         return -1;
     }
     lv_obj_remove_style_all(s_screen);
@@ -312,7 +312,7 @@ int ui_app_init(void)
     ui_dock_create(s_screen, dock_on_item, NULL);
 
     s_inited = true;
-    hal_log(HAL_LOG_INFO, "ui", "LVGL %d.%d.%d ready: %dx%d RGB565, 2x %d-line partial buffers",
+    dsh_hal_log(DSH_HAL_LOG_INFO, "ui", "LVGL %d.%d.%d ready: %dx%d RGB565, 2x %d-line partial buffers",
             LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR, LVGL_VERSION_PATCH, HAL_DISPLAY_WIDTH,
             HAL_DISPLAY_HEIGHT, UI_DRAW_BUF_LINES);
     return 0;
@@ -428,5 +428,5 @@ void ui_debug_set_touch_cursor(bool on)
         lv_obj_delete(s_cursor_label);
         s_cursor_label = NULL;
     }
-    hal_log(HAL_LOG_INFO, "ui", "touch cursor: %s", on ? "on" : "off");
+    dsh_hal_log(DSH_HAL_LOG_INFO, "ui", "touch cursor: %s", on ? "on" : "off");
 }

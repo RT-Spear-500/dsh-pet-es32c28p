@@ -17,6 +17,8 @@
 #include "hal/hal.h"
 #include "sim_display.h"
 #include "ui/ui_app.h"
+#include "ui/fonts/dsh_pet_fonts.h"
+#include "ui/ui_theme.h" /* 字库自检：extern 字体符号 */
 #include "ui/ui_dock.h" /* 仅演示用：把点中的条目名写进气泡 */
 
 /*────────────────────────────────────────────────────────────────────────────
@@ -34,6 +36,7 @@ typedef struct sim_options {
     ui_mood_t mood;        /**< --mood */
     int32_t ring;          /**< --ring：0..1000 */
     const char *bubble;    /**< --bubble：初始台词 */
+    bool font_check;       /**< --font-check：只做中文字库自检然后退出 */
 } sim_options_t;
 
 static void print_usage(const char *argv0)
@@ -53,6 +56,7 @@ static void print_usage(const char *argv0)
            "  --bubble <text>      initial speech-bubble line (ASCII in M0)\n"
            "  --mood <name>        idle|happy|thinking|working|sleeping\n"
            "  --ring <0..1000>     status ring permille (default 720)\n"
+"  --font-check         verify CJK font coverage (cmap lookup) and exit\n"
            "\n"
            "Input / interaction helpers:\n"
            "  --demo-swipe         inject a synthetic swipe-up-from-bottom (exercises the\n"
@@ -122,6 +126,8 @@ static int parse_args(int argc, char **argv, sim_options_t *opt)
             opt->demo_swipe = true;
         } else if (strcmp(arg, "--ptt") == 0) {
             opt->ptt_pressed = true;
+        } else if (strcmp(arg, "--font-check") == 0) {
+            opt->font_check = true;
         } else if (strcmp(arg, "--bubble") == 0 && i + 1 < argc) {
             opt->bubble = argv[++i];
         } else if (strcmp(arg, "--mood") == 0 && i + 1 < argc) {
@@ -235,7 +241,7 @@ static void demo_on_dock_item(int index, void *user)
 
 static int run_headless(const sim_options_t *opt)
 {
-    hal_log(HAL_LOG_INFO, "sim", "headless capture: %u frames -> %s", (unsigned)opt->frames,
+    dsh_hal_log(DSH_HAL_LOG_INFO, "sim", "headless capture: %u frames -> %s", (unsigned)opt->frames,
             opt->shot_path);
 
     int swipe_stage = 0;
@@ -244,7 +250,7 @@ static int run_headless(const sim_options_t *opt)
             inject_demo_swipe(&swipe_stage, (uint64_t)i * 16u);
         }
         (void)sim_display_pump_events(); /* 消费合成事件（headless 下队列照常工作） */
-        hal_delay_ms(16);
+        dsh_hal_delay_ms(16);
         ui_app_tick();
     }
 
@@ -252,17 +258,17 @@ static int run_headless(const sim_options_t *opt)
     ui_app_render_now();
 
     if (!sim_display_save(opt->shot_path)) {
-        hal_log(HAL_LOG_ERROR, "sim", "failed to write screenshot: %s", opt->shot_path);
+        dsh_hal_log(DSH_HAL_LOG_ERROR, "sim", "failed to write screenshot: %s", opt->shot_path);
         return 1;
     }
-    hal_log(HAL_LOG_INFO, "sim", "screenshot written: %s (%dx%d, dock %s)", opt->shot_path,
+    dsh_hal_log(DSH_HAL_LOG_INFO, "sim", "screenshot written: %s (%dx%d, dock %s)", opt->shot_path,
             HAL_DISPLAY_WIDTH, HAL_DISPLAY_HEIGHT, ui_dock_is_open() ? "open" : "closed");
     return 0;
 }
 
 static int run_windowed(const sim_options_t *opt)
 {
-    hal_log(HAL_LOG_INFO, "sim", "window mode: %dx%d, %s (Esc/Q closes)", HAL_DISPLAY_WIDTH * opt->scale,
+    dsh_hal_log(DSH_HAL_LOG_INFO, "sim", "window mode: %dx%d, %s (Esc/Q closes)", HAL_DISPLAY_WIDTH * opt->scale,
             HAL_DISPLAY_HEIGHT * opt->scale, opt->seconds > 0 ? "auto-exit timer armed" : "run until closed");
 
     const uint64_t start_ms = SDL_GetTicks64();
@@ -276,11 +282,11 @@ static int run_windowed(const sim_options_t *opt)
             inject_demo_swipe(&swipe_stage, SDL_GetTicks64() - start_ms);
         }
         if (!sim_display_pump_events()) {
-            hal_log(HAL_LOG_INFO, "sim", "window closed by user");
+            dsh_hal_log(DSH_HAL_LOG_INFO, "sim", "window closed by user");
             break;
         }
         if (opt->seconds > 0 && (SDL_GetTicks64() - start_ms) >= (uint64_t)opt->seconds * 1000u) {
-            hal_log(HAL_LOG_INFO, "sim", "auto-exit after %u s", (unsigned)opt->seconds);
+            dsh_hal_log(DSH_HAL_LOG_INFO, "sim", "auto-exit after %u s", (unsigned)opt->seconds);
             break;
         }
 
@@ -292,7 +298,7 @@ static int run_windowed(const sim_options_t *opt)
         const uint64_t now_ms = SDL_GetTicks64();
         if (now_ms - report_ms >= 1000u) {
             const double elapsed = (double)(now_ms - report_ms) / 1000.0;
-            hal_log(HAL_LOG_INFO, "sim", "frames=%u fps=%.1f (total %u)", (unsigned)window_frames,
+            dsh_hal_log(DSH_HAL_LOG_INFO, "sim", "frames=%u fps=%.1f (total %u)", (unsigned)window_frames,
                     (double)window_frames / elapsed, (unsigned)total_frames);
             window_frames = 0;
             report_ms = now_ms;
@@ -302,12 +308,139 @@ static int run_windowed(const sim_options_t *opt)
         SDL_Delay(4);
     }
 
-    hal_log(HAL_LOG_INFO, "sim", "exit after %u frames", (unsigned)total_frames);
+    dsh_hal_log(DSH_HAL_LOG_INFO, "sim", "exit after %u frames", (unsigned)total_frames);
     return 0;
 }
 
+/*────────────────────────────────────────────────────────────────────────────
+ * 中文字库自检
+ *
+ * 【为什么需要它】中文字库是本工程唯一"二进制资产"：字符集在 charset.txt、
+ * 字库由 lv_font_conv 生成、固件和模拟器共用。一旦 cmap 生成有偏差，表现是
+ * 屏幕上出现方框 —— 而"方框"在串口里只是一行警告，很容易被淹没。上板一次要
+ * 半分钟，所以先在 PC 侧直接查 cmap：命中就打印字形尺寸，没命中就报缺字。
+ *   & dsh_pet_pcsim.exe --font-check
+ *──────────────────────────────────────────────────────────────────────────*/
+static void run_font_check(void)
+{
+    /* 挑几个"代表性"码点：ASCII、GB2312 一级常用字、GB2312 二级/扩展区、
+     * 全角标点。任一类缺失就说明 cmap 分段或字符集生成有问题。 */
+    static const struct {
+        uint32_t cp;
+        const char *what;
+    } probes[] = {
+        { 0x0020, "空格(ASCII)" },   { 0x0041, "A(ASCII)" },
+        { 0x4E2D, "中(一级汉字)" },  { 0x6587, "文(一级汉字)" },
+        { 0x8FDE, "连(一级汉字)" },  { 0x63A5, "接(一级汉字)" },
+        { 0x3002, "。(全角标点)" },  { 0x2014, "—(破折号)" },
+        { 0xFF1F, "？(全角问号)" },
+    };
+    const struct {
+        const char *name;
+        const lv_font_t *font;
+    } fonts[] = {
+        { "dsh_pet_font_16", &dsh_pet_font_16 },
+        { "dsh_pet_font_14", &dsh_pet_font_14 },
+    };
+
+    int missing = 0;
+    for (size_t f = 0; f < sizeof(fonts) / sizeof(fonts[0]); f++) {
+        const lv_font_t *font = fonts[f].font;
+        const lv_font_fmt_txt_dsc_t *dsc = (const lv_font_fmt_txt_dsc_t *)font->dsc;
+        printf("\n%s: line_height=%d base_line=%d bpp=%d cmap_num=%d\n", fonts[f].name,
+               (int)font->line_height, (int)font->base_line, dsc ? (int)dsc->bpp : -1,
+               dsc ? (int)dsc->cmap_num : -1);
+        for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
+            lv_font_glyph_dsc_t g = {0};
+            const bool ok = lv_font_get_glyph_dsc(font, &g, probes[i].cp, 0);
+            if (ok) {
+                printf("  U+%04X %-16s OK   box=%dx%d ofs=(%d,%d) adv=%d\n", (unsigned)probes[i].cp,
+                       probes[i].what, (int)g.box_w, (int)g.box_h, (int)g.ofs_x, (int)g.ofs_y,
+                       (int)g.adv_w);
+            } else {
+                printf("  U+%04X %-16s MISSING\n", (unsigned)probes[i].cp, probes[i].what);
+                missing++;
+            }
+        }
+    }
+    printf("\n结果：%s（缺 %d 个）\n", missing == 0 ? "字库自检通过" : "字库有问题", missing);
+
+    /* 第二段：确认 UI 主题实际绑定的字体指针就是我们刚验过的字库。
+     * 曾经踩过的坑：字库本身完全正常（cmap 全命中），但主题里 body 指向别处，
+     * 屏幕上照样是方框 —— 只查字库会误判成"字库坏了"。 */
+    lv_init();
+    ui_theme_init();
+    printf("\n主题字体绑定：\n");
+    printf("  ui_fonts.body  = %p %s\n", (const void *)ui_fonts.body,
+           (ui_fonts.body == &dsh_pet_font_16) ? "(= dsh_pet_font_16 ✓)" : "(不是中文字库 ✗)");
+    printf("  ui_fonts.small = %p %s\n", (const void *)ui_fonts.small,
+           (ui_fonts.small == &dsh_pet_font_14) ? "(= dsh_pet_font_14 ✓)" : "(不是中文字库 ✗)");
+    printf("  ui_fonts.title = %p\n", (const void *)ui_fonts.title);
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 命令行参数编码修复（仅 Windows）
+ *
+ * 【问题】Windows 上 `main(int argc, char **argv)` 拿到的参数是**系统 ANSI 代码页**
+ * （中文 Windows 是 GBK）编码的，不是 UTF-8。于是 `--bubble "中文测试"` 传进来
+ * 是 `D6 D0 CE C4 ...`，被当成 UTF-8 解码后变成一堆奇怪的码点（U+0132 / U+00FF…），
+ * 屏幕上显示成方框，LVGL 还会刷 "glyph not found" 警告。
+ *
+ * 【踩坑记录】这个假象极容易被误判成"字库坏了"：字库自检 9 个探针全过，屏幕上
+ * 却全是方框。真相是**测试方法**有问题，字库和渲染都是好的。所以这里用
+ * GetCommandLineW + CommandLineToArgvW 取 UTF-16 原始命令行，自己转成 UTF-8，
+ * 让 `--bubble 中文` 真的能传中文。固件那侧文本来自 WebSocket JSON（UTF-8），
+ * 不走 argv，不受此问题影响。
+ *
+ * 非 Windows 平台直接返回原 argv。
+ *──────────────────────────────────────────────────────────────────────────*/
+#if defined(_WIN32)
+#include <windows.h>
+
+/** @brief 转成 UTF-8 的 argv（进程生命周期内有效）。 */
+static char **utf8_argv(int *out_argc)
+{
+    int wargc = 0;
+    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv == NULL || wargc <= 0) {
+        *out_argc = 0;
+        return NULL;
+    }
+    char **out = (char **)calloc((size_t)wargc + 1, sizeof(char *));
+    if (out == NULL) {
+        LocalFree(wargv);
+        *out_argc = 0;
+        return NULL;
+    }
+    for (int i = 0; i < wargc; i++) {
+        const int need = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, NULL, 0, NULL, NULL);
+        out[i] = (char *)malloc((size_t)need);
+        if (out[i] != NULL) {
+            WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, out[i], need, NULL, NULL);
+        }
+    }
+    LocalFree(wargv);
+    *out_argc = wargc;
+    return out;
+}
+#else
+static char **utf8_argv(int *out_argc)
+{
+    *out_argc = 0;
+    return NULL;
+}
+#endif
+
 int main(int argc, char **argv)
 {
+    /* Windows 下 argv 是 GBK 的，先换成 UTF-8，否则 --bubble 传不了中文 */
+    int wargc = 0;
+    char **wargv = utf8_argv(&wargc);
+    if (wargv != NULL && wargc > 0) {
+        argc = wargc;
+        argv = wargv;
+    }
+
     sim_options_t opt = {
         .shot_path = NULL,
         .frames = 90,
@@ -324,11 +457,17 @@ int main(int argc, char **argv)
         return (parsed > 0) ? 0 : 1;
     }
 
+    /* 字库自检不需要窗口/显示后端，纯查表 */
+    if (opt.font_check) {
+        run_font_check();
+        return 0;
+    }
+
     const bool headless = (opt.shot_path != NULL);
     if (!sim_display_init(opt.scale, headless)) {
         return 1;
     }
-    if (hal_init() != 0) {
+    if (dsh_hal_init() != 0) {
         sim_display_shutdown();
         return 1;
     }
@@ -344,8 +483,8 @@ int main(int argc, char **argv)
     ui_app_set_callbacks(&cbs);
 
     if (ui_app_init() != 0) {
-        hal_log(HAL_LOG_ERROR, "sim", "ui_app_init() failed");
-        hal_shutdown();
+        dsh_hal_log(DSH_HAL_LOG_ERROR, "sim", "ui_app_init() failed");
+        dsh_hal_shutdown();
         sim_display_shutdown();
         return 1;
     }
@@ -363,7 +502,7 @@ int main(int argc, char **argv)
 
     const int rc = headless ? run_headless(&opt) : run_windowed(&opt);
 
-    hal_shutdown();
+    dsh_hal_shutdown();
     sim_display_shutdown();
     return rc;
 }

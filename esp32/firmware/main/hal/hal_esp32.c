@@ -7,7 +7,7 @@
  * 它只负责**把 HAL 的语义翻译成平台语义**，不掺业务。
  *
  * 两个容易搞错的语义，这里必须做对：
- *   1. `hal_display_flush()` 是**同步**的：返回前像素必须已经交给面板
+ *   1. `dsh_hal_display_flush()` 是**同步**的：返回前像素必须已经交给面板
  *      （共享 UI 紧接着就 `lv_display_flush_ready()` 复用缓冲）。
  *   2. 指针坐标是**面板坐标**（320x240 横屏），raw→屏幕的旋转/镜像在这里做完，
  *      共享 UI 拿到的永远是已经映射好的坐标。
@@ -48,15 +48,15 @@ static struct {
  * 生命周期
  *──────────────────────────────────────────────────────────────────────────*/
 
-const char *hal_platform_name(void) {
+const char *dsh_hal_platform_name(void) {
     return "esp32s3";
 }
 
-int hal_init(void) {
+int dsh_hal_init(void) {
     if (s_hal.inited) {
         return 0;
     }
-    /* 注意：调用方可能在 hal_init() 之前就设了调试开关（app_main 就是这么做的），
+    /* 注意：调用方可能在 dsh_hal_init() 之前就设了调试开关（app_main 就是这么做的），
      * 这里的 memset 会把它清掉。所以先存后恢复 —— 别让初始化顺序吃掉配置。 */
     const bool keep_touch_debug = s_hal.touch_debug;
     memset(&s_hal, 0, sizeof(s_hal));
@@ -80,13 +80,13 @@ int hal_init(void) {
 
     s_hal.inited = true;
     ESP_LOGI(TAG, "HAL 就绪：%s %dx%d，触摸=%s，时间=%s",
-             hal_platform_name(), HAL_DISPLAY_WIDTH, HAL_DISPLAY_HEIGHT,
+             dsh_hal_platform_name(), HAL_DISPLAY_WIDTH, HAL_DISPLAY_HEIGHT,
              s_hal.touch_ready ? "OK" : "FAIL",
              s_hal.unix_base_ms != 0 ? "已校准" : "未校准");
     return 0;
 }
 
-void hal_shutdown(void) {
+void dsh_hal_shutdown(void) {
     if (!s_hal.inited) {
         return;
     }
@@ -98,7 +98,7 @@ void hal_shutdown(void) {
  * 显示
  *──────────────────────────────────────────────────────────────────────────*/
 
-void hal_display_flush(const hal_rect_t *area, const uint16_t *pixels) {
+void dsh_hal_display_flush(const dsh_hal_rect_t *area, const uint16_t *pixels) {
     if (area == NULL || pixels == NULL || area->w <= 0 || area->h <= 0) {
         return;
     }
@@ -129,7 +129,7 @@ void hal_display_flush(const hal_rect_t *area, const uint16_t *pixels) {
                       pixels);
 }
 
-void hal_display_backlight(bool on) {
+void dsh_hal_display_backlight(bool on) {
     bsp_display_backlight(on);
 }
 
@@ -137,11 +137,11 @@ void hal_display_backlight(bool on) {
  * 时间
  *──────────────────────────────────────────────────────────────────────────*/
 
-uint32_t hal_ticks_ms(void) {
+uint32_t dsh_hal_ticks_ms(void) {
     return (uint32_t)((esp_timer_get_time() - s_hal.boot_us) / 1000);
 }
 
-void hal_delay_ms(uint32_t ms) {
+void dsh_hal_delay_ms(uint32_t ms) {
     if (ms == 0) {
         taskYIELD();
         return;
@@ -149,17 +149,17 @@ void hal_delay_ms(uint32_t ms) {
     vTaskDelay(pdMS_TO_TICKS(ms));
 }
 
-void hal_esp32_set_unix_ms(int64_t unix_ms) {
+void dsh_hal_esp32_set_unix_ms(int64_t unix_ms) {
     s_hal.unix_base_ms = unix_ms;
     s_hal.base_uptime_ms = (esp_timer_get_time() - s_hal.boot_us) / 1000;
     ESP_LOGI(TAG, "时间已校准：unix_ms=%lld", (long long)unix_ms);
 }
 
-bool hal_esp32_time_valid(void) {
+bool dsh_hal_esp32_time_valid(void) {
     return s_hal.unix_base_ms != 0;
 }
 
-int64_t hal_time_unix_ms(void) {
+int64_t dsh_hal_time_unix_ms(void) {
     if (s_hal.unix_base_ms == 0) {
         return 0;
     }
@@ -167,11 +167,11 @@ int64_t hal_time_unix_ms(void) {
     return s_hal.unix_base_ms + (uptime_ms - s_hal.base_uptime_ms);
 }
 
-bool hal_time_local(hal_datetime_t *out) {
+bool dsh_hal_time_local(dsh_hal_datetime_t *out) {
     if (out == NULL || s_hal.unix_base_ms == 0) {
         return false;
     }
-    const int64_t unix_ms = hal_time_unix_ms();
+    const int64_t unix_ms = dsh_hal_time_unix_ms();
     if (unix_ms <= 0) {
         return false;
     }
@@ -233,16 +233,16 @@ bool hal_time_local(hal_datetime_t *out) {
  * 指针 / 触摸
  *──────────────────────────────────────────────────────────────────────────*/
 
-void hal_esp32_set_touch_debug(bool on) {
+void dsh_hal_esp32_set_touch_debug(bool on) {
     s_hal.touch_debug = on;
     ESP_LOGI(TAG, "触摸调试输出：%s", on ? "开" : "关");
 }
 
-bool hal_esp32_touch_debug(void) {
+bool dsh_hal_esp32_touch_debug(void) {
     return s_hal.touch_debug;
 }
 
-bool hal_pointer_read(hal_pointer_t *out) {
+bool dsh_hal_pointer_read(dsh_hal_pointer_t *out) {
     if (out == NULL) {
         return false;
     }
@@ -294,19 +294,19 @@ bool hal_pointer_read(hal_pointer_t *out) {
  * 日志
  *──────────────────────────────────────────────────────────────────────────*/
 
-void hal_log(hal_log_level_t level, const char *tag, const char *fmt, ...) {
+void dsh_hal_log(dsh_hal_log_level_t level, const char *tag, const char *fmt, ...) {
     esp_log_level_t esp_level = ESP_LOG_INFO;
     switch (level) {
-        case HAL_LOG_DEBUG:
+        case DSH_HAL_LOG_DEBUG:
             esp_level = ESP_LOG_DEBUG;
             break;
-        case HAL_LOG_INFO:
+        case DSH_HAL_LOG_INFO:
             esp_level = ESP_LOG_INFO;
             break;
-        case HAL_LOG_WARN:
+        case DSH_HAL_LOG_WARN:
             esp_level = ESP_LOG_WARN;
             break;
-        case HAL_LOG_ERROR:
+        case DSH_HAL_LOG_ERROR:
             esp_level = ESP_LOG_ERROR;
             break;
         default:

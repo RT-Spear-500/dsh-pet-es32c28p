@@ -82,3 +82,16 @@ esp32/bridge/config.local.json
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# 固件侧本地网络凭据（WiFi 密码 / bridge IP / token）——绝不入库
+esp32/firmware/main/net/wifi_credentials.h
+
+# 固件产物
+esp32/firmware/build/
+esp32/firmware/sdkconfig
+esp32/firmware/sdkconfig.old
+esp32/firmware/managed_components/
+
+# 字库生成工具的依赖（lv_font_conv）
+esp32/tools/fontgen/node_modules/
+

@@ -93,7 +93,7 @@ bool sim_display_init(int scale, bool headless)
     if (SDL_GetRendererInfo(s_renderer, &info) == 0 && info.name != NULL) {
         renderer_name = info.name;
     }
-    hal_log(HAL_LOG_INFO, "sim", "window %dx%d (scale %d, video=%s, renderer=%s)",
+    dsh_hal_log(DSH_HAL_LOG_INFO, "sim", "window %dx%d (scale %d, video=%s, renderer=%s)",
             HAL_DISPLAY_WIDTH * s_scale, HAL_DISPLAY_HEIGHT * s_scale, s_scale,
             SDL_GetCurrentVideoDriver(), renderer_name);
     return true;

@@ -3,7 +3,7 @@
  * @brief PC 模拟器的显示后端：SDL2 窗口 + CPU framebuffer + 截图。
  *
  * 关键设计：**不用 LVGL 自带的 SDL 驱动**。
- * LVGL 只把画好的局部矩形交给 hal_display_flush()（shared/ui/ui_app.c），HAL 的实现
+ * LVGL 只把画好的局部矩形交给 dsh_hal_display_flush()（shared/ui/ui_app.c），HAL 的实现
  * 再把矩形贴到这里的 framebuffer/纹理上——这就是真机 SPI flush 的等价路径，
  * 因此模拟器里看到的应该是"面板真实内容"，而不是另一套渲染。
  */

@@ -229,7 +229,7 @@ void ui_dock_show(void)
         return;
     }
     s_open = true;
-    hal_log(HAL_LOG_INFO, "ui.dock", "open (%d items)", UI_DOCK_ITEM_COUNT);
+    dsh_hal_log(DSH_HAL_LOG_INFO, "ui.dock", "open (%d items)", UI_DOCK_ITEM_COUNT);
     lv_obj_remove_flag(s_scrim, LV_OBJ_FLAG_HIDDEN);
     animate_opa(s_scrim, SCRIM_OPA, UI_DOCK_ANIM_MS);
     animate_y(s_sheet, UI_DOCK_OPEN_Y, UI_DOCK_ANIM_MS, NULL);
@@ -241,7 +241,7 @@ void ui_dock_hide(void)
         return;
     }
     s_open = false;
-    hal_log(HAL_LOG_INFO, "ui.dock", "close");
+    dsh_hal_log(DSH_HAL_LOG_INFO, "ui.dock", "close");
     animate_opa(s_scrim, 0, UI_DOCK_ANIM_MS - 40);
     animate_y(s_sheet, UI_DOCK_CLOSED_Y, UI_DOCK_ANIM_MS, hide_completed_cb);
 }

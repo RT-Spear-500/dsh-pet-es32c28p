@@ -70,6 +70,10 @@ set(SHARED_UI_SOURCES
     "${ESP32_SHARED_DIR}/ui/ui_stage.c"
     "${ESP32_SHARED_DIR}/ui/ui_bar.c"
     "${ESP32_SHARED_DIR}/ui/ui_dock.c"
+    # 自建中文字库（tools/fontgen/gen-fonts.ps1 生成）。固件和模拟器必须用同一份，
+    # 否则中文排版/断行在两边会不一样。文件很大（3 MB 源码），编译慢是正常的。
+    "${ESP32_SHARED_DIR}/ui/fonts/dsh_pet_font_16.c"
+    "${ESP32_SHARED_DIR}/ui/fonts/dsh_pet_font_14.c"
 )
 
 add_executable(dsh_pet_pcsim

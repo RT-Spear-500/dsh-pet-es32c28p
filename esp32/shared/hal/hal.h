@@ -15,6 +15,23 @@
  *
  * 坐标系：面板像素，左上角原点，x ∈ [0, HAL_DISPLAY_WIDTH)，y ∈ [0, HAL_DISPLAY_HEIGHT)。
  * 像素格式：RGB565，`uint16_t` 本机字节序（ESP32-S3 与 PC 均为小端）。
+ *
+ * ⚠️ **为什么所有符号都带 `dsh_` 前缀**
+ *
+ * 这不是风格偏好，是被链接器逼出来的。最初接口叫 `hal_init()` / `hal_log()`，
+ * 加 WiFi 后固件链接直接失败：
+ *
+ *     libpp.a(hal_mac.o): in function `hal_init':
+ *     multiple definition of `hal_init';
+ *     esp-idf/main/libmain.a(hal_esp32.c.obj): first defined here
+ *
+ * `esp_wifi` 的 PHY 预编译库（`libpp.a`）里本来就有个全局 `hal_init`（PHY 硬件
+ * 初始化）。ESP-IDF 大量底层库是**预编译二进制**（WiFi PHY/BLE/蓝牙控制器等），
+ * 它们内部的 `hal_*` 命名我们既看不见也改不了。今天 11 个符号里只撞了 1 个是运气，
+ * 明天加个 BLE 可能再撞一个。所以整个接口统一加 `dsh_` 前缀，一次性消灭这类冲突。
+ *
+ * 推论：**新增 HAL 接口必须沿用 `dsh_hal_*`**；宏（`HAL_DISPLAY_WIDTH` 等）不会
+ * 参与链接、无冲突风险，保持原样。
  */
 
 #ifndef DSH_PET_SHARED_HAL_HAL_H
@@ -47,20 +64,20 @@ extern "C" {
  *
  * 必须在 `ui_app_init()` 之前调用。成功返回 0，失败返回负数（失败即不可继续）。
  */
-int hal_init(void);
+int dsh_hal_init(void);
 
-/** 与 hal_init() 对称的收尾；固件通常不需要，模拟器退出时调用。 */
-void hal_shutdown(void);
+/** 与 dsh_hal_init() 对称的收尾；固件通常不需要，模拟器退出时调用。 */
+void dsh_hal_shutdown(void);
 
 /** 平台名，仅用于日志（例如 "sdl" / "esp32s3"）。 */
-const char *hal_platform_name(void);
+const char *dsh_hal_platform_name(void);
 
 /*────────────────────────────────────────────────────────────────────────────
  * 显示：把 LVGL 渲染好的 RGB565 矩形提交到面板
  *
  * 共享层（esp32/shared/ui/ui_app.c）里的 flush_cb 只做两件事：
- *   1. 把 lv_area_t 翻译成 hal_rect_t；
- *   2. 调 hal_display_flush()，然后 lv_display_flush_ready()。
+ *   1. 把 lv_area_t 翻译成 dsh_hal_rect_t；
+ *   2. 调 dsh_hal_display_flush()，然后 lv_display_flush_ready()。
  * 所以「像素怎么上屏」完全由平台决定，这正是模拟器与真机共用 UI 代码的关键。
  *──────────────────────────────────────────────────────────────────────────*/
 
@@ -70,7 +87,7 @@ typedef struct hal_rect {
     int16_t y;
     int16_t w;
     int16_t h;
-} hal_rect_t;
+} dsh_hal_rect_t;
 
 /**
  * 把一个 RGB565 矩形提交到面板。
@@ -83,15 +100,15 @@ typedef struct hal_rect {
  *
  * 真机实现提示：SPI DMA 发送 + 等待 transfer done（40MHz 下 320x24 约 3.8ms）。
  * 若将来要做异步 flush，需要给 HAL 增加完成回调，那属于 M2 的性能优化，
- * 届时 UI 侧同步语义不变（hal_display_flush 内部等待）。
+ * 届时 UI 侧同步语义不变（dsh_hal_display_flush 内部等待）。
  */
-void hal_display_flush(const hal_rect_t *area, const uint16_t *pixels);
+void dsh_hal_display_flush(const dsh_hal_rect_t *area, const uint16_t *pixels);
 
 /**
  * 背光开关。板载 LCD_BL(GPIO45) 只有 MOSFET 开关，不支持 PWM 调光，
  * 所以这里只有开/关，没有亮度百分比。
  */
-void hal_display_backlight(bool on);
+void dsh_hal_display_backlight(bool on);
 
 /*────────────────────────────────────────────────────────────────────────────
  * 时间
@@ -99,12 +116,12 @@ void hal_display_backlight(bool on);
 
 /**
  * 单调递增毫秒计数（自启动起）。允许回绕（uint32_t 语义，LVGL 自己处理回绕）。
- * LVGL 的 tick 源：`lv_tick_set_cb(hal_ticks_ms)`。
+ * LVGL 的 tick 源：`lv_tick_set_cb(dsh_hal_ticks_ms)`。
  */
-uint32_t hal_ticks_ms(void);
+uint32_t dsh_hal_ticks_ms(void);
 
 /** 阻塞延时。 */
-void hal_delay_ms(uint32_t ms);
+void dsh_hal_delay_ms(uint32_t ms);
 
 /** 本地墙钟时间（气泡/底盘显示用）。weekday: 0=周日 … 6=周六。 */
 typedef struct hal_datetime {
@@ -115,7 +132,7 @@ typedef struct hal_datetime {
     uint8_t minute;
     uint8_t second;
     uint8_t weekday;
-} hal_datetime_t;
+} dsh_hal_datetime_t;
 
 /**
  * 读取本地墙钟。
@@ -123,19 +140,19 @@ typedef struct hal_datetime {
  * @return true  = 时间可信（PC 模拟器恒为 true；真机在 SNTP 对时/桥接下发时间后为 true）
  *         false = 设备从未校准过时间，UI 必须显示 "--:--" 而不是 1970 年
  */
-bool hal_time_local(hal_datetime_t *out);
+bool dsh_hal_time_local(dsh_hal_datetime_t *out);
 
 /**
  * Unix 毫秒时间戳（UTC），0 = 未校准。
  * 供状态上报 / 帧序号时间戳使用（M1 的 bridge 协议），UI 不用它。
  */
-int64_t hal_time_unix_ms(void);
+int64_t dsh_hal_time_unix_ms(void);
 
 /*────────────────────────────────────────────────────────────────────────────
  * 指针 / 触摸输入
  *
  * 真机是 FT6336G 单点电容触摸；PC 是鼠标。
- * LVGL 的 indev read_cb（shared/ui/ui_app.c）周期调用 hal_pointer_read()，
+ * LVGL 的 indev read_cb（shared/ui/ui_app.c）周期调用 dsh_hal_pointer_read()，
  * 并把「按下/松开」的边沿交给共享层的滑动手势识别。
  *──────────────────────────────────────────────────────────────────────────*/
 
@@ -148,7 +165,7 @@ typedef struct hal_pointer {
      */
     int16_t x;
     int16_t y;
-} hal_pointer_t;
+} dsh_hal_pointer_t;
 
 /**
  * 非阻塞读取当前指针状态。
@@ -156,7 +173,7 @@ typedef struct hal_pointer {
  * @return true  = 平台有指针设备，out 已填好
  *         false = 没有输入设备（例如未来某个无触摸的板子），UI 视指针为常松
  */
-bool hal_pointer_read(hal_pointer_t *out);
+bool dsh_hal_pointer_read(dsh_hal_pointer_t *out);
 
 /*────────────────────────────────────────────────────────────────────────────
  * 日志
@@ -166,11 +183,11 @@ bool hal_pointer_read(hal_pointer_t *out);
  *──────────────────────────────────────────────────────────────────────────*/
 
 typedef enum hal_log_level {
-    HAL_LOG_DEBUG = 0,
-    HAL_LOG_INFO  = 1,
-    HAL_LOG_WARN  = 2,
-    HAL_LOG_ERROR = 3
-} hal_log_level_t;
+    DSH_HAL_LOG_DEBUG = 0,
+    DSH_HAL_LOG_INFO  = 1,
+    DSH_HAL_LOG_WARN  = 2,
+    DSH_HAL_LOG_ERROR = 3
+} dsh_hal_log_level_t;
 
 /**
  * 打印一行日志。
@@ -179,7 +196,7 @@ typedef enum hal_log_level {
  * @param tag   模块名（"ui" / "ui.dock" / "sim" …），实现方负责对齐/截断
  * @param fmt   printf 格式串
  */
-void hal_log(hal_log_level_t level, const char *tag, const char *fmt, ...)
+void dsh_hal_log(dsh_hal_log_level_t level, const char *tag, const char *fmt, ...)
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((format(printf, 3, 4)))
 #endif

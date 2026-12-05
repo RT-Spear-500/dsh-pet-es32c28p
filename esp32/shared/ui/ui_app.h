@@ -4,13 +4,13 @@
  *
  * 典型用法（两端完全一致）：
  *
- *     hal_init();
+ *     dsh_hal_init();
  *     ui_app_set_callbacks(&cbs);   // 可选：不接就只是纯界面
  *     ui_app_init();
- *     for (;;) { ui_app_tick(); hal_delay_ms(2); }   // 固件里是 FreeRTOS 任务循环
+ *     for (;;) { ui_app_tick(); dsh_hal_delay_ms(2); }   // 固件里是 FreeRTOS 任务循环
  *
  * 职责划分：
- *   - 本模块负责 LVGL 初始化、display/indev 注册、flush 路径（经 hal_display_flush）、
+ *   - 本模块负责 LVGL 初始化、display/indev 注册、flush 路径（经 dsh_hal_display_flush）、
  *     基础手势（底部上滑开 Dock、Dock 上下滑收起）与对外状态 API；
  *   - 业务状态（连没连上、播哪个动画、按住说话要不要开麦）一律在固件/模拟器的
  *     应用层，通过回调与这些 setter 交互。
@@ -39,7 +39,7 @@ extern "C" {
  * 初始化 LVGL、注册 320x240 RGB565 display（双 320x24 局部缓冲 + 自定义 flush）
  * 与指针 indev，并创建全部界面。
  *
- * 必须在 hal_init() 之后、且只调用一次。成功返回 0。
+ * 必须在 dsh_hal_init() 之后、且只调用一次。成功返回 0。
  */
 int ui_app_init(void);
 

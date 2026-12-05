@@ -28,11 +28,14 @@ $ErrorActionPreference = 'Stop'
 # 【为什么锁死版本】固件和 PC 模拟器必须用**同一份 LVGL**，否则界面行为会分叉；
 # 版本在这里显式写死，不用"取最新"，避免换机器/换时间后悄悄升级。
 $components = [ordered]@{
-    'lvgl'          = @{ dir = 'lvgl\lvgl';                    ver = '9.3.0'  }
-    'esp_jpeg'      = @{ dir = 'espressif\esp_jpeg';           ver = '1.3.2'  }
-    'esp_codec_dev' = @{ dir = 'espressif\esp_codec_dev';      ver = '1.6.2'  }
-    'led_strip'     = @{ dir = 'espressif\led_strip';          ver = '3.1.1'  }
-    'littlefs'      = @{ dir = 'joltwallet\littlefs';          ver = '1.23.1' }
+    'lvgl'          = @{ dir = 'lvgl\lvgl';                    ver = '9.3.0'     }
+    'esp_jpeg'      = @{ dir = 'espressif\esp_jpeg';           ver = '1.3.2'     }
+    'esp_codec_dev' = @{ dir = 'espressif\esp_codec_dev';      ver = '1.6.2'     }
+    'led_strip'     = @{ dir = 'espressif\led_strip';          ver = '3.1.1'     }
+    'littlefs'      = @{ dir = 'joltwallet\littlefs';          ver = '1.23.1'    }
+    # cjson：IDF 6.1 里已经没有 components/json，JSON 解析必须自带。
+    # 协议全是 JSON，自己手搓解析器不值得。注意版本目录名是 1.7.19~2，但 zip 里是 _2。
+    'cjson'         = @{ dir = 'espressif\cjson';              ver = '1.7.19~2'  }
 }
 
 if (-not (Test-Path -LiteralPath $StorageRoot)) {

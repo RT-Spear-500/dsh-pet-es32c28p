@@ -3,11 +3,11 @@
  * @brief HAL 的 PC（SDL2）实现 —— 真机固件替换的就是这一个文件。
  *
  * 与 esp32/firmware/main/hal/ 的对应关系：
- *   hal_display_flush  → SPI2 + ILI9341 局部刷新（DMA 发送后等待完成）
- *   hal_pointer_read   → FT6336G I2C 0x38 单点触摸（交换 XY、按需翻转）
- *   hal_ticks_ms       → esp_timer_get_time()/1000
- *   hal_time_local     → SNTP/桥接下发的时间（未对时返回 false）
- *   hal_log            → ESP_LOGI/W/E
+ *   dsh_hal_display_flush  → SPI2 + ILI9341 局部刷新（DMA 发送后等待完成）
+ *   dsh_hal_pointer_read   → FT6336G I2C 0x38 单点触摸（交换 XY、按需翻转）
+ *   dsh_hal_ticks_ms       → esp_timer_get_time()/1000
+ *   dsh_hal_time_local     → SNTP/桥接下发的时间（未对时返回 false）
+ *   dsh_hal_log            → ESP_LOGI/W/E
  *
  * 这里用 SDL 的鼠标/时钟/窗口模拟，除此之外**没有任何逻辑差异**：
  * shared/ui 下的代码一行都不用改就能在固件里编译。
@@ -27,20 +27,20 @@
 static bool s_backlight_on = true;
 static uint32_t s_flush_calls;
 
-int hal_init(void)
+int dsh_hal_init(void)
 {
     s_flush_calls = 0;
     s_backlight_on = true;
-    hal_log(HAL_LOG_INFO, "hal", "init (platform=%s)", hal_platform_name());
+    dsh_hal_log(DSH_HAL_LOG_INFO, "hal", "init (platform=%s)", dsh_hal_platform_name());
     return 0;
 }
 
-void hal_shutdown(void)
+void dsh_hal_shutdown(void)
 {
-    hal_log(HAL_LOG_INFO, "hal", "shutdown (flush calls: %u)", (unsigned)s_flush_calls);
+    dsh_hal_log(DSH_HAL_LOG_INFO, "hal", "shutdown (flush calls: %u)", (unsigned)s_flush_calls);
 }
 
-const char *hal_platform_name(void)
+const char *dsh_hal_platform_name(void)
 {
     return "sdl-sim";
 }
@@ -49,43 +49,43 @@ const char *hal_platform_name(void)
  * 显示
  *──────────────────────────────────────────────────────────────────────────*/
 
-void hal_display_flush(const hal_rect_t *area, const uint16_t *pixels)
+void dsh_hal_display_flush(const dsh_hal_rect_t *area, const uint16_t *pixels)
 {
     if (area == NULL || pixels == NULL) {
         return;
     }
     if (s_flush_calls == 0) {
-        hal_log(HAL_LOG_DEBUG, "hal.disp", "first flush: %dx%d at (%d,%d)", (int)area->w,
+        dsh_hal_log(DSH_HAL_LOG_DEBUG, "hal.disp", "first flush: %dx%d at (%d,%d)", (int)area->w,
                 (int)area->h, (int)area->x, (int)area->y);
     }
     s_flush_calls++;
     sim_display_blit(area->x, area->y, area->w, area->h, pixels);
 }
 
-void hal_display_backlight(bool on)
+void dsh_hal_display_backlight(bool on)
 {
     if (s_backlight_on == on) {
         return;
     }
     s_backlight_on = on;
-    hal_log(HAL_LOG_INFO, "hal.disp", "backlight %s", on ? "on" : "off");
+    dsh_hal_log(DSH_HAL_LOG_INFO, "hal.disp", "backlight %s", on ? "on" : "off");
 }
 
 /*────────────────────────────────────────────────────────────────────────────
  * 时间
  *──────────────────────────────────────────────────────────────────────────*/
 
-uint32_t hal_ticks_ms(void)
+uint32_t dsh_hal_ticks_ms(void)
 {
     return (uint32_t)SDL_GetTicks64();
 }
 
-void hal_delay_ms(uint32_t ms)
+void dsh_hal_delay_ms(uint32_t ms)
 {
     SDL_Delay(ms);
 }
 
-bool hal_time_local(hal_datetime_t *out)
+bool dsh_hal_time_local(dsh_hal_datetime_t *out)
 {
     if (out == NULL) {
         return false;
@@ -111,7 +111,7 @@ bool hal_time_local(hal_datetime_t *out)
     return true;
 }
 
-int64_t hal_time_unix_ms(void)
+int64_t dsh_hal_time_unix_ms(void)
 {
 #if defined(TIME_UTC)
     struct timespec ts;
@@ -128,7 +128,7 @@ int64_t hal_time_unix_ms(void)
  * 指针 / 触摸
  *──────────────────────────────────────────────────────────────────────────*/
 
-bool hal_pointer_read(hal_pointer_t *out)
+bool dsh_hal_pointer_read(dsh_hal_pointer_t *out)
 {
     if (out == NULL) {
         return false;
@@ -141,14 +141,14 @@ bool hal_pointer_read(hal_pointer_t *out)
  * 日志
  *──────────────────────────────────────────────────────────────────────────*/
 
-void hal_log(hal_log_level_t level, const char *tag, const char *fmt, ...)
+void dsh_hal_log(dsh_hal_log_level_t level, const char *tag, const char *fmt, ...)
 {
     static const char level_chars[] = { 'D', 'I', 'W', 'E' };
     const char level_char = ((unsigned)level < sizeof(level_chars)) ? level_chars[level] : '?';
     const char *safe_tag = (tag != NULL) ? tag : "?";
     const char *safe_fmt = (fmt != NULL) ? fmt : "";
 
-    fprintf(stderr, "[%6u ms][%c] %-10s | ", (unsigned)hal_ticks_ms(), level_char, safe_tag);
+    fprintf(stderr, "[%6u ms][%c] %-10s | ", (unsigned)dsh_hal_ticks_ms(), level_char, safe_tag);
 
     va_list ap;
     va_start(ap, fmt);
