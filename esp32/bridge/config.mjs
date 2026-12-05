@@ -105,11 +105,48 @@ export function detectLanIps() {
 }
 
 /**
+ * 从本机网卡里挑一块"最像设备该连的那块"。
+ *
+ * 为什么需要：笔记本换网络（家里/公司/热点）后 WLAN 的 IPv4 会变，写死的 `bindIp`
+ * 第二天就启动不了。实测本项目就撞上过：配置里是 10.217.235.36，一觉醒来网卡变成
+ * 10.193.3.106，bridge 直接拒绝启动。
+ *
+ * 排序原则（越靠前越优先）：
+ *   1. 排除虚拟/隧道网卡（VMware、Hyper-V vEthernet、Radmin、Tailscale…）——
+ *      它们也能 bind，但设备永远连不上；
+ *   2. 名字像无线网卡的优先（WLAN / Wi-Fi / 无线 / Wireless）；
+ *   3. 私有网段优先，且 192.168 > 10 > 172.16-31（家用路由更常见 192.168）；
+ *   4. 最后才按网卡名稳定排序兜底。
+ *
+ * @param {Array<{iface: string, address: string}>} ips - `detectLanIps()` 的结果。
+ * @returns {{iface: string, address: string} | null} 没得挑时返回 null。
+ */
+export function chooseAutoLanIp(ips) {
+  const VIRTUAL = /vEthernet|VMware|VirtualBox|Hyper-V|WSL|Docker|Radmin|Tailscale|ZeroTier|Loopback|Bluetooth|蓝牙|Npcap|TAP-Windows/i;
+  const WIRELESS = /WLAN|Wi-?Fi|Wireless|无线|Wifi/i;
+  const candidates = (Array.isArray(ips) ? ips : []).filter((i) => i && typeof i.address === 'string');
+  if (candidates.length === 0) return null;
+  const score = (i) => {
+    let s = 0;
+    if (VIRTUAL.test(i.iface)) s -= 1000;
+    if (WIRELESS.test(i.iface)) s += 100;
+    if (/^192\.168\./.test(i.address)) s += 30;
+    else if (/^10\./.test(i.address)) s += 20;
+    else if (/^172\.(1[6-9]|2\d|3[01])\./.test(i.address)) s += 10;
+    return s;
+  };
+  return [...candidates].sort((a, b) => score(b) - score(a) || a.iface.localeCompare(b.iface))[0];
+}
+
+/**
  * 校验并收窄 `bindIp`：必须是本机某块网卡上的 IPv4 字面量，通配地址直接拒绝。
+ *
+ * 特殊值 `auto`：按 `chooseAutoLanIp()` 的排序自动选一块网卡。**它仍然只会绑定
+ * 一个具体地址**，绝不等于放开通配——安全检查的语义不受影响。
  *
  * @param {unknown} raw - 配置里的原值。
  * @returns {string} 通过校验的 IPv4 字面量。
- * @throws {ConfigError} 空值 / 通配 / 非 IP / 非本机地址。
+ * @throws {ConfigError} 空值 / 通配 / 非 IP / 非本机地址 / auto 但无网卡。
  */
 export function assertBindIp(raw) {
   const value = typeof raw === 'string' ? raw.trim() : '';
@@ -118,10 +155,17 @@ export function assertBindIp(raw) {
       .map((i) => `${i.iface}=${i.address}`)
       .join('、');
     throw new ConfigError(
-      `bindIp 未配置：必须显式填本机 WLAN 网卡的 IPv4 地址（禁止通配绑定）。` +
+      `bindIp 未配置：填本机 WLAN 网卡的 IPv4 地址，或直接填 "auto" 让它自动选（禁止通配绑定）。` +
         (hint ? `本机可用：${hint}` : '本机没有检测到非回环 IPv4 地址。') +
         '；仅本机自测可填 127.0.0.1。',
     );
+  }
+  if (value.toLowerCase() === 'auto') {
+    const pick = chooseAutoLanIp(detectLanIps());
+    if (!pick) {
+      throw new ConfigError('bindIp=auto 但本机没有检测到非回环 IPv4 地址（网卡没起来？）。');
+    }
+    return pick.address;
   }
   if (WILDCARD_BINDS.has(value)) {
     throw new ConfigError(
@@ -215,6 +259,11 @@ export function normalizeConfig(raw, meta = {}) {
 
   const dshBase = assertDshBase(raw.dshBase ?? 'http://127.0.0.1:58428/dsh-pet-7340');
   const bindIp = assertBindIp(raw.bindIp);
+  const bindIpAuto = String(raw.bindIp ?? '').trim().toLowerCase() === 'auto';
+  if (bindIpAuto) {
+    // 明确记一笔：用户可能以为"auto"是放开通配，这里说清楚仍然只绑一个具体地址。
+    warn('info', `bindIp=auto → 本次绑定 ${bindIp}（仍然只绑一块网卡，不是通配；换网后重启会自动重选）`);
+  }
 
   const portRaw = raw.port === undefined ? 8790 : raw.port;
   const port = intIn(portRaw, 8790, 0, 65535);
@@ -289,6 +338,7 @@ export function normalizeConfig(raw, meta = {}) {
     token,
     dshBase,
     bindIp,
+    bindIpAuto,
     port,
     maxfps,
     petId,

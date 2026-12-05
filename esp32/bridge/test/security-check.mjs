@@ -13,6 +13,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -140,6 +141,24 @@ await test('assertBindIp：通配/非法地址全部拒绝', () => {
   }
   assert.equal(assertBindIp('127.0.0.1'), '127.0.0.1');
   return '0.0.0.0 / * / :: 等全部拒绝';
+});
+
+await test('assertBindIp：auto 会解析成一个具体地址，不等于放开通配', () => {
+  // 这条很重要：用户看到 "auto" 容易以为"图省事就不限地址了"。
+  // 实际必须仍然只绑定一块网卡，安全检查的语义不能被 auto 削弱。
+  let resolved;
+  try {
+    resolved = assertBindIp('auto');
+  } catch (error) {
+    // 没有非回环网卡的环境（CI/离线）允许抛错，但必须是"没有网卡"这种原因
+    assert.match(String(error?.message ?? ''), /没有检测到|auto/, 'auto 失败时要说清是没有网卡');
+    return '本机无非回环网卡，auto 按预期拒绝';
+  }
+  assert.equal(typeof resolved, 'string');
+  assert.equal(net.isIP(resolved), 4, `auto 必须解析成 IPv4 字面量，实际 ${resolved}`);
+  assert.ok(!/^0\.0\.0\.0$|^::$/.test(resolved), `auto 绝不能解析成通配地址，实际 ${resolved}`);
+  assert.notEqual(resolved, 'localhost');
+  return `auto → ${resolved}（仍是单播地址）`;
 });
 
 await test('assertDshBase：只允许回环地址', () => {
