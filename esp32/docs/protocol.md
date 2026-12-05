@@ -131,6 +131,7 @@ bridge → 设备的**二进制**消息：
 | `asr_failed` | 语音识别失败 | 气泡显示"没听清，再说一次" |
 | `confirm_required` | 未确认就派活 | 回到确认界面 |
 | `rate_limited` | 请求过频 | 静默退避 |
+| `no_credential` | **bridge 侧**缺少 `DEEPSEEK_API_KEY`，无法起模型回合 | 提示"请到电脑上配置 Key"；**不要**当成任务失败 |
 | `dry_run` | bridge 处于演练模式，未真正派活 | 显示"演练模式"，不当成失败 |
 | `bad_request` | 请求字段不合法 | 记录日志 |
 | `dispatch_failed` | 子进程启动失败 | 播报"派活失败" |

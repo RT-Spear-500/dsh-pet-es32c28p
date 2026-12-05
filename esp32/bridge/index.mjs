@@ -21,7 +21,7 @@
 import { ConfigError, loadConfig, parseCliArgs } from './config.mjs';
 import { createLogger, maskToken, sleep } from './log.mjs';
 import { createDshPetClient, DshTimeoutError, DshUnreachableError, PetApiError } from './dsh-pet.mjs';
-import { choosePetId, createStateProjector, projectState } from './state-projector.mjs';
+import { choosePetId, createStateProjector, listPetInstances, projectState } from './state-projector.mjs';
 import { createDispatcher } from './dispatch.mjs';
 import { createAudioService } from './audio.mjs';
 import { createFrameService } from './frames.mjs';
@@ -49,11 +49,90 @@ const USAGE = `dsh-pet bridge（ESP32 桌宠 ⇄ DeepSeek Harness）
   --no-audio             关闭音频（TTS/ASR 转发）
   --allow-live-dispatch  显式允许真实 spawn「dsh headless」（覆盖 dispatch.dryRun=true）
   --print-config         打印生效配置（token 脱敏）后退出
+  --list-pets            列出 DSH 里所有宠物实例，帮你挑 petId 后退出
   -h, --help             显示本帮助
 
 安全：只绑一块网卡的具体 IPv4 + token 鉴权；DSH 的无鉴权路由永不经由 bridge 暴露。
 文档：esp32/bridge/README.md；协议：esp32/docs/protocol.md。
 `;
+
+/**
+ * `--list-pets`：列出 DSH 里所有宠物实例，供用户挑一个填进 `petId`。
+ *
+ * 为什么需要它：dsh-pet 允许配置多个宠物实例，而**只有出现在 `/state.pets` 里的实例
+ * 才有状态**。用户的 `main` 主宠可以是 `display:"none"`（隐藏），那种情况下它根本
+ * 不进 `/state.pets` —— 设备照 `main` 去取，就永远是空表情。所以先让人看清
+ * "有哪些 id、哪只有状态"，再用 `petId` 钉住，比自动猜可靠。
+ *
+ * 只读：不写 DSH 配置，不改 `/pet-display`，不 spawn 任何子进程。
+ *
+ * @param {object} config - 生效配置。
+ * @param {object} log - 日志器。
+ * @returns {Promise<void>}
+ */
+async function printPetChoices(config, log) {
+  const dsh = createDshPetClient({ baseUrl: config.dshBase, petId: '', logger: log });
+  const cfg = await dsh.getConfig();
+  const instances = listPetInstances(cfg);
+  // getState() 立即返回全量快照（不带 since/timeout），不要为列清单挂 10 秒长轮询
+  const state = await dsh.getState().catch(() => null);
+  const statePets = state?.pets && typeof state.pets === 'object' ? state.pets : {};
+  const present = new Set(Object.keys(statePets));
+
+  if (instances.length === 0) {
+    console.log('DSH 的 /config 里没有任何宠物实例（pets[] 为空）。');
+    console.log('请先在 dsh-pet 里配置至少一只宠物。');
+    return;
+  }
+
+  // choosePetId 的 statePets 要的是**数组**（内部再转 Set）；传 Set 会被当成"没有信息"，
+  // 那它就会无脑返回 main —— 而 main 恰恰可能是 display:none 的那只，正是要避开的坑。
+  const chosen = choosePetId(cfg, { preferred: config.petId, statePets: [...present] });
+
+  console.log('DSH 里的宠物实例（* = 有实时状态，设备能显示表情）：\n');
+  const rows = instances.map((p) => {
+    const has = present.has(p.id);
+    const leaves = has ? statePets[p.id] : null;
+    const anim = leaves?.anim?.data?.name ?? leaves?.anim?.data?.url ?? '';
+    const sayLen = typeof leaves?.say?.data?.text === 'string' ? leaves.say.data.text.length : 0;
+    return {
+      id: p.id,
+      mark: has ? '*' : ' ',
+      name: p.name,
+      display: p.display || '(空)',
+      anim: has ? (anim || '(无动画)') : '—',
+      say: has ? (sayLen > 0 ? `气泡 ${sayLen} 字` : '无气泡') : '—',
+      note: [
+        p.display === 'none' ? 'display=none，设备拿不到它的状态' : '',
+        chosen && chosen.id === p.id ? '← 当前会被选中' : '',
+      ].filter(Boolean).join('；'),
+    };
+  });
+
+  const w = (s, n) => String(s) + ' '.repeat(Math.max(0, n - [...String(s)].length));
+  console.log(`${w('  id', 14)}${w('名称', 16)}${w('display', 10)}${w('状态', 12)}备注`);
+  console.log('  ' + '─'.repeat(66));
+  for (const r of rows) {
+    console.log(`  ${w(r.id, 12)}${w(r.name, 16)}${w(r.display, 10)}${w(r.anim, 12)}${r.note}`);
+    if (r.mark === '*') console.log(`  ${w('', 12)}${w('', 16)}${w('', 10)}${w(r.say, 12)}`);
+  }
+
+  console.log('');
+  if (config.petId !== '') {
+    if (chosen?.missingPreferred) {
+      console.log(`⚠ 配置里的 petId="${config.petId}" 不存在，实际会回落到 "${chosen.id}"。`);
+    } else {
+      console.log(`当前配置 petId="${config.petId}"，已生效。`);
+    }
+  } else {
+    console.log(`当前没有配 petId（自动选择模式）。现在会选中 "${chosen?.id ?? '(无)'}"。`);
+  }
+  const pick = instances.find((p) => present.has(p.id)) ?? instances[0];
+  console.log('');
+  console.log('想钉住某一只，把下面这行写进 esp32/bridge/config.local.json（顶层字段）：');
+  console.log(`  "petId": ${JSON.stringify(pick.id)},`);
+  console.log('改完重启 bridge 生效；写错 id 会回落到第一只并在日志里警告。');
+}
 
 /**
  * 主流程。
@@ -96,6 +175,10 @@ async function main() {
 
   if (cli.printConfig) {
     console.log(JSON.stringify({ ...config, token: maskToken(config.token) }, null, 2));
+    return;
+  }
+  if (cli.listPets) {
+    await printPetChoices(config, logger.child('pets'));
     return;
   }
 

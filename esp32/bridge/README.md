@@ -175,6 +175,46 @@ node index.mjs --config <path> --bindIp <ipv4> --port <n> --assets <dir> --dsh-b
 
 `/state` 里没有宠物名（只有 id），所以名字从 `/config` 缓存，`sections.config.counter` 变化时重拉。
 
+#### 用 `--list-pets` 先看清有哪些 id（推荐）
+
+别猜 id，直接让 bridge 列出来：
+
+```bash
+node index.mjs --list-pets
+```
+
+本机实测输出（2026-12-05）：
+
+```
+DSH 里的宠物实例（* = 有实时状态，设备能显示表情）：
+
+  id          名称              display   状态          备注
+  ──────────────────────────────────────────────────────────────────
+  main        蓝毛小女仆           none      —           display=none，设备拿不到它的状态
+  pet-2       Claude          web       待机呼吸休闲      ← 当前会被选中
+                                        气泡 81 字
+
+当前没有配 petId（自动选择模式）。现在会选中 "pet-2"。
+
+想钉住某一只，把下面这行写进 esp32/bridge/config.local.json（顶层字段）：
+  "petId": "pet-2",
+```
+
+这张表把本项目的核心取舍暴露得很清楚：
+
+| 你钉住谁 | 设备上看到什么 |
+|---|---|
+| `"petId": "main"`（蓝毛小女仆，`display:"none"`） | 造型是你要的那只，但**没有气泡、没有动画更新** —— 因为 `display:none` 的宠物不进 `/state.pets`，压根没有状态可读 |
+| `"petId": "pet-2"`（Claude，`display:"web"`） | 完整体验：气泡、动画、工作状态都在 |
+| 不配（自动） | 启动时选"有状态的那只"，即 `pet-2` |
+
+想让**女仆也活起来**，只能在 dsh-pet 配置里把 `main` 的 `display` 从 `none` 改成 `web`
+（`autoFixPetDisplay:true` 可以让 bridge 帮你改，但那是**改用户的 DSH 配置**，默认关闭；
+也可以随时用 `POST /pet-display` 改回去）。这是产品决定，不是技术限制。
+
+`--list-pets` 是**纯只读**的：只发 `/config` 与 `/state` 两个 GET，不写 DSH 配置、不碰 `/pet-display`、
+不 spawn 任何子进程。
+
 ### 5.2 `surface=any`：为什么所有动作路由都带它
 
 dsh-pet 的很多动作路由（`/anim`、`/chat`、`/whisper`…）会校验 `?surface=`：宠物 `display:none` 时，
@@ -245,6 +285,35 @@ esp32/assets-out/<动画名>/manifest.json
 ---
 
 ## 7. 派活（`dispatch.mjs`）
+
+### 7.0 前提：子进程必须能拿到模型凭证（**实测踩到过，必看**）
+
+`dsh headless` 是一个**独立子进程**，它**不会**继承桌面应用存在凭据服务里的 API Key，
+只认环境变量。2026-12-05 在本机真跑一次，事件流结构与预期完全一致，但结论是失败：
+
+```
+{"type":"session","sessionId":"session-ab8100fa-…","cwd":"D:\\Custom_Programs\\ESP32"}
+{"type":"status","phase":"turn_start","turn":1}
+{"type":"status","phase":"step_start","turn":1,"step":1}
+{"type":"status","phase":"step_end","turn":1,"step":1}
+{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"error","error":{
+   "message":"llm-deepseek: no API key for provider route \"deepseek-official\"; …",
+   "code":"MISSING_CREDENTIAL"}}}
+{"type":"final","sessionId":"…","reason":{"kind":"error",…},"text":""}
+```
+
+所以：
+
+- **启动 bridge 的那个环境**里要有 `DEEPSEEK_API_KEY`，例如 PowerShell：
+  ```powershell
+  $env:DEEPSEEK_API_KEY = 'sk-…'
+  node index.mjs --allow-live-dispatch
+  ```
+- bridge 会把这种情况转成设备错误码 **`no_credential`**（而不是笼统的 `dispatch_failed`），
+  文案是"桥接缺少 DEEPSEEK_API_KEY"，设备据此提示去电脑上配置，不会误导成"任务失败"。
+- 好消息：这条链路的结构是完全正确的 —— `session` → `status turn_start/step_start/step_end/turn_end`
+  → `final`，`final.reason.kind` 三态可直接用于判定成功/失败/无凭证。
+  也就是说剩下的只是**配一个环境变量**，协议与解析逻辑不用改。
 
 ### 7.1 两道闸
 

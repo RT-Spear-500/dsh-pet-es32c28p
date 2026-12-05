@@ -362,6 +362,9 @@ export function parseCliArgs(argv) {
       case '--print-config':
         out.printConfig = true;
         break;
+      case '--list-pets':
+        out.listPets = true;
+        break;
       default:
         throw new ConfigError(`未知参数：${arg}（--help 查看支持项）`);
     }

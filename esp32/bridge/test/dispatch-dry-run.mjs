@@ -17,6 +17,7 @@ import {
   buildSpawnPlan,
   createDispatcher,
   createNdjsonCollector,
+  isCredentialError,
   parseNdjsonLine,
   resolveExecutable,
 } from '../dispatch.mjs';
@@ -330,7 +331,25 @@ try {
   console.log(`  （本机解析失败：${error instanceof Error ? error.message : String(error)}）`);
 }
 
+// ── 凭证缺失必须与"任务失败"区分开 ───────────────────────────────────────────
+// 这条断言用的是**真实首跑拿到的** final.reason.error 原文（2026-12-05 实测）：
+// dsh headless 是独立子进程，读不到桌面应用凭据服务里的 Key，只能读环境变量。
+// 若不单独识别，设备上会显示"派活失败"，而用户实际只需要配个 DEEPSEEK_API_KEY。
+{
+  const real =
+    'llm-deepseek: no API key for provider route "deepseek-official"; store DEEPSEEK_API_KEY ' +
+    'through the credentials service (the web Models page writes it), or export DEEPSEEK_API_KEY ' +
+    'in the launching environment';
+  assert.equal(isCredentialError({ code: 'MISSING_CREDENTIAL', message: real }), true);
+  assert.equal(isCredentialError({ message: real }), true, '仅凭 message 也要认出来（code 可能换名）');
+  assert.equal(isCredentialError({ code: 'CONFIG_ERROR', message: '模型不存在' }), false);
+  assert.equal(isCredentialError(null), false);
+  assert.equal(isCredentialError({}), false);
+  pass('凭证缺失被单独识别（MISSING_CREDENTIAL → no_credential，不当成任务失败）');
+}
+
 const failed = results.filter((r) => !r.ok);
+
 console.log('\n══════════════════════════════════════════');
 console.log(`结果：${results.length - failed.length}/${results.length} 通过`);
 if (failed.length > 0) {

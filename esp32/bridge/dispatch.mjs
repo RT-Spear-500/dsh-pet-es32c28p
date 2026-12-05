@@ -66,6 +66,26 @@ export class DispatchConfigError extends Error {
 }
 
 /**
+ * 判断 final.reason.error 是不是"没凭证"这一类。
+ *
+ * 为什么单独认它：`dsh headless` 是**独立子进程**，读不到桌面应用存在凭据服务里的
+ * API Key，只能读环境变量。首跑实测得到：
+ *   code = "MISSING_CREDENTIAL"
+ *   message = 'llm-deepseek: no API key for provider route "deepseek-official"…'
+ * 这属于**bridge 的部署配置问题**，不该按"任务失败"报给设备 ——
+ * 否则用户看到的是"派活失败"，实际只需要配个环境变量。
+ *
+ * 用 code 优先、message 关键字兜底（CLI 版本变化时 code 可能换名）。
+ */
+export function isCredentialError(err) {
+  if (!err || typeof err !== 'object') return false;
+  const code = typeof err.code === 'string' ? err.code : '';
+  if (code === 'MISSING_CREDENTIAL' || code === 'NO_CREDENTIAL' || code === 'AUTH_FAILED') return true;
+  const msg = typeof err.message === 'string' ? err.message : '';
+  return /no API key|MISSING_CREDENTIAL|DEEPSEEK_API_KEY|unauthor|invalid api key/i.test(msg);
+}
+
+/**
  * 在 PATH 里解析可执行文件（Windows 下 `dsh` 实际是 `dsh.cmd`，Node 不会自动补 PATHEXT）。
  *
  * @param {string} bin - 配置里的 `dispatch.bin`。
@@ -561,6 +581,24 @@ export function createDispatcher(opts) {
             phase: 'error',
             code: 'dispatch_failed',
             text: outcome.errors[0],
+            exitCode: outcome.exitCode,
+            stderrTail: stderrTail.trim(),
+            sessionId: outcome.sessionId,
+            toolCalls: outcome.toolCalls,
+          });
+          return;
+        }
+        // 凭证缺失要和"任务失败"分开报：这是**桥接的配置问题**，不是用户的活干砸了。
+        // 实测首跑会得到 final.reason.error.code = "MISSING_CREDENTIAL"，
+        // 因为 dsh headless 是**独立子进程**，拿不到桌面应用存在凭据服务里的 API Key，
+        // 只能读环境变量。设备上必须能一眼看出"该去配 Key 了"，而不是显示派活失败。
+        if (!outcome.ok && outcome.reasonError && isCredentialError(outcome.reasonError)) {
+          settle({
+            ok: false,
+            phase: 'error',
+            code: 'no_credential',
+            text: '桥接缺少 DEEPSEEK_API_KEY：请在本机环境变量里配置后重启 bridge',
+            detail: String(outcome.reasonError.message ?? ''),
             exitCode: outcome.exitCode,
             stderrTail: stderrTail.trim(),
             sessionId: outcome.sessionId,
