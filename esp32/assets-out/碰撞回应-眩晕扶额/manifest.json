@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "碰撞回应-眩晕扶额",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 202,
+    "y": 32,
+    "w": 240,
+    "h": 302
+  },
+  "width": 200,
+  "height": 252,
+  "frames": 217,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 3433413
+}

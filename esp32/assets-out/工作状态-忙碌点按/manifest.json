@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "工作状态-忙碌点按",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 174,
+    "y": 4,
+    "w": 274,
+    "h": 330
+  },
+  "width": 200,
+  "height": 241,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 3504827
+}

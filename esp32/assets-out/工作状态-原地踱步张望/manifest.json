@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "工作状态-原地踱步张望",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 182,
+    "y": 38,
+    "w": 260,
+    "h": 298
+  },
+  "width": 200,
+  "height": 229,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 3505934
+}

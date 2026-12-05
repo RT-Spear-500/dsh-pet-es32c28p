@@ -59,10 +59,12 @@ esp32/firmware/managed_components/
 esp32/pc-sim/build/
 esp32/pc-sim/__pycache__/
 
-# 烘焙产物（几十 MB 的帧序列，由 esp32/bake 再生，不入库）
-esp32/assets-out/
-# 但烘焙清单要入库，方便 diff 出"素材集合变了"
-!esp32/assets-out/**/manifest.json
+# 烘焙产物（约 49 MB 的帧序列，由 esp32/bake 再生，不入库）
+# 但**每个动画的 manifest.json 要入库**，这样能 diff 出"素材集合/参数变了"。
+# 注意写法：不能写 `esp32/assets-out/`（整目录被忽略后，git 根本不会进去看，
+# 后面的 `!` 规则一律失效），必须只忽略动画目录**内部**的内容，再单独放行 manifest。
+esp32/assets-out/*/*
+!esp32/assets-out/*/manifest.json
 
 # bridge 的 Node 依赖与本地凭据
 esp32/bridge/node_modules/

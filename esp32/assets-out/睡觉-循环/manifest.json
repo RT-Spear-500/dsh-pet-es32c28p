@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "睡觉-循环",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 130,
+    "y": 36,
+    "w": 300,
+    "h": 302
+  },
+  "width": 200,
+  "height": 201,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2558213
+}
