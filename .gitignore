@@ -47,7 +47,10 @@ dsh-pet/dist-app/
 # ══════════════════════════════════════════════════════════════════════════
 
 # 第三方源码：由 esp32/scripts/fetch-third-party.ps1 从本机离线组件仓解出，不入库
-esp32/third_party/
+# 例外：lv_conf.h 必须入库 —— 它是固件与 PC 模拟器**共用**的 LVGL 配置唯一真源，
+# 丢了它两端就会各自跑在默认配置上（而且改了不会触发重编，极难发现）。
+esp32/third_party/*
+!esp32/third_party/lv_conf.h
 
 # ESP-IDF 构建产物与本地配置（配置的真源是 firmware/sdkconfig.defaults）
 esp32/firmware/build/

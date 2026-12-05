@@ -1,0 +1,96 @@
+/**
+ * @file ui_app.h
+ * @brief 共享 UI 的唯一入口 —— PC 模拟器与 ESP-IDF 固件都只调这一个头文件。
+ *
+ * 典型用法（两端完全一致）：
+ *
+ *     hal_init();
+ *     ui_app_set_callbacks(&cbs);   // 可选：不接就只是纯界面
+ *     ui_app_init();
+ *     for (;;) { ui_app_tick(); hal_delay_ms(2); }   // 固件里是 FreeRTOS 任务循环
+ *
+ * 职责划分：
+ *   - 本模块负责 LVGL 初始化、display/indev 注册、flush 路径（经 hal_display_flush）、
+ *     基础手势（底部上滑开 Dock、Dock 上下滑收起）与对外状态 API；
+ *   - 业务状态（连没连上、播哪个动画、按住说话要不要开麦）一律在固件/模拟器的
+ *     应用层，通过回调与这些 setter 交互。
+ *
+ * **固件原样编译清单**：esp32/shared/hal/hal.h + esp32/shared/ui/ 下全部 .c/.h 文件。
+ * 固件只需要提供 hal.h 的 ESP-IDF 实现（M1）。
+ */
+
+#ifndef DSH_PET_SHARED_UI_APP_H
+#define DSH_PET_SHARED_UI_APP_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "ui/ui_types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 生命周期
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/**
+ * 初始化 LVGL、注册 320x240 RGB565 display（双 320x24 局部缓冲 + 自定义 flush）
+ * 与指针 indev，并创建全部界面。
+ *
+ * 必须在 hal_init() 之后、且只调用一次。成功返回 0。
+ */
+int ui_app_init(void);
+
+/** 注册应用层回调（在 ui_app_init() 前后调用都可以）。 */
+void ui_app_set_callbacks(const ui_app_cbs_t *cbs);
+
+/**
+ * 驱动 LVGL 定时器与共享状态机：内部调用 lv_timer_handler()。
+ * 主循环里尽量频繁调用（建议 >= 60Hz）；空闲时开销很小。
+ */
+void ui_app_tick(void);
+
+/**
+ * 强制整屏重绘一次并立即刷新（截图模式 / 首帧兜底用）。
+ * 真机正常运行时不需要调用。
+ */
+void ui_app_render_now(void);
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 状态驱动（应用层 → UI）
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/** 在顶部气泡显示一句台词（UTF-8，带打字机效果）。NULL/空串视为清空。 */
+void ui_set_bubble_text(const char *utf8);
+
+/** 清空气泡台词。 */
+void ui_clear_bubble(void);
+
+/** 切换宠物情绪（状态点颜色 + 状态文字 + 状态环颜色）。 */
+void ui_set_mood(ui_mood_t mood);
+
+/** 状态环进度，0..1000 千分比（工作进度 / 录音时长）。 */
+void ui_set_status_ring(int32_t permille);
+
+/** 打开 Dock 菜单（等同底盘菜单按钮 / 底部上滑）。 */
+void ui_dock_open(void);
+
+/** 收起 Dock 菜单。 */
+void ui_dock_close(void);
+
+/** Dock 是否打开（含滑入动画中）。 */
+bool ui_dock_is_open(void);
+
+/**
+ * 外部同步「按住说话」按下态（例如固件录音状态与触摸事件不同步时）。
+ * 一般不需要：按钮自己的按下/松开事件已经会更新外观。
+ */
+void ui_set_ptt_pressed(bool pressed);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DSH_PET_SHARED_UI_APP_H */

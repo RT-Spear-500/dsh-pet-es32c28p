@@ -30,8 +30,18 @@ CONFIG_COMPILER_OPTIMIZATION_PERF=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
-# ── LVGL 配置走 third_party/lv_conf.h，**不要**在 menuconfig 里改 LVGL 组件选项
-#    （lv_conf.h 存在时 LVGL 会忽略 Kconfig 的 CONFIG_LV_*，改了也不生效，徒增困惑）
+# ── LVGL 配置：唯一真源是 third_party/lv_conf.h，与 PC 模拟器共用同一份 ──
+#
+# 这里必须显式关掉 LV_CONF_SKIP。LVGL 的 IDF Kconfig 把 `default y`，语义是
+# "不使用 lv_conf.h，改用 sdkconfig 里的 CONFIG_LV_* 系列"。
+# 若保持默认，会出现两个后果，且都不报错、极难发现：
+#   1) third_party/lv_conf.h 被**完全忽略**，固件实际跑在 Kconfig 默认值上
+#      （字体全关、日志关、分配器不同）——与模拟器行为不一致；
+#   2) 改 lv_conf.h 不会触发任何重编（它压根不是编译依赖），
+#      于是"改了配置但固件没变"，烧进去才发现。
+# 关掉之后：lv_conf.h 生效，Kconfig 里那些 CONFIG_LV_* 变成无效项（忽略即可，
+# 不要去 menuconfig 里调它们，调了也不生效）。
+# CONFIG_LV_CONF_SKIP is not set
 
 # ── 日志：默认 info，固件里用 ESP_LOGI 打点 ──
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y

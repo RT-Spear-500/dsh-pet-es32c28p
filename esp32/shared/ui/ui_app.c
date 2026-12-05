@@ -1,0 +1,372 @@
+/**
+ * @file ui_app.c
+ * @brief LVGL 初始化 / display & indev 注册 / flush 路径 / 基础手势 / 对外 API。
+ *
+ * 这个文件是「模拟器与真机共用同一条渲染路径」的关键：
+ *   LVGL 渲染 → flush_cb → hal_display_flush() → 平台（SDL 纹理 / SPI DMA）
+ * 所以模拟器里看到的局部刷新行为、缓冲几何、颜色格式，与真机一致；
+ * 唯一被替换的是 hal_* 的实现。
+ */
+
+#include "ui/ui_app.h"
+
+#include <stdint.h>
+#include <string.h>
+
+#include "hal/hal.h"
+#include "lvgl.h"
+#include "ui/ui_bar.h"
+#include "ui/ui_bubble.h"
+#include "ui/ui_dock.h"
+#include "ui/ui_layout.h"
+#include "ui/ui_stage.h"
+#include "ui/ui_theme.h"
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 绘制缓冲
+ *
+ * 与真机相同的几何：两块 320x24 的 RGB565 局部缓冲（各 15,360 B，共 30 KB），
+ * PARTIAL 模式。保持同一套缓冲几何，版面/刷新类 bug 在 PC 上就会暴露，
+ * 而不是等到上板才发现（真机满屏一帧 153,600 B，40MHz SPI 约 31ms，必须局部刷新）。
+ *──────────────────────────────────────────────────────────────────────────*/
+
+#define UI_DRAW_BUF_LINES 24
+#define UI_DRAW_BUF_BYTES (HAL_DISPLAY_WIDTH * UI_DRAW_BUF_LINES * (int)sizeof(uint16_t))
+
+LV_ATTRIBUTE_MEM_ALIGN static uint16_t s_draw_buf1[HAL_DISPLAY_WIDTH * UI_DRAW_BUF_LINES];
+LV_ATTRIBUTE_MEM_ALIGN static uint16_t s_draw_buf2[HAL_DISPLAY_WIDTH * UI_DRAW_BUF_LINES];
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 基础手势参数
+ *──────────────────────────────────────────────────────────────────────────*/
+
+#define SWIPE_BOTTOM_BAND 64  /**< 起手点必须落在屏幕底部这么多像素内 */
+#define SWIPE_OPEN_DY (-28)   /**< 上滑至少 28px 才展开 Dock */
+#define SWIPE_CLOSE_DY 24     /**< 下滑至少 24px 才收起 Dock */
+#define SWIPE_MAX_DX 80       /**< 允许的横向漂移上限（避免斜划误触） */
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 内部状态
+ *──────────────────────────────────────────────────────────────────────────*/
+
+static lv_display_t *s_disp;
+static lv_indev_t *s_indev;
+static lv_obj_t *s_screen;
+static ui_app_cbs_t s_cbs;
+static bool s_inited;
+
+/* 手势状态 */
+static bool s_pointer_prev;
+static int16_t s_press_x;
+static int16_t s_press_y;
+static int8_t s_pending_dock; /**< 1 = 待展开，-1 = 待收起，由 ui_app_tick 消费 */
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 日志转发：LVGL 的日志走 HAL，PC 与真机格式一致
+ *──────────────────────────────────────────────────────────────────────────*/
+
+static void lv_log_forward_cb(lv_log_level_t level, const char *buf)
+{
+    char line[192];
+    size_t len = 0;
+    if (buf == NULL) {
+        return;
+    }
+    len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+        len--;
+    }
+    if (len >= sizeof(line)) {
+        len = sizeof(line) - 1;
+    }
+    memcpy(line, buf, len);
+    line[len] = '\0';
+
+    hal_log_level_t hal_level = (level <= LV_LOG_LEVEL_ERROR) ? (hal_log_level_t)level : HAL_LOG_INFO;
+    hal_log(hal_level, "lvgl", "%s", line);
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * display：LVGL → HAL
+ *──────────────────────────────────────────────────────────────────────────*/
+
+static void display_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
+{
+    hal_rect_t rect;
+    rect.x = (int16_t)area->x1;
+    rect.y = (int16_t)area->y1;
+    rect.w = (int16_t)(area->x2 - area->x1 + 1);
+    rect.h = (int16_t)(area->y2 - area->y1 + 1);
+
+    /* RGB565：LVGL 的 px_map 就是本机字节序的 uint16_t 数组，行距 = w。 */
+    hal_display_flush(&rect, (const uint16_t *)px_map);
+
+    /* 同步 flush：HAL 返回即数据已提交，LVGL 可以继续用这块缓冲。 */
+    lv_display_flush_ready(disp);
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * indev：HAL 指针 + 共享层滑动手势
+ *──────────────────────────────────────────────────────────────────────────*/
+
+static void handle_swipe_release(int16_t x, int16_t y)
+{
+    const int32_t dx = (int32_t)x - (int32_t)s_press_x;
+    const int32_t dy = (int32_t)y - (int32_t)s_press_y;
+    const int32_t adx = (dx < 0) ? -dx : dx;
+
+    /* 从「按住说话」上起手不算 swipe（那是长按说话，松手时可能略微上移）。 */
+    if (ui_bar_ptt_contains(s_press_x, s_press_y)) {
+        return;
+    }
+
+    if (!ui_dock_visible()) {
+        if (s_press_y >= HAL_DISPLAY_HEIGHT - SWIPE_BOTTOM_BAND && dy <= SWIPE_OPEN_DY &&
+            adx <= SWIPE_MAX_DX) {
+            hal_log(HAL_LOG_DEBUG, "ui", "swipe up detected (dy=%d) -> open dock", (int)dy);
+            s_pending_dock = 1;
+        }
+    } else if (dy >= SWIPE_CLOSE_DY && adx <= SWIPE_MAX_DX * 2) {
+        hal_log(HAL_LOG_DEBUG, "ui", "swipe down detected (dy=%d) -> close dock", (int)dy);
+        s_pending_dock = -1;
+    }
+}
+
+static void pointer_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    hal_pointer_t p;
+    const bool available = hal_pointer_read(&p);
+
+    if (!available) {
+        data->point.x = 0;
+        data->point.y = 0;
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    data->point.x = p.x;
+    data->point.y = p.y;
+    data->state = p.pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+
+    if (p.pressed && !s_pointer_prev) {
+        s_press_x = p.x;
+        s_press_y = p.y;
+    } else if (!p.pressed && s_pointer_prev) {
+        handle_swipe_release(p.x, p.y);
+    }
+    s_pointer_prev = p.pressed;
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 应用层回调桥接
+ *──────────────────────────────────────────────────────────────────────────*/
+
+static void bar_on_ptt_press(void *user)
+{
+    (void)user;
+    if (s_cbs.on_ptt_press != NULL) {
+        s_cbs.on_ptt_press(s_cbs.user);
+    }
+}
+
+static void bar_on_ptt_release(void *user)
+{
+    (void)user;
+    if (s_cbs.on_ptt_release != NULL) {
+        s_cbs.on_ptt_release(s_cbs.user);
+    }
+}
+
+static void bar_on_menu_tap(void *user)
+{
+    (void)user;
+    ui_dock_show(); /* UI 自己负责打开 */
+    if (s_cbs.on_menu_tap != NULL) {
+        s_cbs.on_menu_tap(s_cbs.user);
+    }
+}
+
+static void dock_on_item(int index, void *user)
+{
+    (void)user;
+    ui_dock_hide(); /* 选中后收起是 UI 的既定行为 */
+    if (s_cbs.on_dock_item != NULL) {
+        s_cbs.on_dock_item(index, s_cbs.user);
+    }
+}
+
+static void stage_on_pet_tap(void *user)
+{
+    (void)user;
+    if (s_cbs.on_pet_tap != NULL) {
+        s_cbs.on_pet_tap(s_cbs.user);
+    }
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 公共 API
+ *──────────────────────────────────────────────────────────────────────────*/
+
+int ui_app_init(void)
+{
+    if (s_inited) {
+        return 0;
+    }
+
+    lv_init();
+    lv_tick_set_cb(hal_ticks_ms);
+    lv_delay_set_cb(hal_delay_ms);
+    lv_log_register_print_cb(lv_log_forward_cb);
+
+    s_disp = lv_display_create(HAL_DISPLAY_WIDTH, HAL_DISPLAY_HEIGHT);
+    if (s_disp == NULL) {
+        hal_log(HAL_LOG_ERROR, "ui", "lv_display_create() failed");
+        return -1;
+    }
+    lv_display_set_color_format(s_disp, LV_COLOR_FORMAT_RGB565);
+    lv_display_set_buffers(s_disp, s_draw_buf1, s_draw_buf2, (uint32_t)UI_DRAW_BUF_BYTES,
+                           LV_DISPLAY_RENDER_MODE_PARTIAL);
+    lv_display_set_flush_cb(s_disp, display_flush_cb);
+    lv_display_set_default(s_disp);
+
+    s_indev = lv_indev_create();
+    if (s_indev == NULL) {
+        hal_log(HAL_LOG_ERROR, "ui", "lv_indev_create() failed");
+        return -1;
+    }
+    lv_indev_set_type(s_indev, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(s_indev, pointer_read_cb);
+    lv_indev_set_display(s_indev, s_disp);
+
+    ui_theme_init();
+
+    s_screen = lv_display_get_screen_active(s_disp);
+    if (s_screen == NULL) {
+        hal_log(HAL_LOG_ERROR, "ui", "no active screen");
+        return -1;
+    }
+    lv_obj_remove_style_all(s_screen);
+    lv_obj_add_style(s_screen, ui_style(UI_STYLE_SCREEN), 0);
+    lv_obj_remove_flag(s_screen, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* 创建顺序 = 叠放顺序：气泡 → 舞台 → 底盘 → Dock（Dock 最上层）。 */
+    ui_bubble_create(s_screen);
+    ui_stage_create(s_screen, stage_on_pet_tap, NULL);
+    {
+        ui_bar_cbs_t bar_cbs = {
+            .on_ptt_press = bar_on_ptt_press,
+            .on_ptt_release = bar_on_ptt_release,
+            .on_menu_tap = bar_on_menu_tap,
+        };
+        ui_bar_create(s_screen, &bar_cbs, NULL);
+    }
+    ui_dock_create(s_screen, dock_on_item, NULL);
+
+    s_inited = true;
+    hal_log(HAL_LOG_INFO, "ui", "LVGL %d.%d.%d ready: %dx%d RGB565, 2x %d-line partial buffers",
+            LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR, LVGL_VERSION_PATCH, HAL_DISPLAY_WIDTH,
+            HAL_DISPLAY_HEIGHT, UI_DRAW_BUF_LINES);
+    return 0;
+}
+
+void ui_app_set_callbacks(const ui_app_cbs_t *cbs)
+{
+    if (cbs == NULL) {
+        memset(&s_cbs, 0, sizeof(s_cbs));
+        return;
+    }
+    s_cbs = *cbs;
+}
+
+void ui_app_tick(void)
+{
+    if (!s_inited) {
+        return;
+    }
+    if (s_pending_dock > 0) {
+        s_pending_dock = 0;
+        ui_dock_show();
+    } else if (s_pending_dock < 0) {
+        s_pending_dock = 0;
+        ui_dock_hide();
+    }
+    (void)lv_timer_handler();
+}
+
+void ui_app_render_now(void)
+{
+    if (!s_inited || s_disp == NULL || s_screen == NULL) {
+        return;
+    }
+    lv_obj_invalidate(s_screen);
+    lv_refr_now(s_disp);
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 状态驱动 API
+ *──────────────────────────────────────────────────────────────────────────*/
+
+void ui_set_bubble_text(const char *utf8)
+{
+    if (!s_inited) {
+        return;
+    }
+    ui_bubble_set_text(utf8);
+}
+
+void ui_clear_bubble(void)
+{
+    if (!s_inited) {
+        return;
+    }
+    ui_bubble_clear();
+}
+
+void ui_set_mood(ui_mood_t mood)
+{
+    if (!s_inited) {
+        return;
+    }
+    ui_stage_set_mood(mood);
+}
+
+void ui_set_status_ring(int32_t permille)
+{
+    if (!s_inited) {
+        return;
+    }
+    ui_stage_set_ring(permille);
+}
+
+void ui_dock_open(void)
+{
+    if (!s_inited) {
+        return;
+    }
+    ui_dock_show();
+}
+
+void ui_dock_close(void)
+{
+    if (!s_inited) {
+        return;
+    }
+    ui_dock_hide();
+}
+
+bool ui_dock_is_open(void)
+{
+    if (!s_inited) {
+        return false;
+    }
+    return ui_dock_visible();
+}
+
+void ui_set_ptt_pressed(bool pressed)
+{
+    if (!s_inited) {
+        return;
+    }
+    ui_bar_set_ptt_pressed(pressed);
+}
