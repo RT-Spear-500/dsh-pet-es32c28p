@@ -1,0 +1,25 @@
+{
+  "_comment": "bridge 自测夹具。token 是公开的假凭据（固定值，方便测试脚本比对），且只绑 127.0.0.1，不构成任何真实凭据。",
+  "token": "0123456789abcdef0123456789abcdef",
+  "dshBase": "http://127.0.0.1:58428/dsh-pet-7340",
+  "bindIp": "127.0.0.1",
+  "port": 0,
+  "maxfps": 15,
+  "petId": "",
+  "autoFixPetDisplay": false,
+  "dispatch": {
+    "bin": "dsh",
+    "permissionMode": "workspace-write",
+    "approvalPolicy": "never",
+    "timeoutMs": 300000,
+    "taskDelivery": "stdin",
+    "dryRun": true
+  },
+  "audio": {
+    "enabled": false,
+    "autoSpeak": false
+  },
+  "log": {
+    "level": "info"
+  }
+}
