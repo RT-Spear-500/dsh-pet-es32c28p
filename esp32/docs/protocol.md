@@ -1,0 +1,133 @@
+# WebSocket 协议 v1（bridge ⇄ 设备）
+
+> 设备与 PC 之间**只有一条 WebSocket 连接**。控制、帧、音频全部在同一条连接上复用。
+> 设计理由：固件只需一个网络任务、一套重连/心跳逻辑；RAM 与代码量最低。
+> 帧的二进制布局见 `docs/frame-format.md` §4。
+
+---
+
+## 1. 连接
+
+```
+ws://<PC 的 WLAN IP>:8790/?t=<token>
+```
+
+- bridge **只监听 WLAN 网卡的一个具体 IP**（不绑 `0.0.0.0`），端口 8790。
+- `token` 是 32 位十六进制随机串，写在 `bridge/config.local.json`（不入库），设备首次配网时由用户输入或由配网接口下发。
+- token 不匹配：服务端在 upgrade 前直接回 401 并断开，**不进入 WebSocket**，也不返回任何版本/能力信息（不泄露服务指纹）。
+- 设备侧 TLS：v1 不做（同一局域网、token 鉴权、DSH 那侧始终 loopback）。若以后要跨网，再上 `wss://` + 自签证书 + 证书指纹固定。
+
+---
+
+## 2. 生命周期
+
+```
+设备                                          bridge
+ │── TCP/WS 连接（带 token）──────────────────▶│
+ │── {"t":"hello","fw":"0.1.0","w":320,"h":240,"caps":["frame","pcm","asr"]} ▶│
+ │◀──────────── {"t":"welcome","srv":"0.1.0","tick":30,"maxfps":15,"state":{…}} │
+ │◀──────────── {"t":"state", …}   （之后每次 DSH 状态变化推一条）              │
+ │── {"t":"ping","ts":123} ──────────────────▶│
+ │◀──────────── {"t":"pong","ts":123}                                          │
+```
+
+- `hello` 必须在连接建立后 **2 秒内**发出，否则 bridge 关闭连接。
+- `welcome` 里的 `state` 是**当前完整状态快照**，设备拿它做冷启动渲染，不必再拉一次。
+- `maxfps` 由 bridge 下发（依据实测 WLAN 质量），设备不得自行超发 `frame_ack`。
+- 心跳：设备每 **5 秒**发 `ping`；bridge 连续 **15 秒**收不到任何消息即判死并关闭。设备侧同样在 15 秒无下行时主动重连（用于发现半开连接）。
+
+---
+
+## 3. 统一信封
+
+所有**文本**消息都是 UTF-8 JSON 对象，顶层必有 `t`（type）字段。未知 `t` 必须被忽略（前向兼容），不得报错断开。
+
+```jsonc
+{ "t": "state", "…": "…" }
+```
+
+---
+
+## 4. 设备 → bridge
+
+| t | 字段 | 说明 |
+|---|---|---|
+| `hello` | `fw`, `w`, `h`, `caps[]` | 见 §2，连接后第一帧 |
+| `ping` | `ts` | 心跳，`ts` 为设备毫秒时钟 |
+| `chat` | `text` | 用户在设备上输入/说出的**一句话**，转给 DSH 聊天（不需要派活授权） |
+| `dispatch` | `task`, `confirm`(bool) | 派活。`confirm` 是用户是否在屏幕上按了 ✓。**bridge 必须校验 `confirm === true` 才真正启动子进程**，否则只回一个 `task{phase:"need_confirm"}` |
+| `cmd` | `op`, `args` | 调 dsh-pet 的菜单动作。`op` ∈ `pet`/`anim`/`sleep`/`wake`/`work-status`/`whisper`/`balance`/`weather`/`todo`/`display`/`home` |
+| `frame_ack` | `seq`, `decode_ms` | 帧解码完成回报，bridge 用它做自适应降档 |
+| `audio_ack` | `seq` | PCM 分片播完 |
+| `asr_commit` | `dur_ms` | 录音结束，bridge 把累计的 PCM 合并成 WAV 送 `/voice/hear` |
+| `log` | `level`, `msg` | 设备异常上报，bridge 落盘 |
+
+设备 → bridge 的**二进制**消息：`kind = 0x03`，内容是**裸 PCM16 分片**（16kHz 单声道，小端），用于录音上行。分片大小由设备决定，bridge 按序拼接直到 `asr_commit`。
+
+---
+
+## 5. bridge → 设备
+
+| t | 字段 | 说明 |
+|---|---|---|
+| `welcome` | `srv`, `tick`, `maxfps`, `state` | §2 |
+| `pong` | `ts` | 心跳回应 |
+| `state` | `state` | 完整状态快照（结构见 §7）。**变化即推，不限频率**，设备自行丢弃过期的 |
+| `anim` | `name`, `fps`, `loop`(bool), `source` | 指示设备播某个动画。`source:"local"` = 本地已有帧，直接从 TF 卡播；`source:"stream"` = bridge 随后会推帧 |
+| `say` | `text`, `ttl_ms` | 气泡文字（可带打字机效果） |
+| `toast` | `text`, `level` | 一闪而过的提示（如"已派活"、"网络抖了"） |
+| `task` | `phase`, `text` | 派活进度。`phase` ∈ `need_confirm`/`started`/`working`/`done`/`error` |
+| `asr_text` | `text`, `final`(bool) | 语音识别结果；`final:false` 是中间结果（v1 只有 final） |
+| `error` | `code`, `msg` | 协议级错误，设备应显示并记录 |
+
+bridge → 设备的**二进制**消息：
+- `kind = 0x01` 帧（布局见 `docs/frame-format.md` §4）
+- `kind = 0x02` PCM 播放分片：`[u8 kind][u32 seq][u16 rate][u8 ch][u8 bits][u32 len][int16 pcm…]`
+
+---
+
+## 6. 流控与降级
+
+设备是弱端，bridge 必须像对小孩说话一样对待它：
+
+1. **最新覆盖**：帧不排队。bridge 只保留"每个动画的当前最新一帧"待发；设备 `frame_ack` 慢时直接丢中间帧。
+2. **序号单调**：设备只解码 `seq` 大于当前显示帧的帧。
+3. **自适应**：bridge 依据 `frame_ack.decode_ms` 和 WLAN 的 RTT 动态调 `maxfps`（候选档 15/12/8），并在 `state` 里告知。
+4. **本地优先**：设备 `hello.caps` 里声明本地已有的动画名（或 bridge 侧维护一份"设备已装载清单"），命中本地就走 `source:"local"` 只发 `anim` 指令，**一个字节的像素都不发**。这是本项目省带宽的主要手段。
+5. 断连期间的状态变更不补发；重连后 `welcome.state` 一次性对齐（状态是幂等快照，天然可丢）。
+
+---
+
+## 7. `state` 结构（bridge 对 dsh-pet `/state` 的压缩投影）
+
+设备不直接消费 dsh-pet 的原始 `/state`（那里面有 61 条路由的完整状态树、多人宠物、菜单树等，设备用不上且太大）。bridge 做投影：
+
+```jsonc
+{
+  "pet": {
+    "name": "蓝毛小女仆",
+    "say": "主人的活干完了",          // 当前气泡文字，可能为 null
+    "anim": "工作状态-忙碌点按",       // 当前动画名
+    "sleep": false,
+    "work": "working"                  // thinking|working|result|waiting|success|error|null
+  },
+  "battery": null,                     // 设备自己测，bridge 不回填（null 表示设备自管）
+  "net": { "ok": true, "rtt": 12 },
+  "ts": 1733374800123
+}
+```
+
+字段刻意少而平：设备侧解析用固定偏移的极简 JSON 扫描器即可，不必引入完整的 JSON 库到热路径（`json_generator` 只在调试构建里用）。
+
+---
+
+## 8. 错误码
+
+| code | 含义 | 设备应对 |
+|---|---|---|
+| `token_invalid` | token 不匹配 | 显示"配对失败"，进配网流程 |
+| `dsh_unreachable` | bridge 连不上 DSH | 显示"电脑端没开"，5 秒后重试 |
+| `dsh_busy` | DSH 正在处理别的任务 | toast 提示，不重试 |
+| `asr_failed` | 语音识别失败 | 气泡显示"没听清，再说一次" |
+| `confirm_required` | 未确认就派活 | 回到确认界面 |
+| `rate_limited` | 请求过频 | 静默退避 |

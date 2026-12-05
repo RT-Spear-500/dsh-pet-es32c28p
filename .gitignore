@@ -42,6 +42,32 @@ dsh-pet/runtime/electron-helper/shared-core.js
 # ── dsh-pet 桌宠应用打包产物（electron-builder 输出，`node scripts/dist.mjs` 可重生）──
 dsh-pet/dist-app/
 
+# ══════════════════════════════════════════════════════════════════════════
+# ── esp32/ 硬件工程（ESP32-S3 桌宠） ──
+# ══════════════════════════════════════════════════════════════════════════
+
+# 第三方源码：由 esp32/scripts/fetch-third-party.ps1 从本机离线组件仓解出，不入库
+esp32/third_party/
+
+# ESP-IDF 构建产物与本地配置（配置的真源是 firmware/sdkconfig.defaults）
+esp32/firmware/build/
+esp32/firmware/sdkconfig
+esp32/firmware/sdkconfig.old
+esp32/firmware/managed_components/
+
+# PC 模拟器构建产物
+esp32/pc-sim/build/
+esp32/pc-sim/__pycache__/
+
+# 烘焙产物（几十 MB 的帧序列，由 esp32/bake 再生，不入库）
+esp32/assets-out/
+# 但烘焙清单要入库，方便 diff 出"素材集合变了"
+!esp32/assets-out/**/manifest.json
+
+# bridge 的 Node 依赖与本地凭据
+esp32/bridge/node_modules/
+esp32/bridge/config.local.json
+
 # ── IDE / 编辑器 ──
 .idea/
 .vscode/
