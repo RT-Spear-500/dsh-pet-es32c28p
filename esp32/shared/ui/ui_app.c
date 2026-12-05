@@ -61,6 +61,11 @@ static int16_t s_press_x;
 static int16_t s_press_y;
 static int8_t s_pending_dock; /**< 1 = 待展开，-1 = 待收起，由 ui_app_tick 消费 */
 
+/* 触摸光标（bring-up 诊断用；默认关闭，产量固件里不创建任何对象） */
+static bool s_cursor_enabled;
+static lv_obj_t *s_cursor;
+static lv_obj_t *s_cursor_label;
+
 /*────────────────────────────────────────────────────────────────────────────
  * 日志转发：LVGL 的日志走 HAL，PC 与真机格式一致
  *──────────────────────────────────────────────────────────────────────────*/
@@ -132,6 +137,47 @@ static void handle_swipe_release(int16_t x, int16_t y)
     }
 }
 
+static void debug_cursor_update(int32_t x, int32_t y, bool pressed)
+{
+    if (!s_cursor_enabled) {
+        return;
+    }
+    if (s_cursor == NULL) {
+        /* 触摸光标：bring-up 时用来看"手指在哪、映射到了哪"。
+         * 不用图（ui_img），纯 lv_obj 画个圆圈 + 坐标文字，零资源依赖。 */
+        s_cursor = lv_obj_create(lv_screen_active());
+        lv_obj_remove_style_all(s_cursor);
+        lv_obj_set_size(s_cursor, 22, 22);
+        lv_obj_set_style_radius(s_cursor, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(s_cursor, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(s_cursor, 2, 0);
+        lv_obj_clear_flag(s_cursor, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+        s_cursor_label = lv_label_create(lv_screen_active());
+        lv_obj_set_style_text_font(s_cursor_label, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(s_cursor_label, lv_color_hex(0xFFE066), 0);
+        lv_obj_set_style_bg_opa(s_cursor_label, LV_OPA_50, 0);
+        lv_obj_set_style_bg_color(s_cursor_label, lv_color_hex(0x101820), 0);
+        lv_obj_set_style_pad_all(s_cursor_label, 2, 0);
+        lv_obj_set_style_radius(s_cursor_label, 3, 0);
+        lv_obj_clear_flag(s_cursor_label, LV_OBJ_FLAG_CLICKABLE);
+    }
+
+    /* 亮绿=按下、暗黄=抬起，颜色本身就是"事件有没有到"的证据 */
+    lv_obj_set_style_border_color(s_cursor,
+                                  pressed ? lv_color_hex(0x3DFF9E) : lv_color_hex(0xFFE066), 0);
+    lv_obj_set_pos(s_cursor, x - 11, y - 11);
+
+    /* 坐标文字放在光标右下，贴边时自动翻到左侧，避免被裁掉 */
+    const int32_t lx = (x > HAL_DISPLAY_WIDTH - 60) ? (x - 58) : (x + 14);
+    const int32_t ly = (y > HAL_DISPLAY_HEIGHT - 20) ? (y - 22) : (y + 12);
+    lv_label_set_text_fmt(s_cursor_label, "%d,%d", (int)x, (int)y);
+    lv_obj_set_pos(s_cursor_label, lx, ly);
+
+    lv_obj_move_foreground(s_cursor);
+    lv_obj_move_foreground(s_cursor_label);
+}
+
 static void pointer_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 {
     (void)indev;
@@ -148,6 +194,8 @@ static void pointer_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
     data->point.x = p.x;
     data->point.y = p.y;
     data->state = p.pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+
+    debug_cursor_update(p.x, p.y, p.pressed);
 
     if (p.pressed && !s_pointer_prev) {
         s_press_x = p.x;
@@ -369,4 +417,16 @@ void ui_set_ptt_pressed(bool pressed)
         return;
     }
     ui_bar_set_ptt_pressed(pressed);
+}
+
+void ui_debug_set_touch_cursor(bool on)
+{
+    s_cursor_enabled = on;
+    if (!on && s_cursor != NULL) {
+        lv_obj_delete(s_cursor);
+        s_cursor = NULL;
+        lv_obj_delete(s_cursor_label);
+        s_cursor_label = NULL;
+    }
+    hal_log(HAL_LOG_INFO, "ui", "touch cursor: %s", on ? "on" : "off");
 }

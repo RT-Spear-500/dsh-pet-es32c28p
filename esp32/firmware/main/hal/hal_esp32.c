@@ -56,7 +56,11 @@ int hal_init(void) {
     if (s_hal.inited) {
         return 0;
     }
+    /* 注意：调用方可能在 hal_init() 之前就设了调试开关（app_main 就是这么做的），
+     * 这里的 memset 会把它清掉。所以先存后恢复 —— 别让初始化顺序吃掉配置。 */
+    const bool keep_touch_debug = s_hal.touch_debug;
     memset(&s_hal, 0, sizeof(s_hal));
+    s_hal.touch_debug = keep_touch_debug;
     s_hal.boot_us = esp_timer_get_time();
     s_hal.last_x = HAL_DISPLAY_WIDTH / 2;
     s_hal.last_y = HAL_DISPLAY_HEIGHT / 2;
@@ -98,6 +102,27 @@ void hal_display_flush(const hal_rect_t *area, const uint16_t *pixels) {
     if (area == NULL || pixels == NULL || area->w <= 0 || area->h <= 0) {
         return;
     }
+
+    /*
+     * ⚠️ 必须做 RGB565 字节交换，否则颜色全错。
+     *
+     * LVGL 的 RGB565 像素是**主机字节序**（ESP32 小端：内存里低字节在前，
+     * 即 [G2:G0|B4:B0] 先出），而 ILI9341 的 SPI 接口按**高字节在前**逐像素收。
+     * 不交换的话每个像素的高低字节都是反的：
+     *   纯黑 0x0000 / 纯白 0xFFFF 反了还是自己（所以"看起来像有画面"）；
+     *   灰 0x8410 → 0x1084 变偏蓝；主题里的蓝/青全乱；
+     *   抗锯齿边缘都是混合出来的中间色，所以**最先看出脏的是边缘**。
+     *
+     * 就地交换：像素缓冲是 LVGL 的绘制缓冲，flush 返回后 LVGL 会重画这块区域，
+     * 所以原地改它没有副作用（LVGL 官方 ESP-IDF 示例用的是同一个做法
+     * lv_draw_sw_rgb565_swap）。320x24 = 7680 像素，开销可忽略。
+     */
+    const size_t px_count = (size_t)area->w * (size_t)area->h;
+    uint16_t *p = (uint16_t *)pixels; /* 故意去掉 const：见上面说明 */
+    for (size_t i = 0; i < px_count; i++) {
+        p[i] = (uint16_t)((p[i] >> 8) | (p[i] << 8));
+    }
+
     /* bsp_display_flush 用的是**闭区间**（含两端），HAL 契约是半开区间，这里换算。 */
     bsp_display_flush(area->x, area->y,
                       area->x + area->w - 1, area->y + area->h - 1,
@@ -244,7 +269,9 @@ bool hal_pointer_read(hal_pointer_t *out) {
         return true;
     }
 
-    if (s_hal.touch_debug && raw.pressed != s_hal.last_pressed) {
+    /* 只在「按下」那一下打印，不要在抬手时也打：一次点击会触发
+     * pressed->true 和 true->false 两次跳变，都打就是一次点击刷 18 行。 */
+    if (s_hal.touch_debug && raw.pressed && !s_hal.last_pressed) {
         bsp_touch_debug_dump(&raw);
     }
 

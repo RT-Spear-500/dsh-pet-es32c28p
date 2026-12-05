@@ -233,13 +233,17 @@ void bsp_touch_debug_dump(const bsp_touch_raw_t *raw) {
     if (raw == NULL) {
         return;
     }
+    static const char *const names[BSP_TP_TRANSFORM_COUNT] = {
+        "ROT_0", "ROT_180", "MIRROR_X", "MIRROR_Y",
+        "SWAP", "SWAP_MIRROR_X", "SWAP_MIRROR_Y", "SWAP_BOTH",
+    };
     ESP_LOGI(TAG, "raw=(%u,%u) points=%u event=%u  ── 左上角应是 (0,0)，右下角应是 (319,239)",
              raw->raw_x, raw->raw_y, raw->points, raw->event);
     for (int i = 0; i < BSP_TP_TRANSFORM_COUNT; i++) {
         int16_t x = 0;
         int16_t y = 0;
         bsp_touch_apply_transform(raw->raw_x, raw->raw_y, (bsp_touch_transform_t)i, &x, &y);
-        ESP_LOGI(TAG, "   [%d] %-16s (%4d,%4d)%s", i, "", x, y,
+        ESP_LOGI(TAG, "   [%d] %-14s (%4d,%4d)%s", i, names[i], x, y,
                  (i == (int)bsp_touch_get_transform()) ? "  <= 当前" : "");
     }
 }

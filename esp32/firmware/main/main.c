@@ -31,6 +31,9 @@
 
 static const char *TAG = "app";
 
+/** BOOT 键按住开机 → 触摸诊断模式（串口打印候选映射 + 屏幕触摸光标）。 */
+static bool s_bringup_touch;
+
 /** LVGL 任务周期：30ms ≈ 33fps，与 lv_conf.h 的 LV_DEF_REFR_PERIOD 一致。 */
 #define LVGL_TASK_PERIOD_MS 30
 #define LVGL_TASK_STACK 8192
@@ -120,13 +123,15 @@ void app_main(void) {
     }
     ESP_ERROR_CHECK(err);
 
-    /* bring-up 便利：开机按住 BOOT(KEY2) 进触摸调试，串口会打印 8 种坐标映射。
-     * 上板确认触摸方向就靠它，不必改代码烧两遍。 */
-    const bool touch_debug = boot_key_held();
-    hal_esp32_set_touch_debug(touch_debug);
-    if (touch_debug) {
-        ESP_LOGW(TAG, "BOOT 键按住：进入触摸调试模式。"
-                      "手指按屏幕左上角，看下面哪一行给出 (0,0)；右下角应给 (319,239)。");
+    /* bring-up 便利：开机时按住 BOOT(KEY2 / GPIO0) 进入触摸诊断模式：
+     *   - 串口打印每次按下的 raw 与 8 种候选映射（用于重新标定）
+     *   - 屏幕显示触摸光标：圆圈 + 映射后的屏幕坐标
+     * 触摸映射已实测标定为 SWAP_MIRROR_Y（见 bsp_touch.h），日常启动不开这些，
+     * 免得日志被刷爆、屏幕上多一个圆圈。 */
+    s_bringup_touch = boot_key_held();
+    hal_esp32_set_touch_debug(s_bringup_touch);
+    if (s_bringup_touch) {
+        ESP_LOGW(TAG, "BOOT 键按住：触摸诊断模式（串口打印候选映射 + 屏幕触摸光标）");
     }
 
     if (hal_init() != 0) {
@@ -147,6 +152,11 @@ void app_main(void) {
     if (ui_app_init() != 0) {
         ESP_LOGE(TAG, "共享 UI 初始化失败");
         return;
+    }
+
+    /* bring-up 期间把触摸光标打开：屏幕上直接看到"手指按下 → UI 认为点在 (x,y)"。 */
+    if (s_bringup_touch) {
+        ui_debug_set_touch_cursor(true);
     }
 
     /* 时间未校准：共享 UI 会显示 "--:--" 而不是 1970 年。M2 接网络后校时。 */

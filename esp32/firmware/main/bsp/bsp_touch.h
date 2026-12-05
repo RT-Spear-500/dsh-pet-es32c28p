@@ -104,12 +104,20 @@ void bsp_touch_apply_transform(uint16_t raw_x, uint16_t raw_y, bsp_touch_transfo
 void bsp_touch_debug_dump(const bsp_touch_raw_t *raw);
 
 /**
- * @brief 默认变换。上板确认后改这一个常量即可（见 bsp_touch.c 的说明）。
+ * @brief 默认变换。**已实测标定**（2026-12-05，实板）。
  *
- * 初始值取 `SWAP_MIRROR_X` 的**猜测**：横屏 MV 位（MADCTL=0x28）通常伴随
- * "XY 交换 + 一个方向镜像"，但方向对不对必须实测。
+ * 标定方法：按住 BOOT 进调试模式，点屏幕左上角 / 右下角，看 8 行候选里
+ * 哪一行给出 (0,0) / (319,239)。实测三个点：
+ *   物理左上角 raw=(237,0)   → 本变换给出 (0,2)
+ *   物理右下角 raw=(4,319)   → 本变换给出 (319,235)
+ *   屏幕中心   raw=(97,160)  → 本变换给出 (160,142)
+ * 8 种候选里只有 SWAP_MIRROR_Y 让两个角同时落位（其余都差一整条边），
+ * 说明触摸面板原始方向是「240x320 竖屏，且与 LCD 的 MV 横屏档位差一次
+ * XY 交换 + Y 轴镜像」。
+ *
+ * 换面板/换屏轴方向（改 MADCTL）后必须重新标定本值。
  */
-#define BSP_TOUCH_DEFAULT_TRANSFORM BSP_TP_SWAP_MIRROR_X
+#define BSP_TOUCH_DEFAULT_TRANSFORM BSP_TP_SWAP_MIRROR_Y
 
 #ifdef __cplusplus
 }
