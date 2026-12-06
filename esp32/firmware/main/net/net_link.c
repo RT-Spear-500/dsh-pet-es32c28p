@@ -34,7 +34,9 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_heap_caps.h"
 #include "hal/hal.h"
+#include "frame/frame_decode.h"
 
 /* 凭据文件是本地私有的（.gitignore）。没配网也必须能编过、能开机，
  * 所以用 __has_include 做软依赖：缺失时只禁用网络，屏幕照常工作。 */
@@ -124,6 +126,54 @@ static void push_say(const char *text) {
  * WiFi
  *──────────────────────────────────────────────────────────────────────────*/
 
+/**
+ * @brief 配网自诊断：扫描并打印目标 AP 的真实参数。
+ *
+ * 【为什么值得留一段代码】"WiFi 连不上"最常见的**不是**密码错，而是认证模式不匹配：
+ * AP 从 WPA2/过渡模式切到 WPA3-SAE-only 时，板子只会在 auth 阶段静默失败
+ * （`auth -> init`、reason=2），串口里没有任何线索指向"AP 换了模式"。
+ * 连续失败几次后自动扫一遍，把 authmode / 信道 / RSSI 打出来，比抓空口报文快得多。
+ *
+ * @note 必须在 `esp_wifi_start()` 之后调用（扫描要求 WiFi 已启动）。
+ */
+static void wifi_diag_scan(void)
+{
+    wifi_scan_config_t scan = {0};
+    scan.ssid = (uint8_t *)(uintptr_t)DSH_WIFI_SSID; /* 只扫目标 SSID，快（API 签名非 const） */
+    scan.show_hidden = false;
+    if (esp_wifi_scan_start(&scan, true) != ESP_OK) {
+        ESP_LOGW(TAG, "诊断扫描启动失败");
+        return;
+    }
+
+    uint16_t count = 0;
+    esp_wifi_scan_get_ap_num(&count);
+    if (count > 8) {
+        count = 8;
+    }
+    wifi_ap_record_t recs[8];
+    if (count == 0 || esp_wifi_scan_get_ap_records(&count, recs) != ESP_OK) {
+        ESP_LOGW(TAG, "诊断扫描没找到 \"%s\" —— SSID 拼错？AP 没开？", DSH_WIFI_SSID);
+        return;
+    }
+    for (int i = 0; i < (int)count; i++) {
+        const char *mode = recs[i].authmode == WIFI_AUTH_OPEN        ? "开放"
+                           : recs[i].authmode == WIFI_AUTH_WEP       ? "WEP"
+                           : recs[i].authmode == WIFI_AUTH_WPA_PSK   ? "WPA-PSK"
+                           : recs[i].authmode == WIFI_AUTH_WPA2_PSK  ? "WPA2-PSK"
+                           : recs[i].authmode == WIFI_AUTH_WPA_WPA2_PSK ? "WPA/WPA2 过渡"
+                           : recs[i].authmode == WIFI_AUTH_WPA3_PSK  ? "WPA3-SAE only"
+                           : recs[i].authmode == WIFI_AUTH_WPA2_WPA3_PSK ? "WPA2/WPA3 过渡"
+                                                                        : "其它";
+        ESP_LOGW(TAG, "  扫到 \"%s\" 信道=%d RSSI=%d 认证=%s(%d)", recs[i].ssid, recs[i].primary,
+                 recs[i].rssi, mode, (int)recs[i].authmode);
+    }
+    ESP_LOGW(TAG, "提示：若上面是 WPA3-SAE only，则固件必须放开 WPA2_WPA3_PSK 阈值才连得上");
+}
+
+/** WiFi 连续失败计数：用于指数退避 + 触发自诊断扫描。 */
+static uint32_t s_wifi_fail_count;
+
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
     (void)arg;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
@@ -137,8 +187,25 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         s_status.state = NET_LINK_WIFI;
         s_status.rssi = 0;
         /* reason=15/204 等常见于密码错/找不到 AP，直接打出来，省得抓包 */
-        ESP_LOGW(TAG, "WiFi 断开（reason=%d），%d ms 后重连", d ? d->reason : -1, WIFI_RETRY_MS);
-        vTaskDelay(pdMS_TO_TICKS(WIFI_RETRY_MS));
+        s_wifi_fail_count++;
+        /* 指数退避：3s → 6 → 12 → 24 → 48（封顶 60s）。
+         * 固定 3s 重连会形成"重连风暴"：便宜的 AP 会直接限流，表现为
+         * **auth 阶段超时（reason=2）**、scan 却一切正常 —— 很容易误判成
+         * 密码错或认证模式不匹配。连上之后计数归零。 */
+        uint32_t delay_ms = WIFI_RETRY_MS;
+        for (uint32_t i = 1; i < s_wifi_fail_count && i < 5; i++) {
+            delay_ms *= 2;
+        }
+        if (delay_ms > 60000) {
+            delay_ms = 60000;
+        }
+        ESP_LOGW(TAG, "WiFi 断开（reason=%d，第 %u 次），%u ms 后重连", d ? d->reason : -1,
+                 (unsigned)s_wifi_fail_count, (unsigned)delay_ms);
+        /* 连续失败到第 3 次就扫一遍：认证模式/SSID/RSSI 一目了然 */
+        if (s_wifi_fail_count == 3) {
+            wifi_diag_scan();
+        }
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *e = (const ip_event_got_ip_t *)data;
@@ -146,6 +213,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         s_wifi_got_ip = true;
         s_status.wifi_connected = true;
         s_status.state = NET_LINK_WS;
+        s_wifi_fail_count = 0; /* 连上就归零，下次掉线重新从 3s 开始退避 */
         ESP_LOGI(TAG, "拿到 IP：%s", s_status.ip);
     }
 }
@@ -174,9 +242,19 @@ static esp_err_t wifi_start(void) {
     wifi_config_t cfg = {0};
     strncpy((char *)cfg.sta.ssid, DSH_WIFI_SSID, sizeof(cfg.sta.ssid) - 1);
     strncpy((char *)cfg.sta.password, DSH_WIFI_PASS, sizeof(cfg.sta.password) - 1);
-    /* 阈值设 WPA2：既能连 WPA2 也能连 WPA3，但拒绝开放/WEP 网络 */
+    /* 认证阈值：**WPA2-PSK**。
+     *
+     * 【踩坑记录】排"Wi-Fi 连不上"时走过一条弯路：PC 上 `netsh` 显示这个 SSID 是
+     * WPA3-Personal，于是把阈值改成 WPA2_WPA3_PSK 并打开 SAE，结果认证变成**间歇性**
+     * 失败（auth -> init，reason=2）。板子自带的扫描诊断才是真相：AP 实际是
+     * **WPA2/WPA3 过渡模式**（authmode=7），PC 只是协商到了 WPA3 而已。阈值收到
+     * WPA2_PSK + PMF capable 才是这台 AP 上最稳的组合（此前连续跑了几小时）。
+     * 教训：判断 AP 认证模式要用**设备自己的扫描结果**，不要用 PC 的协商结果。 */
     cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    /* PMF（802.11w）对 WPA3 是强制的，capable 即可兼容过渡模式；
+     * 不要设 required，否则连纯 WPA2 的 AP 会失败。 */
     cfg.sta.pmf_cfg.capable = true;
+    cfg.sta.pmf_cfg.required = false;
 
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "esp_wifi_set_mode");
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &cfg), TAG, "esp_wifi_set_config");
@@ -196,6 +274,16 @@ static int64_t s_last_rx_us;
 static uint32_t s_bin_left;   /**< 当前帧还没读的负载字节数，0 表示不在帧内 */
 static uint32_t s_bin_total;  /**< 当前帧总负载字节数（首片时从 transport 取） */
 static uint8_t s_bin_kind;    /**< 当前帧的 kind（首个字节） */
+
+/* 二进制消息的完整负载累积缓冲（PSRAM）：帧解码需要整段 JPEG，不能边收边丢。
+ * 一帧动画实测 14 KB 上下，按 160 KB 分配防极端片源（200×261 的 JPEG 上限）。 */
+#define NET_BIN_BUF_SIZE (160 * 1024)
+static uint8_t *s_bin_buf;      /**< PSRAM，net_link_start() 分配 */
+static uint32_t s_bin_written;  /**< 已拷进 s_bin_buf 的字节数 */
+static bool s_bin_overflow;     /**< 本帧超缓冲上限，只计数不解码 */
+
+/** 一帧二进制消息收完：统计 + 整帧交给解码器（定义在文件后部）。 */
+static void bin_frame_done(void);
 
 /**
  * 发一帧**文本**（JSON）消息。
@@ -431,34 +519,39 @@ static void ws_session_once(void) {
             /* 同一帧的后续分片。注意：一帧 157 KB 的动画帧会被 ws_read 拆成几十次
              * 返回，**只有第一个分片的 buf[0] 是 kind**。早期版本每次都当新帧处理，
              * 于是日志里出现 kind=0x9F/0xDC 这种"鬼帧"，帧率统计也全错。 */
+            if (s_bin_buf != NULL && !s_bin_overflow &&
+                s_bin_written + (uint32_t)n <= NET_BIN_BUF_SIZE) {
+                memcpy(s_bin_buf + s_bin_written, buf, (size_t)n);
+                s_bin_written += (uint32_t)n;
+            } else {
+                s_bin_overflow = true;
+            }
             if ((uint32_t)n >= s_bin_left) {
                 s_bin_left = 0;
-                s_status.rx_frames++;
-                s_status.frame_bytes += s_bin_total;
-                if (s_bin_kind != 0x01) {
-                    ESP_LOGW(TAG, "帧 kind=0x%02X（期望 0x01），协议解析可能错位", s_bin_kind);
-                }
-                if (s_status.rx_frames <= 3 || (s_status.rx_frames % 100) == 0) {
-                    ESP_LOGI(TAG, "动画帧 #%" PRIu32 " %" PRIu32 " 字节（累计 %" PRIu32 " B）",
-                             s_status.rx_frames, s_bin_total, s_status.frame_bytes);
-                    snprintf(s_status.last_msg, sizeof(s_status.last_msg), "frame %" PRIu32 " B",
-                             s_bin_total);
-                }
+                bin_frame_done();
             } else {
                 s_bin_left -= (uint32_t)n;
             }
         } else if (op == WS_TRANSPORT_OPCODES_BINARY) {
-            /* 二进制消息的第一片：读 kind，记下整帧长度，之后只做扣减 */
+            /* 二进制消息的第一片：读 kind，记下整帧长度并开始累积负载 */
             s_bin_kind = (uint8_t)buf[0];
             s_bin_total = (uint32_t)esp_transport_ws_get_read_payload_len(s_ws);
+            s_bin_written = 0;
+            s_bin_overflow = false;
+            if (s_bin_buf != NULL && s_bin_total <= NET_BIN_BUF_SIZE) {
+                const uint32_t copy = ((uint32_t)n < s_bin_total) ? (uint32_t)n : s_bin_total;
+                memcpy(s_bin_buf, buf, copy);
+                s_bin_written = copy;
+            } else {
+                s_bin_overflow = true;
+                if (s_bin_buf != NULL) {
+                    ESP_LOGW(TAG, "二进制帧 %" PRIu32 " B 超出缓冲（%d KB），本帧丢弃", s_bin_total,
+                             NET_BIN_BUF_SIZE / 1024);
+                }
+            }
             s_bin_left = s_bin_total > (uint32_t)n ? s_bin_total - (uint32_t)n : 0;
             if (s_bin_left == 0) {
-                s_status.rx_frames++;
-                s_status.frame_bytes += s_bin_total;
-                if (s_status.rx_frames <= 3 || (s_status.rx_frames % 100) == 0) {
-                    ESP_LOGI(TAG, "动画帧 #%" PRIu32 " %" PRIu32 " 字节 kind=0x%02X（累计 %" PRIu32 " B）",
-                             s_status.rx_frames, s_bin_total, s_bin_kind, s_status.frame_bytes);
-                }
+                bin_frame_done();
             }
         }
     }
@@ -495,6 +588,56 @@ static void net_task(void *arg) {
     }
 }
 
+/**
+ * 回 `frame_ack`：bridge 的推流泵是 **ack 驱动**的 —— 不回 ack 它只推第一帧，
+ * 之后一直等，实测 10 秒只来 5 帧（全是超时兜底）。
+ *
+ * `decode_ms` 取上一帧的实测解码耗时：本帧刚提交、还没解完，用上一帧的值对
+ * bridge 的自适应 fps 已经足够准。**不能**等解码完成再 ack，否则解码耗时
+ * 会直接叠加到推流节奏上。
+ */
+static void send_frame_ack(uint32_t seq)
+{
+    frame_decode_stats_t fs = {0};
+    frame_decode_get_stats(&fs);
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return;
+    }
+    cJSON_AddStringToObject(root, "t", "frame_ack");
+    cJSON_AddNumberToObject(root, "seq", (double)seq);
+    cJSON_AddNumberToObject(root, "decode_ms", (double)fs.last_ms);
+    ws_send_json(root);
+    cJSON_Delete(root);
+}
+
+/** 一帧二进制消息收完：统计 + 整帧交给解码器（单槽，最新覆盖）。 */
+static void bin_frame_done(void){
+    s_status.rx_frames++;
+    s_status.frame_bytes += s_bin_total;
+
+    if (s_bin_kind != FRAME_KIND_ANIM) {
+        ESP_LOGW(TAG, "帧 kind=0x%02X（期望 0x01），协议解析可能错位", s_bin_kind);
+        return;
+    }
+    if (!s_bin_overflow && s_bin_written == s_bin_total) {
+        /* seq 在负载头偏移 1（小端，见 docs/frame-format.md §4） */
+        uint32_t seq = 0;
+        if (s_bin_written >= FRAME_HEADER_LEN) {
+            memcpy(&seq, s_bin_buf + 1, sizeof(seq));
+        }
+        frame_decode_submit(s_bin_buf, s_bin_written);
+        /* 必须 ack：推流泵靠它发下一帧 */
+        send_frame_ack(seq);
+    }
+
+    if (s_status.rx_frames <= 3 || (s_status.rx_frames % 100) == 0) {
+        ESP_LOGI(TAG, "动画帧 #%" PRIu32 " %" PRIu32 " 字节（累计 %" PRIu32 " B）", s_status.rx_frames,
+                 s_bin_total, s_status.frame_bytes);
+        snprintf(s_status.last_msg, sizeof(s_status.last_msg), "frame %" PRIu32 " B", s_bin_total);
+    }
+}
+
 esp_err_t net_link_start(void) {
     if (s_started) {
         return ESP_OK;
@@ -508,6 +651,15 @@ esp_err_t net_link_start(void) {
     memset(&s_status, 0, sizeof(s_status));
     s_status.state = NET_LINK_WIFI;
     snprintf(s_status.bridge, sizeof(s_status.bridge), "%s:%d", DSH_BRIDGE_HOST, DSH_BRIDGE_PORT);
+
+    /* 帧负载缓冲：断了可以重连，但缓冲只分配一次 */
+    if (s_bin_buf == NULL) {
+        s_bin_buf = heap_caps_malloc(NET_BIN_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_bin_buf == NULL) {
+            ESP_LOGE(TAG, "帧负载缓冲分配失败（%d KB PSRAM）", NET_BIN_BUF_SIZE / 1024);
+            return ESP_ERR_NO_MEM;
+        }
+    }
 
     const esp_err_t err = wifi_start();
     if (err != ESP_OK) {

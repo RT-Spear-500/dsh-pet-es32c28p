@@ -387,6 +387,14 @@ void ui_set_status_ring(int32_t permille)
     ui_stage_set_ring(permille);
 }
 
+void ui_set_pet_frame(const lv_image_dsc_t *dsc)
+{
+    if (!s_inited) {
+        return;
+    }
+    ui_stage_set_pet_frame(dsc);
+}
+
 void ui_dock_open(void)
 {
     if (!s_inited) {

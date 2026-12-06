@@ -26,6 +26,7 @@
 #include "freertos/task.h"
 #include "hal/hal.h"
 #include "hal/hal_esp32.h"
+#include "frame/frame_decode.h"
 #include "net/net_link.h"
 #include "nvs_flash.h"
 #include "ui/ui_app.h"
@@ -101,6 +102,18 @@ static void lvgl_task(void *arg) {
     for (;;) {
         ui_app_tick();
 
+        /* 有解好的帧就立刻换图。**每个 tick 都查**（30ms < 15fps 的 66ms 帧间隔），
+         * 否则会积压成"一帧显示两次"。换图只是换 LVGL 的源指针，实际绘制在
+         * ui_app_tick 内部触发。 */
+        {
+            /* take 返回的是解码器槽里的**常驻**描述符：LVGL 只保存指针，
+             * 所以不能拿栈上的临时结构去喂它。 */
+            const lv_image_dsc_t *dsc = frame_decode_take();
+            if (dsc != NULL) {
+                ui_set_pet_frame(dsc);
+            }
+        }
+
         /* 每 15 拍（≈450ms）把网络状态投影到 UI：
          * 气泡显示链路进度，状态环颜色跟着状态走。这是 M2 唯一可见的产出。 */
         if ((ticks % 15) == 0) {
@@ -155,6 +168,8 @@ static void lvgl_task(void *arg) {
         if ((ticks % 1000) == 0) {
             net_link_status_t st = {0};
             net_link_get_status(&st);
+            frame_decode_stats_t fs = {0};
+            frame_decode_get_stats(&fs);
             ESP_LOGI(TAG,
                      "心跳：tick=%" PRIu32 " heap=%" PRIu32 " psram=%" PRIu32
                      " net=%s ip=%s rssi=%d rx=%" PRIu32 "/%" PRIu32 " reconnect=%" PRIu32,
@@ -162,6 +177,11 @@ static void lvgl_task(void *arg) {
                      (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                      net_link_state_name(st.state), st.ip[0] ? st.ip : "-", (int)st.rssi,
                      st.rx_text, st.rx_frames, st.reconnects);
+            /* 解码侧：解成了几帧、丢了几帧、耗时多少 —— M3 的验收就看这一行 */
+            ESP_LOGI(TAG, "解码：ok=%" PRIu32 " drop=%" PRIu32 " err=%" PRIu32 " skip=%" PRIu32
+                          " %" PRIu32 "ms(avg %" PRIu32 "ms, 彩%" PRIu32 "/罩%" PRIu32 ") %ux%u seq=%" PRIu32,
+                     fs.decoded, fs.dropped, fs.errors, fs.busy_skips, fs.last_ms, fs.avg_ms, fs.color_ms,
+                     fs.mask_ms, (unsigned)fs.last_w, (unsigned)fs.last_h, fs.last_seq);
         }
         vTaskDelayUntil(&last_wake, period);
     }
@@ -223,6 +243,12 @@ void app_main(void) {
              dsh_hal_esp32_time_valid() ? "已校准" : "未校准");
 
     /* 网络链路（Core0）。没有凭据文件时只打警告，屏幕照常工作。 */
+    /* 帧解码器先起：网络一到就能解，不用等第一帧 */
+    const esp_err_t dec_err = frame_decode_init();
+    if (dec_err != ESP_OK) {
+        ESP_LOGE(TAG, "帧解码器初始化失败：%s（画面将停留在占位块）", esp_err_to_name(dec_err));
+    }
+
     const esp_err_t net_err = net_link_start();
     if (net_err != ESP_OK && net_err != ESP_ERR_NOT_FOUND) {
         ESP_LOGE(TAG, "网络启动失败：%s（界面继续运行）", esp_err_to_name(net_err));

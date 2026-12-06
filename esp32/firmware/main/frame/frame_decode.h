@@ -1,0 +1,98 @@
+/**
+ * @file frame_decode.h
+ * @brief 动画帧解码：WS 二进制帧（彩色 JPEG + 灰度遮罩 JPEG）→ LVGL `RGB565A8` 图像。
+ *
+ * 数据流（三个任务，两个单槽邮箱，**绝不排队**）：
+ *
+ *   net_task (Core0)                decode_task (Core0)              lvgl_task (Core1)
+ *   ────────────────                ───────────────────              ─────────────────
+ *   收满一帧二进制消息
+ *     └─ frame_decode_submit() ──► 取最新一帧、解两趟 JPEG
+ *                                   ├─ 彩色 → RGB565 平面           
+ *                                   └─ 遮罩 → A8 平面
+ *                                        └─ 交换双缓冲 ──────────► frame_decode_take()
+ *                                                                     └─ ui 换图
+ *
+ * 【为什么单槽 + 最新覆盖】慢设备必须表现为**掉帧**，不能延迟累积。解码期间到达的新帧
+ * 直接覆盖待解码槽；LVGL 来不及显示时，`take` 只给最新那张。
+ *
+ * 【为什么解码时降采样，而不是解码后缩放】
+ * 舞台只有 142 px 高，而烘焙帧最高 261 px。tjpgd 的 `scale` 参数是**解码期**降采样
+ * （1/2、1/4、1/8），IDCT 只算需要的系数：1/2 时算力、内存都降到 1/4，还省掉 LVGL
+ * 每帧缩放开销。100×131 正好装进舞台，细节在 320×240 屏上肉眼无损。
+ *
+ * 【为什么用 ROM 里的 tjpgd】ESP32-S3 的 ROM 自带 JPEG 解码（`ESP_ROM_HAS_JPEG_DECODE`），
+ * 不占 flash、不引入组件依赖；代价是 ROM 编译期固定 `JD_FORMAT=0`（输出 RGB888），
+ * 所以这里自己做 RGB888→RGB565 转换（一次减法+移位，可忽略）。
+ *
+ * @note 线程模型：`frame_decode_submit()` 只能由网络任务调用；
+ *       `frame_decode_take()` 只能由 LVGL 任务调用。内部用互斥量保护缓冲交换。
+ */
+
+#ifndef DSH_PET_FRAME_DECODE_H
+#define DSH_PET_FRAME_DECODE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+#include "lvgl.h"
+
+/** 线上帧头长度（见 docs/frame-format.md §4）。 */
+#define FRAME_HEADER_LEN 17
+/** `kind = 0x01`：动画帧。 */
+#define FRAME_KIND_ANIM 0x01
+
+/** 解码统计（心跳日志用）。 */
+typedef struct {
+    uint32_t decoded;       /**< 成功解码并交给 UI 的帧数 */
+    uint32_t dropped;       /**< 因 seq 过期/来不及显示而丢弃的帧数 */
+    uint32_t errors;        /**< JPEG 解码失败次数 */
+    uint32_t busy_skips;    /**< 解码忙时被覆盖掉的帧数（正常掉帧，不是错误） */
+    uint32_t last_ms;       /**< 最近一帧的解码耗时（毫秒） */
+    uint32_t avg_ms;        /**< 解码耗时滑动平均（毫秒） */
+    uint32_t color_ms;      /**< 最近一帧彩色平面的解码耗时（毫秒） */
+    uint32_t mask_ms;       /**< 最近一帧遮罩平面的解码耗时（毫秒） */
+    uint16_t last_w;        /**< 最近一帧输出宽（降采样后） */
+    uint16_t last_h;        /**< 最近一帧输出高 */
+    uint32_t last_seq;      /**< 最近一帧的 seq */
+} frame_decode_stats_t;
+
+/**
+ * @brief 初始化解码器：分配 PSRAM 双缓冲、建解码任务。
+ * @return ESP_OK 成功；ESP_ERR_NO_MEM 内存不足；其它见 esp_err.h。
+ */
+esp_err_t frame_decode_init(void);
+
+/**
+ * @brief 提交一帧（由网络任务调用；payload 含 17 字节头）。
+ *
+ * 拷贝进待解码槽后立即返回，不等解码。解码忙时新帧覆盖旧帧（掉帧而非堆积）。
+ *
+ * @param payload WS 二进制消息负载（含头）。
+ * @param len     负载长度。
+ * @return true 已接收；false 帧头非法或尺寸超出缓冲上限（会被计为 error）。
+ */
+bool frame_decode_submit(const uint8_t *payload, size_t len);
+
+/**
+ * @brief 取出最近解码完成的图像描述符（由 LVGL 任务调用）。
+ *
+ * ⚠️ 返回的是**解码器内部槽里的常驻描述符**，不是拷贝：
+ * LVGL 的 `lv_image_set_src()` 只保存这个指针，之后每次重绘都会再解引用它。
+ * 早期版本让调用方传一个栈上的 `lv_image_dsc_t*` 出来，函数一返回就变野指针，
+ * 现象是屏幕上宠物画不出来、日志里刷 `lv_bin_decoder_info: Image color format is unknown`。
+ * 所以 API 直接返回常驻指针，调用方**不要**释放、也不要缓存超过下一次 take。
+ *
+ * @return 有新帧时返回描述符（`data` 指向 PSRAM 中的 RGB565A8 平面）；否则 NULL。
+ */
+const lv_image_dsc_t *frame_decode_take(void);
+
+/**
+ * @brief 读统计快照。
+ * @param[out] out 统计。
+ */
+void frame_decode_get_stats(frame_decode_stats_t *out);
+
+#endif /* DSH_PET_FRAME_DECODE_H */

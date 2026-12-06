@@ -37,7 +37,8 @@
 
 static lv_obj_t *s_stage;
 static lv_obj_t *s_ring;
-static lv_obj_t *s_pet;
+static lv_obj_t *s_pet;      /**< 占位块（真帧到达后隐藏） */
+static lv_obj_t *s_pet_img;  /**< 真帧图层（lv_image） */
 static lv_obj_t *s_mood_dot;
 static lv_obj_t *s_mood_label;
 static void (*s_on_pet_tap)(void *user);
@@ -199,6 +200,13 @@ void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *use
     lv_obj_set_style_radius(shadow, SHADOW_H / 2, 0);
     lv_obj_remove_flag(shadow, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
+    /* 真帧图层：先建好但隐藏，第一帧到达时才显示、并隐藏下面的占位块。
+     * 建在这里（而不是首帧时创建）是为了固定 z 序：真帧要在状态环之上、阴影之上。 */
+    s_pet_img = lv_image_create(s_stage);
+    lv_obj_remove_style_all(s_pet_img);
+    lv_obj_add_flag(s_pet_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(s_pet_img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
     s_pet = create_pet(s_stage);
 
     s_mood_dot = lv_obj_create(s_stage);
@@ -250,4 +258,31 @@ void ui_stage_set_ring(int32_t permille)
         permille = 1000;
     }
     lv_arc_set_value(s_ring, permille);
+}
+
+void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc)
+{
+    if (s_pet_img == NULL || dsc == NULL || dsc->header.w == 0 || dsc->header.h == 0) {
+        return;
+    }
+    const int32_t w = (int32_t)dsc->header.w;
+    const int32_t h = (int32_t)dsc->header.h;
+
+    /* 底部对齐到地面阴影：脚踩在影子上才不"飘"。顶部越界时贴顶。 */
+    int32_t y = SHADOW_Y - h + 4;
+    if (y < 0) {
+        y = 0;
+    }
+    const int32_t x = (HAL_DISPLAY_WIDTH - w) / 2;
+
+    lv_image_set_src(s_pet_img, dsc);
+    lv_obj_set_pos(s_pet_img, x, y);
+
+    if (lv_obj_has_flag(s_pet_img, LV_OBJ_FLAG_HIDDEN)) {
+        /* 第一帧真实动画到达：换成真美术，占位块（含呼吸动画）从此隐藏 */
+        lv_obj_remove_flag(s_pet_img, LV_OBJ_FLAG_HIDDEN);
+        if (s_pet != NULL) {
+            lv_obj_add_flag(s_pet, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
 }

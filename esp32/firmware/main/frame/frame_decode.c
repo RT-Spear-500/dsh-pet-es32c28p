@@ -1,0 +1,488 @@
+/**
+ * @file frame_decode.c
+ * @brief 动画帧解码实现：ROM tjpgd 解「彩色 + 遮罩」两趟 JPEG，直接铺进 LVGL RGB565A8。
+ *
+ * 关键决策（改之前先读 docs/frame-format.md）：
+ *
+ * 1. **解码期降采样 1/2**：舞台高 142 px，烘焙帧高 167~267 px，本来就放不下。
+ *    tjpgd 的 `scale` 参数在 IDCT 阶段只算需要的系数，1/2 时算力/内存都降到 1/4；
+ *    比"解全尺寸再让 LVGL 缩放"省一个数量级。输出 100×134 以内，正好装进舞台。
+ *
+ * 2. **零拷贝铺图**：RGB565A8 的内存布局是「先整块 RGB565 平面，再整块 A8 平面」，
+ *    所以彩色 JPEG 解到 buf 头部、遮罩 JPEG 解到 buf + w*h*2，正好就是 LVGL 要的格式。
+ *    注意 `stride` 必须填 `width*2`（彩色平面一行字节数），填 `width*3` 会斜切。
+ *
+ * 3. **双缓冲 + 单槽**：UI 显示 A 槽时解码器写 B 槽，换图只是换指针；
+ *    解码期间到达的新帧覆盖待解码槽（掉帧不排队），慢设备表现为丢帧而非延迟累积。
+ *
+ * 4. **输入回调必须处理短读**：ROM tjpgd 的 `jd_prepare()` 从工作池切 512 字节读缓冲，
+ *    最后一趟可能不足 512，按剩余长度返回即可（返回 0 会被当成流错误）。
+ *
+ * @note ROM tjpgd 编译期固定 `JD_FORMAT=0`（输出 RGB888），所以这里做 RGB888→RGB565。
+ */
+
+#include "frame/frame_decode.h"
+
+#include <string.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+
+#include "rom/tjpgd.h"
+
+static const char *TAG = "frame";
+
+/* 烘焙帧就是**屏幕像素尺寸**（契约 §5：100 宽，高 84~131），所以不再降采样。
+ *
+ * 历史：早期烘焙是 200 宽、固件用 tjpgd 的 1/2 降采样显示成 100 宽。实测单帧
+ * 80 ms（彩 46 / 罩 33），而 15 fps 的预算只有 66 ms —— 一半以上的算力在解
+ * 马上就要被丢掉的像素。改成"烘焙即显示分辨率"后解码降到 ~20 ms，带宽也减半。 */
+#define FRAME_SRC_W 100
+#define FRAME_SRC_H 134
+/** tjpgd 降采样档位：0=1/1, 1=1/2, 2=1/4, 3=1/8。产物已是显示尺寸，取 0。 */
+#define FRAME_SCALE 0
+#define FRAME_OUT_W ((FRAME_SRC_W + (1 << FRAME_SCALE) - 1) >> FRAME_SCALE) /* 100 */
+#define FRAME_OUT_H ((FRAME_SRC_H + (1 << FRAME_SCALE) - 1) >> FRAME_SCALE) /* 134 */
+#define FRAME_MAX_PIX ((size_t)FRAME_OUT_W * FRAME_OUT_H)
+#define FRAME_SLOT_BYTES (FRAME_MAX_PIX * 3) /* RGB565(w*h*2) + A8(w*h) */
+
+/** 一帧最大负载：200×261 的 color+mask JPEG 实测约 14 KB，给足余量防极端片源。 */
+#define FRAME_MAX_PAYLOAD (160 * 1024)
+
+/** tjpgd 工作池：JD_SZBUF(512) + Huffman 表 + 量化表 + MCU 工作区，16 KB 留足余量。 */
+#define FRAME_JD_POOL (16 * 1024)
+
+#define FRAME_TASK_STACK 6144
+#define FRAME_TASK_PRIO 5
+#define FRAME_TASK_CORE 0
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 状态
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/** 输出槽（双缓冲之一）。 */
+typedef struct {
+    uint8_t *buf;       /**< PSRAM：RGB565 平面 + A8 平面 */
+    lv_image_dsc_t dsc; /**< 给 LVGL 的描述符（每帧按实际 w/h 重填） */
+} frame_slot_t;
+
+static frame_slot_t s_slots[2];
+static int s_display_slot = -1; /**< UI 正在显示的槽；解码器永远不写它 */
+static int s_ready_slot = -1;   /**< 已解好、等 UI 取的槽 */
+static uint32_t s_ready_seq;
+
+/** 负载双缓冲：网络任务写一个，解码任务读另一个。 */
+static uint8_t *s_payload[2];
+static uint32_t s_payload_len[2];
+static int s_pending = -1; /**< 待解码的负载槽，-1 = 无 */
+static int s_decoding = -1; /**< 正在解码的负载槽，-1 = 空闲 */
+
+static SemaphoreHandle_t s_lock;
+static SemaphoreHandle_t s_signal;
+static bool s_ready;
+
+static uint8_t s_jd_pool[FRAME_JD_POOL] __attribute__((aligned(4)));
+static frame_decode_stats_t s_stats;
+static uint32_t s_last_seq; /**< 最近一次交给 UI 的 seq（过期的直接丢） */
+
+/*────────────────────────────────────────────────────────────────────────────
+ * JPEG 解码
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/** 一次解码的上下文：既是输入源，也是输出目标。 */
+typedef struct {
+    const uint8_t *jpeg;
+    size_t len;
+    size_t pos;
+
+    uint16_t *rgb565; /**< 彩色目标平面（NULL 表示这次解遮罩） */
+    uint8_t *a8;      /**< 遮罩目标平面（NULL 表示这次解彩色） */
+    uint16_t out_w;   /**< 输出宽（降采样后），用来算行偏移 */
+} jd_ctx_t;
+
+/** tjpgd 输入回调：从内存流里搬 N 字节到它自己的缓冲。 */
+static UINT jd_input(JDEC *jd, BYTE *buff, UINT nbyte)
+{
+    jd_ctx_t *c = (jd_ctx_t *)jd->device;
+    const size_t remain = c->len - c->pos;
+    const UINT n = (UINT)(remain < nbyte ? remain : nbyte);
+    if (n > 0) {
+        if (buff != NULL) {
+            memcpy(buff, c->jpeg + c->pos, n);
+        }
+        c->pos += n;
+    }
+    return n;
+}
+
+/**
+ * tjpgd 输出回调：每个 MCU 块解好就回调一次，矩形坐标是**降采样后的输出坐标**。
+ *
+ * ROM 版固定输出 RGB888（3 字节/像素），这里直接转 RGB565 写进目标平面；
+ * 解遮罩时取 R 通道当 alpha（遮罩是真正的单通道灰度 JPEG，解出来 R=G=B）。
+ */
+static UINT jd_output(JDEC *jd, void *bitmap, JRECT *rect)
+{
+    jd_ctx_t *c = (jd_ctx_t *)jd->device;
+    const uint8_t *src = (const uint8_t *)bitmap;
+    const int rect_w = rect->right - rect->left + 1;
+
+    for (int y = rect->top; y <= (int)rect->bottom; y++) {
+        const size_t row = (size_t)y * c->out_w;
+        for (int x = rect->left; x <= (int)rect->right; x++) {
+            const int i = (((y - rect->top) * rect_w) + (x - rect->left)) * 3;
+            const uint8_t r = src[i + 0];
+            const uint8_t g = src[i + 1];
+            const uint8_t b = src[i + 2];
+            if (c->rgb565 != NULL) {
+                c->rgb565[row + x] =
+                    (uint16_t)(((uint16_t)(r & 0xF8) << 8) | ((uint16_t)(g & 0xFC) << 3) | (b >> 3));
+            } else {
+                c->a8[row + x] = r;
+            }
+        }
+    }
+    return 1;
+}
+
+/**
+ * 解一张 JPEG 到目标平面。
+ *
+ * @param jpeg    JPEG 数据。
+ * @param len     长度。
+ * @param rgb565  彩色目标（与 a8 二选一）。
+ * @param a8      遮罩目标（与 rgb565 二选一）。
+ * @param[out] out_w 输出宽。
+ * @param[out] out_h 输出高。
+ * @return true 成功。
+ */
+static bool decode_one(const uint8_t *jpeg, size_t len, uint16_t *rgb565, uint8_t *a8, uint16_t *out_w,
+                       uint16_t *out_h)
+{
+    JDEC jd;
+    jd_ctx_t ctx = {
+        .jpeg = jpeg,
+        .len = len,
+        .pos = 0,
+        .rgb565 = rgb565,
+        .a8 = a8,
+        .out_w = 0,
+    };
+
+    JRESULT res = jd_prepare(&jd, jd_input, s_jd_pool, sizeof(s_jd_pool), &ctx);
+    if (res != JDR_OK) {
+        /* 回显前 8 字节：合法 JPEG 必以 FF D8 FF E0/E1 开头。若不是，说明喂进来的
+         * 数据本身错了（偏移/拼接问题），跟 tjpgd 无关 —— 这一条日志能立刻区分
+         * "码流不支持" 和 "我们喂错了"。 */
+        ESP_LOGW(TAG, "jd_prepare 失败: %d（%s）长度=%u 开头=%02X %02X %02X %02X %02X %02X %02X %02X",
+                 (int)res, res == JDR_MEM1 ? "工作池不够" : res == JDR_INP ? "输入流错误" : "数据格式错误",
+                 (unsigned)len, len > 0 ? jpeg[0] : 0, len > 1 ? jpeg[1] : 0, len > 2 ? jpeg[2] : 0,
+                 len > 3 ? jpeg[3] : 0, len > 4 ? jpeg[4] : 0, len > 5 ? jpeg[5] : 0,
+                 len > 6 ? jpeg[6] : 0, len > 7 ? jpeg[7] : 0);
+        return false;
+    }
+
+    /* 输出尺寸按降采样档位换算：ceil(w / 2^scale) */
+    const uint16_t ow = (uint16_t)((jd.width + (1u << FRAME_SCALE) - 1) >> FRAME_SCALE);
+    const uint16_t oh = (uint16_t)((jd.height + (1u << FRAME_SCALE) - 1) >> FRAME_SCALE);
+    if (ow == 0 || oh == 0 || ow > FRAME_OUT_W || oh > FRAME_OUT_H) {
+        ESP_LOGW(TAG, "帧尺寸 %ux%u 超出缓冲上限（%ux%u）", (unsigned)ow, (unsigned)oh,
+                 (unsigned)FRAME_OUT_W, (unsigned)FRAME_OUT_H);
+        return false;
+    }
+    ctx.out_w = ow;
+
+    res = jd_decomp(&jd, jd_output, FRAME_SCALE);
+    if (res != JDR_OK) {
+        ESP_LOGW(TAG, "jd_decomp 失败: %d", (int)res);
+        return false;
+    }
+    *out_w = ow;
+    *out_h = oh;
+    return true;
+}
+
+/** 解析线上帧头（小端，见 docs/frame-format.md §4）。 */
+typedef struct {
+    uint32_t seq;
+    uint16_t w;
+    uint16_t h;
+    uint32_t color_len;
+    uint32_t mask_len;
+} frame_header_t;
+
+static bool parse_header(const uint8_t *p, size_t len, frame_header_t *out)
+{
+    if (len < FRAME_HEADER_LEN + 2 || p[0] != FRAME_KIND_ANIM) {
+        return false;
+    }
+    memcpy(&out->seq, p + 1, 4);
+    memcpy(&out->w, p + 5, 2);
+    memcpy(&out->h, p + 7, 2);
+    memcpy(&out->color_len, p + 9, 4);
+    memcpy(&out->mask_len, p + 13, 4);
+    /* 长度字段必须自洽，否则后面按偏移取数据会越界 */
+    if (out->color_len == 0 || out->mask_len == 0) {
+        return false;
+    }
+    if ((size_t)FRAME_HEADER_LEN + out->color_len + out->mask_len > len) {
+        return false;
+    }
+    return true;
+}
+
+/**
+ * 诊断用：采样统计解码结果，和 PC 侧参考值对比就能判断"解对了没有"。
+ *
+ * 只看 w/h 不够 —— 解错色彩空间、alpha 反相、平面错位都能通过 w/h 检查。
+ * alpha 覆盖率 + 中心像素色是最便宜的两个独立校验量。
+ */
+static void report_frame(const frame_slot_t *slot, uint16_t ow, uint16_t oh, uint32_t seq, uint32_t cost_ms,
+                         uint32_t color_ms, uint32_t mask_ms)
+{
+    const uint16_t *rgb = (const uint16_t *)slot->buf;
+    const uint8_t *a8 = slot->buf + (size_t)ow * oh * 2;
+    const size_t total = (size_t)ow * oh;
+
+    /* alpha 覆盖率（每 64 像素采一个点，够稳且几乎不耗时） */
+    uint32_t opaque = 0;
+    uint32_t samples = 0;
+    for (size_t i = 0; i < total; i += 64) {
+        samples++;
+        if (a8[i] > 127) opaque++;
+    }
+    const uint32_t cover_pct = samples ? (opaque * 100u) / samples : 0;
+    /* 中心像素：宠物通常占中段，颜色最直观 */
+    const uint16_t center = rgb[(size_t)(oh / 2) * ow + (ow / 2)];
+
+    s_stats.decoded++;
+    s_stats.last_ms = cost_ms;
+    s_stats.color_ms = color_ms;
+    s_stats.mask_ms = mask_ms;
+    s_stats.avg_ms = s_stats.avg_ms == 0 ? cost_ms : (s_stats.avg_ms * 7 + cost_ms) / 8;
+    s_stats.last_w = ow;
+    s_stats.last_h = oh;
+    s_stats.last_seq = seq;
+
+    /* 前几帧逐帧打、之后每 60 帧打一次，免得刷屏 */
+    if (s_stats.decoded <= 5 || (s_stats.decoded % 60) == 0) {
+        ESP_LOGI(TAG, "帧 #%" PRIu32 " seq=%" PRIu32 " %ux%u 共%" PRIu32 "ms(彩%" PRIu32 "/罩%" PRIu32
+                      ") 遮罩覆盖=%" PRIu32 "%% 中心色=0x%04X",
+                 s_stats.decoded, seq, (unsigned)ow, (unsigned)oh, cost_ms, color_ms, mask_ms, cover_pct,
+                 center);
+    }
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 解码任务
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/** 解一个已认领的负载槽（s_decoding 已指向它，且已从 s_pending 摘除）。 */
+static void decode_job(int job)
+{
+    const uint8_t *data = s_payload[job];
+    const uint32_t len = s_payload_len[job];
+
+    frame_header_t hdr;
+    if (!parse_header(data, len, &hdr)) {
+        s_stats.errors++;
+        ESP_LOGW(TAG, "帧头非法（长度 %" PRIu32 "）", len);
+        return;
+    }
+    /* 过期帧（UI 已经显示更新的）直接丢：宁可掉帧也不要让画面倒退 */
+    if (hdr.seq <= s_last_seq) {
+        s_stats.dropped++;
+        return;
+    }
+
+    /* 永远不写 UI 正在显示的那个槽 */
+    const int target = (s_display_slot == 0) ? 1 : 0;
+    frame_slot_t *slot = &s_slots[target];
+
+    const int64_t t0 = esp_timer_get_time();
+    const uint8_t *color = data + FRAME_HEADER_LEN;
+    const uint8_t *mask = color + hdr.color_len;
+
+    uint16_t ow = 0;
+    uint16_t oh = 0;
+    if (!decode_one(color, hdr.color_len, (uint16_t *)slot->buf, NULL, &ow, &oh)) {
+        s_stats.errors++;
+        return;
+    }
+    const uint32_t color_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+
+    /* 遮罩平面紧跟在彩色平面之后（RGB565A8 的布局就是这样） */
+    const int64_t tmask = esp_timer_get_time();
+    uint8_t *alpha = slot->buf + (size_t)ow * oh * 2;
+    uint16_t mw = 0;
+    uint16_t mh = 0;
+    if (!decode_one(mask, hdr.mask_len, NULL, alpha, &mw, &mh)) {
+        s_stats.errors++;
+        return;
+    }
+    const uint32_t mask_ms = (uint32_t)((esp_timer_get_time() - tmask) / 1000);
+    if (mw != ow || mh != oh) {
+        /* 两边尺寸不一致说明烘焙端出了问题，铺上去会错位，丢掉这一帧 */
+        s_stats.errors++;
+        ESP_LOGW(TAG, "彩色/遮罩尺寸不一致：%ux%u vs %ux%u", (unsigned)ow, (unsigned)oh, (unsigned)mw,
+                 (unsigned)mh);
+        return;
+    }
+
+    slot->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    slot->dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
+    slot->dsc.header.flags = 0;
+    slot->dsc.header.w = ow;
+    slot->dsc.header.h = oh;
+    slot->dsc.header.stride = (uint32_t)ow * 2; /* 彩色平面一行字节数，不是 w*3 */
+    slot->dsc.header.reserved_2 = 0;
+    slot->dsc.data_size = (uint32_t)((size_t)ow * oh * 3);
+    slot->dsc.data = slot->buf;
+    slot->dsc.reserved = NULL;
+    slot->dsc.reserved_2 = NULL;
+
+    const uint32_t cost_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+    report_frame(slot, ow, oh, hdr.seq, cost_ms, color_ms, mask_ms);
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_ready_slot = target;
+    s_ready_seq = hdr.seq;
+    xSemaphoreGive(s_lock);
+}
+
+static void decode_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        xSemaphoreTake(s_signal, portMAX_DELAY);
+        /* 一次信号可能对应"解码期间又来了新帧"，所以内层循环取到没有待解码为止 */
+        for (;;) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            const int job = s_pending;
+            s_pending = -1;
+            s_decoding = job;
+            xSemaphoreGive(s_lock);
+
+            if (job < 0) {
+                break;
+            }
+            decode_job(job);
+
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_decoding = -1;
+            const bool more = (s_pending >= 0);
+            xSemaphoreGive(s_lock);
+            if (!more) {
+                break;
+            }
+        }
+    }
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 公共接口
+ *──────────────────────────────────────────────────────────────────────────*/
+
+esp_err_t frame_decode_init(void)
+{
+    if (s_ready) {
+        return ESP_OK;
+    }
+    s_lock = xSemaphoreCreateMutex();
+    s_signal = xSemaphoreCreateBinary();
+    if (s_lock == NULL || s_signal == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    for (int i = 0; i < 2; i++) {
+        s_slots[i].buf = heap_caps_malloc(FRAME_SLOT_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_payload[i] = heap_caps_malloc(FRAME_MAX_PAYLOAD, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_slots[i].buf == NULL || s_payload[i] == NULL) {
+            ESP_LOGE(TAG, "PSRAM 分配失败（槽 %d，每槽 %u + %u 字节）", i, (unsigned)FRAME_SLOT_BYTES,
+                     (unsigned)FRAME_MAX_PAYLOAD);
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
+    if (xTaskCreatePinnedToCore(decode_task, "frame_dec", FRAME_TASK_STACK, NULL, FRAME_TASK_PRIO, NULL,
+                                FRAME_TASK_CORE) != pdPASS) {
+        ESP_LOGE(TAG, "解码任务创建失败");
+        return ESP_ERR_NO_MEM;
+    }
+
+    s_ready = true;
+    ESP_LOGI(TAG, "解码器就绪：上限 %dx%d，降采样 %s，占 PSRAM %u KB",
+             (int)FRAME_OUT_W, (int)FRAME_OUT_H,
+             FRAME_SCALE == 0 ? "无（产物即显示尺寸）" : "1/2",
+             (unsigned)((FRAME_SLOT_BYTES * 2 + FRAME_MAX_PAYLOAD * 2) / 1024));
+    return ESP_OK;
+}
+
+bool frame_decode_submit(const uint8_t *payload, size_t len)
+{
+    if (!s_ready || payload == NULL || len < FRAME_HEADER_LEN || len > FRAME_MAX_PAYLOAD) {
+        return false;
+    }
+    if (payload[0] != FRAME_KIND_ANIM) {
+        return false; /* kind=0x02 是音频，不归这里管 */
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    /* 找一个既不在解码、也不是待解码的负载槽 */
+    int target = -1;
+    for (int i = 0; i < 2; i++) {
+        if (i != s_decoding && i != s_pending) {
+            target = i;
+            break;
+        }
+    }
+    if (target < 0) {
+        /* 两个都占着：覆盖待解码的那个 —— "最新覆盖"策略，慢设备表现为掉帧 */
+        target = s_pending;
+        s_stats.busy_skips++;
+    }
+    if (target < 0) {
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+    memcpy(s_payload[target], payload, len);
+    s_payload_len[target] = (uint32_t)len;
+    s_pending = target;
+    xSemaphoreGive(s_lock);
+
+    xSemaphoreGive(s_signal);
+    return true;
+}
+
+const lv_image_dsc_t *frame_decode_take(void)
+{
+    if (!s_ready) {
+        return NULL;
+    }
+    const lv_image_dsc_t *dsc = NULL;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const int idx = s_ready_slot;
+    if (idx >= 0) {
+        s_ready_slot = -1;
+        s_display_slot = idx;
+        s_last_seq = s_ready_seq;
+        dsc = &s_slots[idx].dsc; /* 常驻槽内描述符：LVGL 会长期持有这个指针 */
+    }
+    xSemaphoreGive(s_lock);
+    return dsc;
+}
+
+void frame_decode_get_stats(frame_decode_stats_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    *out = s_stats;
+    xSemaphoreGive(s_lock);
+}

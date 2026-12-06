@@ -31,6 +31,18 @@ void ui_stage_set_mood(ui_mood_t mood);
  */
 void ui_stage_set_ring(int32_t permille);
 
+/**
+ * 显示一帧真实宠物动画（RGB565A8，来自 bridge 推流或 TF 卡）。
+ *
+ * 第一帧到达时隐藏占位块（渐变圆角块 + 五官），此后只换图不重建对象 ——
+ * 15 fps 下每帧重建控件会带来可观的布局开销。
+ *
+ * @param dsc LVGL 图像描述符；其 `data` 必须在调用后保持有效（固件里是 PSRAM 双缓冲，
+ *            由调用方保证在下次换图前不被覆盖）。
+ * @note 必须在 LVGL 任务上下文调用。
+ */
+void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc);
+
 #ifdef __cplusplus
 }
 #endif

@@ -9,7 +9,8 @@ idf_component_register(
         "bsp/bsp_display.c"
         "bsp/bsp_touch.c"
         "hal/hal_esp32.c"
-        "net/net_link.c"
+        "frame/frame_decode.c"
+    "net/net_link.c"
         # ── 共享 UI（与 esp32/pc-sim 编译同一份源码）──────────────────────────
         "../../shared/ui/ui_app.c"
         "../../shared/ui/ui_bar.c"

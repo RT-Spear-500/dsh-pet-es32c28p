@@ -25,6 +25,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "lvgl.h"
 #include "ui/ui_types.h"
 
 #ifdef __cplusplus
@@ -73,6 +74,15 @@ void ui_set_mood(ui_mood_t mood);
 
 /** 状态环进度，0..1000 千分比（工作进度 / 录音时长）。 */
 void ui_set_status_ring(int32_t permille);
+
+/**
+ * 显示一帧真实宠物动画（RGB565A8）。
+ *
+ * 首帧到达时自动隐藏占位块；之后每帧只换图，不重建控件。
+ * `dsc->data` 必须在下次换图前保持有效（固件里是 PSRAM 双缓冲）。
+ * 必须在 LVGL 任务上下文调用。
+ */
+void ui_set_pet_frame(const lv_image_dsc_t *dsc);
 
 /** 打开 Dock 菜单（等同底盘菜单按钮 / 底部上滑）。 */
 void ui_dock_open(void);
