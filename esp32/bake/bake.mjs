@@ -77,8 +77,18 @@ const MASK_QUALITY = 70;
 const ALPHA_THRESHOLD = 8;
 /** 并集包围盒外扩的安全边（px，源图坐标），契约要求 2px。 */
 const BBOX_PAD = 2;
-/** 默认输出宽（契约 §5 的 200×200 舞台口径：按 200 宽等比缩放裁切框）。 */
-const DEFAULT_WIDTH = 200;
+/**
+ * 默认输出宽 = **屏幕上的实际显示宽度**（ui_stage.c 的 PET_W 也是 100）。
+ *
+ * 早期取 200，固件用 tjpgd 1/2 降采样显示成 100 宽。实测单帧解码 80 ms
+ * （彩 46 / 罩 33），而 15 fps 的预算只有 66 ms；其中一半以上算力花在
+ * 马上就要丢掉的像素上。改成"烘焙即显示分辨率"后：
+ *   - 解码 ~21 ms（彩 12 / 罩 8），15 fps 余量充足；
+ *   - 单帧 13 KB → 5.2 KB，推流带宽和 TF 卡占用同步减半。
+ * 契约 §5 已按 100 宽改写；改这个值时**必须**同步固件 frame_decode.c 的
+ * FRAME_SRC_W/FRAME_SCALE 和 docs/frame-format.md。
+ */
+const DEFAULT_WIDTH = 100;
 /** 单条动画的 ffmpeg 超时（毫秒）；正常一条 2~6 s，10 分钟兜底足够。 */
 const PROCESS_TIMEOUT_MS = 10 * 60 * 1000;
 /** 每动画失败后重试次数（总尝试 = 2）。 */
