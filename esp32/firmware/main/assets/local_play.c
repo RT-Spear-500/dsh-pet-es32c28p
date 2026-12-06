@@ -50,6 +50,25 @@ static uint32_t s_played;
 static uint32_t s_errors;
 static uint32_t s_avg_ms;
 
+/**
+ * 找一个"待机循环"动画：资源包里带 loop 标志的那个（打包时按 待机/呼吸/循环 判定）。
+ *
+ * 为什么需要它：DSH 只在**动画名变化**时下发 anim 指令，所以一次性动作（挥手、生气…）
+ * 播完之后不会再有新命令，屏幕就会定格在最后一帧 —— 看起来像死机，其实是"停在姿势上"。
+ * 正确做法是本地自己回落到待机循环，让宠物继续呼吸。
+ */
+static const local_anim_t *find_idle_anim(void)
+{
+    const uint32_t n = local_assets_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const local_anim_t *a = local_assets_get((int)i);
+        if (a != NULL && a->loop) {
+            return a;
+        }
+    }
+    return NULL;
+}
+
 /** 实际播放任务：按绝对时间节奏推进帧号，解码上屏。 */
 static void play_task(void *arg)
 {
@@ -157,7 +176,27 @@ static void play_task(void *arg)
             s_active = false;
             s_current[0] = '\0';
             if (!interrupted) {
-                break;
+                /* 一次性动作播完：停 350 ms 让动作"落地"，然后自动回落到待机循环。
+                 * 期间如果来了新命令（用户又点了），就让位给新命令。 */
+                const local_anim_t *idle = find_idle_anim();
+                if (idle == NULL) {
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(350));
+                bool has_new = false;
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                has_new = s_pending;
+                if (!has_new) {
+                    s_cmd.anim = idle;
+                    s_cmd.fps = 0;
+                    s_cmd.loop = true;
+                }
+                xSemaphoreGive(s_lock);
+                if (has_new) {
+                    break; /* 外层等信号后取新命令 */
+                }
+                ESP_LOGI(TAG, "回落待机：%s（一次性动作播完不停格）", idle->name);
+                continue;
             }
         }
     }
