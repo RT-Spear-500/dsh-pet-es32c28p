@@ -41,7 +41,7 @@ static bool s_ready;
 static play_cmd_t s_cmd;           /**< 待处理命令（s_lock 保护） */
 static bool s_pending;
 static bool s_active;
-static char s_current[32];
+static char s_current[48];
 
 static uint8_t *s_col_buf;  /**< 单帧彩色 JPEG 缓冲（PSRAM） */
 static uint8_t *s_mask_buf; /**< 单帧遮罩 JPEG 缓冲（PSRAM） */

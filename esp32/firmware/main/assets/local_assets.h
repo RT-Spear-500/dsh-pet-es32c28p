@@ -20,7 +20,7 @@
 
 /** 一个本地动画的元信息（指向资源包索引，不拥有内存）。 */
 typedef struct {
-    char name[32];      /**< UTF-8 动画名，与 bridge 的 anim.name 完全一致 */
+    char name[48];      /**< UTF-8 动画名，与 bridge 的 anim.name 完全一致（v2 格式，最长 47 字节） */
     uint16_t frames;    /**< 帧数 */
     uint8_t fps;        /**< 原始帧率（源动画的 fps，播放端可再限速） */
     bool loop;          /**< 是否无限循环（待机/呼吸类） */
@@ -37,6 +37,9 @@ typedef struct {
  * **不阻塞开机** —— 没资源包时推流照样能用，只是热点动画不流畅。
  */
 esp_err_t local_assets_init(void);
+
+/** 资源来自哪里："sd" / "flash" / "none"（日志与心跳用）。 */
+const char *local_assets_source(void);
 
 /** 本地动画数量（0 表示没有资源包）。 */
 int local_assets_count(void);

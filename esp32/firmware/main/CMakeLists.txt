@@ -13,6 +13,7 @@ idf_component_register(
         "hal/hal_esp32.c"
         "frame/frame_decode.c"
         "net/net_link.c"
+        "storage/sd_card.c"
         # ── 共享 UI（与 esp32/pc-sim 编译同一份源码）──────────────────────────
         "../../shared/ui/ui_app.c"
         "../../shared/ui/ui_bar.c"
@@ -44,4 +45,7 @@ idf_component_register(
         heap
         nvs_flash
         lvgl
+        # TF 卡：SDMMC 主机驱动 + FATFS（本地动画优先从卡上读）
+        sdmmc
+        fatfs
 )

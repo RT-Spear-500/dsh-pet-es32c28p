@@ -65,16 +65,15 @@ const execFileAsync = promisify(execFile);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BAKE_DIR = path.resolve(HERE, '..');
 const ESP32_DIR = path.resolve(BAKE_DIR, '..');
-const ASSETS_DIR = path.join(ESP32_DIR, 'assets-out');
 const FFMPEG = process.env.FFMPEG ?? 'D:\\ffmpeg-n9.0-win64-gpl-shared\\bin\\ffmpeg.exe';
 
 const HEADER_BYTES = 32;
-const ANIM_ENTRY_BYTES = 64;
+const ANIM_ENTRY_BYTES = 80;
 const FRAME_ENTRY_BYTES = 16;
 const MAGIC = 0x4b505344; // 'DSPK'
-const VERSION = 1;
+const VERSION = 2; /* v2：name 32→48 字节（最长动画名 33 字节），最多 256 个动画 */
 
-const NAME_BYTES = 32;
+const NAME_BYTES = 48;
 const FLAG_LOOP = 1 << 0;
 
 /** 完整热点集（与 bridge 侧 `isLoopAnimation` 的语义一致：待机/呼吸/循环类无限循环）。 */
@@ -86,6 +85,7 @@ function argValue(name, fallback) {
   return i >= 0 && args[i + 1] !== undefined ? args[i + 1] : fallback;
 }
 
+const ASSETS_DIR = path.resolve(ESP32_DIR, argValue('--src', 'assets-out'));
 const outPath = path.resolve(ESP32_DIR, 'firmware', argValue('--out', 'assets.pack'));
 const colorQuality = Number(argValue('--quality', 70));
 const maskQuality = Number(argValue('--mask-quality', 70));
@@ -239,17 +239,24 @@ buf.writeUInt32LE(totalBytes, 8);
 let entryOff = HEADER_BYTES;
 for (const a of animations) {
   buf.fill(0, entryOff, entryOff + ANIM_ENTRY_BYTES);
-  const nameBuf = Buffer.from(a.name, 'utf8');
-  nameBuf.copy(buf, entryOff, 0, Math.min(nameBuf.length, NAME_BYTES - 1));
-  buf.writeUInt16LE(a.colorSizes.length, entryOff + 32);
-  buf.writeUInt8(Math.round(a.manifest.fps) || 24, entryOff + 34);
-  buf.writeUInt8(LOOP_PATTERN.test(a.name) ? FLAG_LOOP : 0, entryOff + 35);
-  buf.writeUInt16LE(a.manifest.width, entryOff + 36);
-  buf.writeUInt16LE(a.manifest.height, entryOff + 38);
-  buf.writeUInt16LE(a.maskW, entryOff + 40);
-  buf.writeUInt16LE(a.maskH, entryOff + 42);
-  buf.writeUInt32LE(a.frameTableOff, entryOff + 44);
-  buf.writeUInt32LE(a.dataBytes, entryOff + 48);
+  /* 按 UTF-8 字符边界截断：直接切字节会留下半个汉字，名字就再也匹配不上了。 */
+  let nameBuf = Buffer.from(a.name, 'utf8');
+  if (nameBuf.length > NAME_BYTES - 1) {
+    let cut = NAME_BYTES - 1;
+    while (cut > 0 && (nameBuf[cut] & 0xc0) === 0x80) cut--;
+    nameBuf = nameBuf.subarray(0, cut);
+    console.warn(`  警告：动画名超过 ${NAME_BYTES - 1} 字节，已截断为 "${nameBuf.toString('utf8')}"`);
+  }
+  nameBuf.copy(buf, entryOff, 0, nameBuf.length);
+  buf.writeUInt16LE(a.colorSizes.length, entryOff + 48);
+  buf.writeUInt8(Math.round(a.manifest.fps) || 24, entryOff + 50);
+  buf.writeUInt8(LOOP_PATTERN.test(a.name) ? FLAG_LOOP : 0, entryOff + 51);
+  buf.writeUInt16LE(a.manifest.width, entryOff + 52);
+  buf.writeUInt16LE(a.manifest.height, entryOff + 54);
+  buf.writeUInt16LE(a.maskW, entryOff + 56);
+  buf.writeUInt16LE(a.maskH, entryOff + 58);
+  buf.writeUInt32LE(a.frameTableOff, entryOff + 60);
+  buf.writeUInt32LE(a.dataBytes, entryOff + 64);
   entryOff += ANIM_ENTRY_BYTES;
 }
 

@@ -1,26 +1,36 @@
 /**
  * @file local_assets.c
- * @brief 本地动画资源包读取（flash `assets` 分区，格式见 pack-assets.mjs）。
+ * @brief 本地动画资源包读取：**TF 卡优先，flash 兜底**。
+ *
+ * 两个数据源的格式完全相同（见 pack-assets.mjs），只是分辨率/动画数量不同：
+ *   - TF 卡：140 宽全量 115 个动画（约 200 MB），换素材拷文件即可；
+ *   - flash：100 宽 15 个热点动画（约 11 MB），没插卡也能玩。
+ *
+ * 上层（local_play / net_link）只看到 `local_anim_t`，不关心数据来自哪里 ——
+ * 这样"卡上更高清""没卡就降级"完全是透明行为。
  */
 
 #include "local_assets.h"
 
 #include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "sdkconfig.h"
+#include "storage/sd_card.h"
 
 static const char *TAG = "assets";
 
 #define PACK_MAGIC 0x4b505344u /* 'DSPK' 小端 */
-#define PACK_VERSION 1
+#define PACK_VERSION 2         /* v2：动画名 32→48 字节，最多 256 个动画 */
 #define PACK_HEADER_BYTES 32
-#define PACK_ANIM_ENTRY_BYTES 64
+#define PACK_ANIM_ENTRY_BYTES 80
 #define PACK_FRAME_ENTRY_BYTES 16
-#define PACK_MAX_ANIMS 64
+#define PACK_MAX_ANIMS 256
+#define PACK_SD_PATH "/sdcard/assets.pack"
 
 /** 帧表条目：包内绝对偏移 + 长度。 */
 typedef struct {
@@ -36,10 +46,20 @@ typedef struct {
     uint32_t frame_table_off;
 } anim_entry_t;
 
+/** 数据来源。 */
+typedef enum {
+    SRC_NONE = 0,
+    SRC_FLASH,
+    SRC_SD,
+} src_t;
+
+static src_t s_src;
 static const esp_partition_t *s_part;
+static FILE *s_fp;
 static anim_entry_t s_anims[PACK_MAX_ANIMS];
 static int s_count;
 static uint32_t s_pack_bytes;
+static char s_desc[80];
 
 /** 当前已读帧表的动画（同一时间只有一个在播） */
 static const local_anim_t *s_prepared;
@@ -52,102 +72,158 @@ static uint32_t rd32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-esp_err_t local_assets_init(void)
+/**
+ * 从当前数据源读一段包内数据。
+ * @param off 包内绝对偏移
+ */
+static esp_err_t pack_read(uint32_t off, void *buf, size_t len)
 {
-    if (s_part != NULL) {
+    if (s_src == SRC_FLASH) {
+        return esp_partition_read(s_part, off, buf, len);
+    }
+    if (s_src == SRC_SD) {
+        if (s_fp == NULL || fseek(s_fp, (long)off, SEEK_SET) != 0) {
+            return ESP_FAIL;
+        }
+        if (fread(buf, 1, len, s_fp) != len) {
+            return ESP_FAIL;
+        }
         return ESP_OK;
     }
+    return ESP_ERR_INVALID_STATE;
+}
 
-    /* 自定义数据分区（partitions.csv 里 subtype=0x40）。找不到就是没烧资源包。 */
-    s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "assets");
-    if (s_part == NULL) {
-        ESP_LOGW(TAG, "没有 assets 分区：热点动画不可用（推流不受影响）");
-        return ESP_ERR_NOT_FOUND;
-    }
-
+/** 读头部 + 动画索引 + 分配帧表缓存（两个数据源共用的装载流程）。 */
+static esp_err_t load_pack(void)
+{
     uint8_t hdr[PACK_HEADER_BYTES];
-    esp_err_t err = esp_partition_read(s_part, 0, hdr, sizeof(hdr));
+    esp_err_t err = pack_read(0, hdr, sizeof(hdr));
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "读分区头失败：%s", esp_err_to_name(err));
-        s_part = NULL;
         return err;
     }
     const uint32_t magic = rd32(hdr + 0);
     const uint16_t version = rd16(hdr + 4);
     const int count = rd16(hdr + 6);
     if (magic != PACK_MAGIC) {
-        ESP_LOGW(TAG, "assets 分区没有资源包（magic=0x%08" PRIx32 "），热点动画不可用", magic);
-        s_part = NULL;
+        ESP_LOGW(TAG, "没有资源包（magic=0x%08" PRIx32 "）", magic);
         return ESP_ERR_INVALID_STATE;
     }
     if (version != PACK_VERSION) {
-        ESP_LOGE(TAG, "资源包版本 %u 与固件期望 %u 不符，请重新烧写 assets.pack", version, PACK_VERSION);
-        s_part = NULL;
+        ESP_LOGE(TAG, "资源包版本 %u 与固件期望 %u 不符（重新打包并烧写/拷贝）", version, PACK_VERSION);
         return ESP_ERR_INVALID_VERSION;
     }
     if (count <= 0 || count > PACK_MAX_ANIMS) {
         ESP_LOGE(TAG, "资源包动画数异常：%d", count);
-        s_part = NULL;
         return ESP_ERR_INVALID_SIZE;
     }
     s_pack_bytes = rd32(hdr + 8);
 
-    /* 读整段动画索引（count × 64 B） */
     const size_t index_bytes = (size_t)count * PACK_ANIM_ENTRY_BYTES;
     uint8_t *index = heap_caps_malloc(index_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (index == NULL) {
         ESP_LOGE(TAG, "索引分配失败（%u 字节）", (unsigned)index_bytes);
-        s_part = NULL;
         return ESP_ERR_NO_MEM;
     }
-    err = esp_partition_read(s_part, PACK_HEADER_BYTES, index, index_bytes);
+    err = pack_read(PACK_HEADER_BYTES, index, index_bytes);
     if (err != ESP_OK) {
         free(index);
         ESP_LOGE(TAG, "读索引失败：%s", esp_err_to_name(err));
-        s_part = NULL;
         return err;
     }
 
+    uint16_t max_frames = 0;
     for (int i = 0; i < count; i++) {
         const uint8_t *e = index + (size_t)i * PACK_ANIM_ENTRY_BYTES;
         anim_entry_t *a = &s_anims[i];
         memset(a, 0, sizeof(*a));
         memcpy(a->meta.name, e, sizeof(a->meta.name) - 1);
-        a->meta.frames = rd16(e + 32);
-        a->meta.fps = e[34];
-        a->meta.loop = (e[35] & 0x01) != 0;
-        a->meta.width = rd16(e + 36);
-        a->meta.height = rd16(e + 38);
-        a->meta.mask_w = rd16(e + 40);
-        a->meta.mask_h = rd16(e + 42);
-        a->frame_table_off = rd32(e + 44);
+        a->meta.frames = rd16(e + 48);
+        a->meta.fps = e[50];
+        a->meta.loop = (e[51] & 0x01) != 0;
+        a->meta.width = rd16(e + 52);
+        a->meta.height = rd16(e + 54);
+        a->meta.mask_w = rd16(e + 56);
+        a->meta.mask_h = rd16(e + 58);
+        a->frame_table_off = rd32(e + 60);
         if (a->meta.frames == 0 || a->meta.width == 0 || a->meta.height == 0) {
             ESP_LOGW(TAG, "跳过异常动画条目：%s", a->meta.name);
+            continue;
+        }
+        if (a->meta.frames > max_frames) {
+            max_frames = a->meta.frames;
         }
     }
     free(index);
-    s_count = count;
 
-    /* 帧表缓存按最大动画帧数分配（一次分配，切动画复用） */
-    uint16_t max_frames = 0;
-    for (int i = 0; i < count; i++) {
-        if (s_anims[i].meta.frames > max_frames) {
-            max_frames = s_anims[i].meta.frames;
-        }
-    }
     s_frame_table = heap_caps_malloc((size_t)max_frames * PACK_FRAME_ENTRY_BYTES,
                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (s_frame_table == NULL) {
         ESP_LOGE(TAG, "帧表缓存分配失败（%u 帧）", max_frames);
-        s_count = 0;
-        s_part = NULL;
         return ESP_ERR_NO_MEM;
     }
-
-    ESP_LOGI(TAG, "本地资源包就绪：%d 个动画 / %.2f MiB（分区 %s @0x%" PRIx32 "，%u KB）", s_count,
-             (double)s_pack_bytes / (1024.0 * 1024.0), s_part->label, s_part->address,
-             (unsigned)(s_part->size / 1024));
+    s_count = count;
     return ESP_OK;
+}
+
+/** 尝试从 TF 卡装载（卡上 pack 通常分辨率更高、动画更全）。 */
+static esp_err_t try_sd(void)
+{
+    if (!sd_card_mounted()) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    s_fp = fopen(PACK_SD_PATH, "rb");
+    if (s_fp == NULL) {
+        ESP_LOGI(TAG, "卡上没有 %s，用 flash 资源包", PACK_SD_PATH);
+        return ESP_ERR_NOT_FOUND;
+    }
+    s_src = SRC_SD;
+    const esp_err_t err = load_pack();
+    if (err != ESP_OK) {
+        fclose(s_fp);
+        s_fp = NULL;
+        s_src = SRC_NONE;
+        return err;
+    }
+    const local_anim_t *a0 = s_count > 0 ? &s_anims[0].meta : NULL;
+    snprintf(s_desc, sizeof(s_desc), "TF 卡 %s", PACK_SD_PATH);
+    ESP_LOGI(TAG, "本地资源包就绪：%d 个动画 / %.2f MiB（%s，首个 %s %ux%u）", s_count,
+             (double)s_pack_bytes / (1024.0 * 1024.0), s_desc, a0 ? a0->name : "-",
+             a0 ? (unsigned)a0->width : 0, a0 ? (unsigned)a0->height : 0);
+    return ESP_OK;
+}
+
+/** 尝试从 flash 的 assets 分区装载。 */
+static esp_err_t try_flash(void)
+{
+    s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "assets");
+    if (s_part == NULL) {
+        ESP_LOGW(TAG, "没有 assets 分区：热点动画不可用（推流不受影响）");
+        return ESP_ERR_NOT_FOUND;
+    }
+    s_src = SRC_FLASH;
+    const esp_err_t err = load_pack();
+    if (err != ESP_OK) {
+        s_part = NULL;
+        s_src = SRC_NONE;
+        return err;
+    }
+    snprintf(s_desc, sizeof(s_desc), "flash %s @0x%" PRIx32, s_part->label, s_part->address);
+    ESP_LOGI(TAG, "本地资源包就绪：%d 个动画 / %.2f MiB（%s，%u KB）", s_count,
+             (double)s_pack_bytes / (1024.0 * 1024.0), s_desc, (unsigned)(s_part->size / 1024));
+    return ESP_OK;
+}
+
+esp_err_t local_assets_init(void)
+{
+    if (s_src != SRC_NONE) {
+        return ESP_OK;
+    }
+    /* 卡优先：卡上是 140 宽全量；卡不在/没文件时静默回退到 flash。 */
+    esp_err_t err = try_sd();
+    if (err == ESP_OK) {
+        return ESP_OK;
+    }
+    return try_flash();
 }
 
 int local_assets_count(void) { return s_count; }
@@ -173,15 +249,26 @@ const local_anim_t *local_assets_find(const char *name)
     return NULL;
 }
 
+const char *local_assets_source(void)
+{
+    switch (s_src) {
+    case SRC_SD:
+        return "sd";
+    case SRC_FLASH:
+        return "flash";
+    default:
+        return "none";
+    }
+}
+
 esp_err_t local_assets_prepare(const local_anim_t *anim)
 {
-    if (s_part == NULL || anim == NULL || s_frame_table == NULL) {
+    if (s_src == SRC_NONE || anim == NULL || s_frame_table == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
     if (s_prepared == anim) {
         return ESP_OK;
     }
-    /* 由 meta 指针反查条目，拿到帧表偏移 */
     const anim_entry_t *entry = NULL;
     for (int i = 0; i < s_count; i++) {
         if (&s_anims[i].meta == anim) {
@@ -193,7 +280,7 @@ esp_err_t local_assets_prepare(const local_anim_t *anim)
         return ESP_ERR_NOT_FOUND;
     }
     const size_t bytes = (size_t)anim->frames * PACK_FRAME_ENTRY_BYTES;
-    esp_err_t err = esp_partition_read(s_part, entry->frame_table_off, s_frame_table, bytes);
+    const esp_err_t err = pack_read(entry->frame_table_off, s_frame_table, bytes);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "读帧表失败（%s）：%s", anim->name, esp_err_to_name(err));
         s_prepared = NULL;
@@ -207,7 +294,7 @@ esp_err_t local_assets_prepare(const local_anim_t *anim)
 esp_err_t local_assets_read_frame(const local_anim_t *anim, int frame, uint8_t *col_buf, size_t col_cap,
                                   size_t *col_len, uint8_t *mask_buf, size_t mask_cap, size_t *mask_len)
 {
-    if (s_part == NULL || anim == NULL || col_buf == NULL || mask_buf == NULL || col_len == NULL ||
+    if (s_src == SRC_NONE || anim == NULL || col_buf == NULL || mask_buf == NULL || col_len == NULL ||
         mask_len == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -230,11 +317,11 @@ esp_err_t local_assets_read_frame(const local_anim_t *anim, int frame, uint8_t *
                  (unsigned)col_cap, mask_len_v, (unsigned)mask_cap);
         return ESP_ERR_INVALID_SIZE;
     }
-    esp_err_t err = esp_partition_read(s_part, color_off, col_buf, color_len);
+    esp_err_t err = pack_read(color_off, col_buf, color_len);
     if (err != ESP_OK) {
         return err;
     }
-    err = esp_partition_read(s_part, mask_off, mask_buf, mask_len_v);
+    err = pack_read(mask_off, mask_buf, mask_len_v);
     if (err != ESP_OK) {
         return err;
     }

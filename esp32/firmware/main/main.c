@@ -28,6 +28,7 @@
 #include "hal/hal.h"
 #include "hal/hal_esp32.h"
 #include "assets/local_assets.h"
+#include "storage/sd_card.h"
 #include "assets/local_play.h"
 #include "frame/frame_decode.h"
 #include "net/net_link.h"
@@ -299,6 +300,10 @@ void app_main(void) {
 
     /* 本地资源包 + 本地播放器：热点动画从 flash 直读直解，不走网络。
      * 没有资源包（只烧了 app）时只警告，推流路径照常工作。 */
+    /* 先挂 TF 卡（不阻塞：没插卡就回退 flash）。卡上是 140 宽全量动画，
+     * flash 是 100 宽热点集，读取层对上层完全透明。 */
+    sd_card_mount();
+
     const esp_err_t assets_err = local_assets_init();
     if (assets_err == ESP_OK) {
         const esp_err_t play_err = local_play_init();

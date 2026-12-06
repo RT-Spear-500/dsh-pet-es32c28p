@@ -537,7 +537,8 @@ static void send_hello(void) {
             if (a == NULL) {
                 continue;
             }
-            char cap[48];
+            /* 名字最长 47 字节（v2 格式），加上 "anim:" 前缀留够余量 */
+            char cap[64];
             snprintf(cap, sizeof(cap), "anim:%s", a->name);
             cJSON_AddItemToArray(caps, cJSON_CreateString(cap));
         }
