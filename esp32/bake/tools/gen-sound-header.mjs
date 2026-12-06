@@ -67,8 +67,35 @@ function toCArray(name, pcm) {
   return { samples, text: lines.join('\n') };
 }
 
+/**
+ * 峰值归一化到 TARGET_PEAK（与固件 AUDIO_TARGET_PEAK 一致）。
+ *
+ * 插件素材 `click-duck.wav` 峰值只有满幅的 ~3%，直接放几乎听不见（实测麦克风
+ * 回声只有 176，而同样音量的 1 kHz 正弦能到 7354）。素材响度不可控，所以在
+ * **生成时**就拉齐，别指望素材本身够响。上限 8 倍，避免把底噪一起放大。
+ */
+const TARGET_PEAK = 24000;
+function normalize(pcm) {
+  let peak = 0;
+  for (let i = 0; i < pcm.length / 2; i++) {
+    const v = Math.abs(pcm.readInt16LE(i * 2));
+    if (v > peak) peak = v;
+  }
+  if (peak === 0 || peak >= TARGET_PEAK) return { gain: 1, peak };
+  const gain = Math.min(TARGET_PEAK / peak, 8);
+  for (let i = 0; i < pcm.length / 2; i++) {
+    const v = Math.max(-32768, Math.min(32767, Math.round(pcm.readInt16LE(i * 2) * gain)));
+    pcm.writeInt16LE(v, i * 2);
+  }
+  return { gain, peak };
+}
+
 const press = parseWav(fs.readFileSync(path.join(SRC_DIR, 'press.wav')), 'press.wav');
 const release = parseWav(fs.readFileSync(path.join(SRC_DIR, 'release.wav')), 'release.wav');
+const pressNorm = normalize(press.pcm);
+const releaseNorm = normalize(release.pcm);
+console.log(`  归一化：按下 峰值 ${pressNorm.peak} → ×${pressNorm.gain.toFixed(2)}，` +
+  `松手 峰值 ${releaseNorm.peak} → ×${releaseNorm.gain.toFixed(2)}`);
 const pressC = toCArray('press', press.pcm);
 const releaseC = toCArray('release', release.pcm);
 

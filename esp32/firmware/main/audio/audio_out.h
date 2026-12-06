@@ -44,3 +44,51 @@ void audio_out_play(audio_snd_t which);
 
 /** 设置音量（0~100）。 */
 void audio_out_set_volume(int volume);
+
+/* ─────────── 录音（M5 语音入口用）───────────
+ *
+ * ES8311 的 ADC 与 DAC 共用 I2S0：BCLK/LRCK/MCLK 一套，但数据线分开
+ * （放 = DSDIN，录 = ASDOUT）。所以录音不用重配 I2S，只要在已有全双工
+ * 通道上读数据。I2S 是立体声槽，麦克风有效数据取左声道。
+ */
+
+/**
+ * @brief 打开录音通路并设置麦克风增益。
+ *
+ * 不返回错误码：麦克风是可选功能，打不开就安静地返回 false（UI 据此把
+ * "按住说话"按钮置灰），而不是让整个系统报错。
+ */
+bool audio_in_start(void);
+
+/**
+ * @brief 读一段**单声道** PCM16（16 kHz）。阻塞到读满或出错。
+ *
+ * @param mono    输出缓冲（单声道，samples 个 int16）
+ * @param samples 期望采样数；16 kHz 下 512 = 32 ms
+ * @return 实际读到的采样数；<0 表示失败（之后应调用 audio_in_stop）。
+ */
+int audio_in_read(int16_t *mono, int samples);
+
+/** 关闭录音通路（不释放 I2S，随时可再开）。 */
+void audio_in_stop(void);
+
+/** 麦克风是否可用（audio_out_init 时一并探测）。 */
+bool audio_in_ready(void);
+
+/**
+ * @brief 录音自检：录 ms 毫秒，统计峰值/均方根并打日志。
+ *
+ * 只用于上板调试（"麦克风到底有没有声音进来"），正常流程不调用。
+ */
+void audio_in_selftest(int ms);
+
+/**
+ * @brief 回声自检：边录边放一段音效，看麦克风能否收到自己的声音。
+ *
+ * 比"对着板子说话"更客观：喇叭离麦克风几厘米，一定能收到。峰值明显高于
+ * 静音基线就说明 ADC → I2S → 固件这条录音链路是通的。
+ */
+void audio_in_selftest_echo(int ms);
+
+/** 播放一段正弦测试音（调试用）：amp 为幅度（0~32767）。 */
+void audio_out_play_tone(int hz, int ms, int amp);

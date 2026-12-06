@@ -14,6 +14,7 @@
 #include "audio/audio_out.h"
 
 #include <string.h>
+#include <math.h> /* sqrt：录音自检算 RMS */
 
 #include "bsp/bsp_pins.h"
 #include "bsp/bsp_touch.h"
@@ -24,6 +25,7 @@
 #include "esp_codec_dev_defaults.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include <inttypes.h> /* PRId32：归一化日志 */
 #include "es8311_codec.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -44,7 +46,9 @@ static const char *TAG = "audio";
 #define AUDIO_TASK_STACK 4096
 #define AUDIO_TASK_PRIO 4
 #define AUDIO_TASK_CORE 0 /* 与解码/网络同核；LVGL 独占 Core 1 */
-#define AUDIO_DEFAULT_VOLUME 70
+#define AUDIO_MIC_GAIN_DB 30 /* 麦克风增益（ES8311 上限约 +30 dB）；桌宠距离 30~50 cm */
+#define AUDIO_TARGET_PEAK 24000 /* 归一化目标峰值（约 -2.7 dBFS），响但不削顶 */
+#define AUDIO_DEFAULT_VOLUME 80 /* 音量：归一化后 80 比原来的 70 明显更清亮 */
 
 /** 音效数据（单声道 s16）。src 指向 PSRAM（卡里读的）或 flash（内嵌兜底）。 */
 typedef struct {
@@ -54,6 +58,7 @@ typedef struct {
 } sound_t;
 
 static i2s_chan_handle_t s_tx;
+static i2s_chan_handle_t s_rx; /**< 录音通道（M5 语音入口用；扬声器与麦克风共用 I2S0 全双工） */
 static esp_codec_dev_handle_t s_dev;
 static bool s_ready;
 
@@ -62,6 +67,8 @@ static sound_t s_snd[AUDIO_SND_COUNT];
 /* 播放请求：s_gen 每变一次表示"有更新的音效要播"，正在播的立刻收尾。 */
 static volatile uint32_t s_gen;
 static uint32_t s_write_errors; /**< I2S 写入失败次数（诊断"没声音"用） */
+static uint32_t s_read_errors;  /**< I2S 读取失败次数（诊断"录不到"用） */
+static bool s_in_open;          /**< 录音通路是否已打开 */
 static volatile int s_want = -1;
 static TaskHandle_t s_task;
 static int s_volume = AUDIO_DEFAULT_VOLUME;
@@ -143,13 +150,57 @@ static const int16_t *load_wav_from_sd(const char *path, size_t *out_samples)
     return pcm;
 }
 
+/**
+ * @brief 把一段 PCM 归一化到目标峰值（原地）。
+ *
+ * 为什么需要：插件里的 `click-duck.wav` 峰值只有满幅的 ~3%（-30 dB），
+ * 直接放出来几乎听不见 —— 实测麦克风回声只有 176，而同样音量的 1 kHz 正弦
+ * 能到 7354。素材响度不可控，所以**在载入时统一拉齐**，别指望素材。
+ *
+ * 上限 8 倍（+18 dB）：避免把底噪/喷麦一起放大成刺耳噪声。
+ */
+static void normalize_peak(int16_t *pcm, size_t samples, int16_t target)
+{
+    if (pcm == NULL || samples == 0) {
+        return;
+    }
+    int32_t peak = 0;
+    for (size_t i = 0; i < samples; i++) {
+        const int32_t v = pcm[i];
+        const int32_t a = v < 0 ? -v : v;
+        if (a > peak) {
+            peak = a;
+        }
+    }
+    if (peak == 0 || peak >= target) {
+        return;
+    }
+    double gain = (double)target / (double)peak;
+    if (gain > 8.0) {
+        gain = 8.0;
+    }
+    for (size_t i = 0; i < samples; i++) {
+        int32_t v = (int32_t)((double)pcm[i] * gain);
+        if (v > 32767) {
+            v = 32767;
+        }
+        if (v < -32768) {
+            v = -32768;
+        }
+        pcm[i] = (int16_t)v;
+    }
+    ESP_LOGI(TAG, "音效归一化：峰值 %" PRId32 " → ×%.2f（未归一化前几乎听不见）", peak, gain);
+}
+
 /** 初始化 I2S TX 通道（16 kHz / 立体声 / 16 bit，主模式）。 */
 static esp_err_t i2s_init(void)
 {
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num = 4;
     chan_cfg.dma_frame_num = 256;
-    ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &s_tx, NULL), TAG, "i2s_new_channel 失败");
+    /* 同时要 TX 和 RX：ES8311 的 DSDIN（放）与 ASDOUT（录）是两条独立数据线，
+     * 但共用 BCLK/LRCK/MCLK —— I2S0 全双工，一次配置两个方向。 */
+    ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &s_tx, &s_rx), TAG, "i2s_new_channel 失败");
 
     i2s_std_config_t std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(AUDIO_SAMPLE_RATE),
@@ -160,12 +211,14 @@ static esp_err_t i2s_init(void)
                 .bclk = BSP_I2S_BCLK,
                 .ws = BSP_I2S_LRCK,
                 .dout = AUDIO_I2S_DOUT_GPIO,
-                .din = I2S_GPIO_UNUSED, /* 只播放，不用 RX */
+                .din = AUDIO_I2S_DIN_GPIO, /* ES8311 ASDOUT（录音） */
                 .invert_flags = {0},
             },
     };
     std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
-    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_tx, &std_cfg), TAG, "i2s_channel_init_std_mode 失败");
+    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_tx, &std_cfg), TAG, "i2s_channel_init_std_mode(TX) 失败");
+    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_rx, &std_cfg), TAG, "i2s_channel_init_std_mode(RX) 失败");
+    ESP_RETURN_ON_ERROR(i2s_channel_enable(s_rx), TAG, "i2s_channel_enable(RX) 失败");
     return i2s_channel_enable(s_tx);
 }
 
@@ -187,7 +240,7 @@ static esp_err_t codec_init(void)
     }
     audio_codec_i2s_cfg_t i2s_cfg = {
         .port = I2S_NUM_0,
-        .rx_handle = NULL,
+        .rx_handle = s_rx,
         .tx_handle = s_tx,
     };
     const audio_codec_data_if_t *data_if = audio_codec_new_i2s_data(&i2s_cfg);
@@ -198,7 +251,7 @@ static esp_err_t codec_init(void)
     es8311_codec_cfg_t es_cfg = {
         .ctrl_if = ctrl_if,
         .gpio_if = gpio_if,
-        .codec_mode = ESP_CODEC_DEV_WORK_MODE_DAC,
+        .codec_mode = ESP_CODEC_DEV_WORK_MODE_BOTH, /* DAC + ADC：既要放音效，也要录语音 */
         .pa_pin = BSP_AUDIO_EN,
         .pa_reverted = true, /* AUDIO_EN 低电平 = 功放工作 */
         .master_mode = false,
@@ -210,7 +263,7 @@ static esp_err_t codec_init(void)
         return ESP_FAIL;
     }
     esp_codec_dev_cfg_t dev_cfg = {
-        .dev_type = ESP_CODEC_DEV_TYPE_OUT,
+        .dev_type = ESP_CODEC_DEV_TYPE_IN | ESP_CODEC_DEV_TYPE_OUT,
         .codec_if = codec_if,
         .data_if = data_if, /* 写数据走这里（I2S TX） */
     };
@@ -298,11 +351,13 @@ esp_err_t audio_out_init(void)
         size_t n = 0;
         const int16_t *pcm = load_wav_from_sd(names[i], &n);
         if (pcm != NULL) {
+            /* 卡上的 wav 可能响度很低（插件原素材峰值只有 ~3%），载入时统一拉齐 */
+            normalize_peak((int16_t *)pcm, n, AUDIO_TARGET_PEAK);
             s_snd[i] = (sound_t){.pcm = pcm, .samples = n, .from_card = true};
             ESP_LOGI(TAG, "音效来自 TF 卡：%s（%u 采样）", names[i], (unsigned)n);
         } else {
             s_snd[i] = (sound_t){.pcm = fallback[i], .samples = fallback_n[i], .from_card = false};
-            ESP_LOGI(TAG, "音效用内嵌兜底：%s（%u 采样）", names[i], (unsigned)fallback_n[i]);
+            ESP_LOGI(TAG, "音效用内嵌兜底：%s（%u 采样，已在生成时归一化）", names[i], (unsigned)fallback_n[i]);
         }
     }
 
@@ -358,4 +413,220 @@ void audio_out_set_volume(int volume)
     if (s_ready) {
         esp_codec_dev_set_out_vol(s_dev, s_volume);
     }
+}
+
+/* ─────────── 录音 ─────────── */
+
+bool audio_in_start(void)
+{
+    if (!s_ready || s_dev == NULL) {
+        return false;
+    }
+    if (s_in_open) {
+        return true;
+    }
+    /* 麦克风增益：ES8311 ADC 默认 0 dB 在桌宠高度（30~50 cm）说话太小，
+     * 实测需要 +24 dB 左右语音才到 -6 dBFS 附近；软件侧还有 RMS 门限兜底。 */
+    esp_codec_dev_set_in_gain(s_dev, AUDIO_MIC_GAIN_DB);
+    s_in_open = true;
+    ESP_LOGI(TAG, "录音通路已开（增益 +%d dB）", AUDIO_MIC_GAIN_DB);
+    return true;
+}
+
+void audio_in_stop(void)
+{
+    if (!s_in_open) {
+        return;
+    }
+    s_in_open = false;
+    ESP_LOGI(TAG, "录音通路已关");
+}
+
+bool audio_in_ready(void)
+{
+    return s_ready && s_rx != NULL;
+}
+
+int audio_in_read(int16_t *mono, int samples)
+{
+    if (!s_in_open || s_dev == NULL || mono == NULL || samples <= 0) {
+        return -1;
+    }
+    enum { BLOCK = 256 };
+    int16_t buf[BLOCK * AUDIO_CHANNELS];
+    int done = 0;
+    while (done < samples) {
+        const int want = (samples - done < BLOCK) ? (samples - done) : BLOCK;
+        const int bytes = want * AUDIO_CHANNELS * AUDIO_BYTES_PER_SAMPLE;
+        /* ⚠️ esp_codec_dev_read() 返回的是**状态码**（ESP_CODEC_DEV_OK=0），不是字节数。
+         * 早期这里把返回值当字节数处理，于是 0 被当成"没数据"，一直空转读不到。
+         * 它按请求长度**阻塞读完**，成功即表示 bytes 个字节都填好了。 */
+        const int rc = esp_codec_dev_read(s_dev, buf, bytes);
+        if (rc != ESP_CODEC_DEV_OK) {
+            s_read_errors++;
+            if (s_read_errors <= 3) {
+                ESP_LOGE(TAG, "I2S 读取失败（%d）", rc);
+            }
+            return -1;
+        }
+        for (int i = 0; i < want; i++) {
+            /* 取左声道。ES8311 单麦通常只在左槽有数据；若发现恒为 0，
+             * 改成 buf[i * AUDIO_CHANNELS + 1] 试右槽。 */
+            mono[done++] = buf[i * AUDIO_CHANNELS];
+        }
+    }
+    return done;
+}
+
+void audio_in_selftest(int ms)
+{
+    if (!audio_in_start()) {
+        ESP_LOGW(TAG, "麦克风自检跳过：录音通路不可用");
+        return;
+    }
+    /* 直接读裸 I2S（立体声），分别统计 L/R：确认麦克风数据落在哪个槽，
+     * 以及 +24 dB 增益够不够。走 codec_dev 会把两声道数据原样给出，
+     * 但"哪一槽有声音"只有分开看才知道。 */
+    enum { BLOCK = 256 };
+    int16_t buf[BLOCK * AUDIO_CHANNELS];
+    const int total = (AUDIO_SAMPLE_RATE * ms) / 1000;
+    int frames_done = 0;
+    int32_t peak_l = 0;
+    int32_t peak_r = 0;
+    double sumsq_l = 0.0;
+    double sumsq_r = 0.0;
+    uint32_t zeros = 0;
+    uint32_t total_samples = 0;
+    while (frames_done < total) {
+        const int want = (total - frames_done < BLOCK) ? (total - frames_done) : BLOCK;
+        const int bytes = want * AUDIO_CHANNELS * AUDIO_BYTES_PER_SAMPLE;
+        /* ⚠️ esp_codec_dev_read() 返回状态码而不是字节数（这个坑踩过一次）。 */
+        const int rc = esp_codec_dev_read(s_dev, buf, bytes);
+        if (rc != ESP_CODEC_DEV_OK) {
+            ESP_LOGW(TAG, "麦克风自检读取出错（%d）", rc);
+            break;
+        }
+        for (int i = 0; i < want; i++) {
+            const int32_t l = buf[i * 2];
+            const int32_t r = buf[i * 2 + 1];
+            if (l < 0 ? -l > peak_l : l > peak_l) {
+                peak_l = l < 0 ? -l : l;
+            }
+            if (r < 0 ? -r > peak_r : r > peak_r) {
+                peak_r = r < 0 ? -r : r;
+            }
+            sumsq_l += (double)l * (double)l;
+            sumsq_r += (double)r * (double)r;
+            total_samples++;
+            if (l == 0 && r == 0) {
+                zeros++;
+            }
+        }
+        frames_done += want;
+    }
+    audio_in_stop();
+    const double rms_l = total_samples ? sqrt(sumsq_l / (double)total_samples) : 0.0;
+    const double rms_r = total_samples ? sqrt(sumsq_r / (double)total_samples) : 0.0;
+    ESP_LOGI(TAG, "麦克风自检：%d ms / %d 帧，增益 +%d dB", ms, frames_done, AUDIO_MIC_GAIN_DB);
+    ESP_LOGI(TAG, "  左槽：峰值 %d，RMS %.0f；右槽：峰值 %d，RMS %.0f；全零样本 %u/%u", (int)peak_l, rms_l,
+             (int)peak_r, rms_r, (unsigned)zeros, (unsigned)total_samples);
+}
+
+void audio_out_play_tone(int hz, int ms, int amp)
+{
+    if (!s_ready || s_dev == NULL || hz <= 0 || ms <= 0) {
+        return;
+    }
+    enum { BLOCK = 256 };
+    int16_t buf[BLOCK * AUDIO_CHANNELS];
+    const int total = (AUDIO_SAMPLE_RATE * ms) / 1000;
+    const double step = 2.0 * M_PI * (double)hz / (double)AUDIO_SAMPLE_RATE;
+    double phase = 0.0;
+    esp_codec_dev_set_out_mute(s_dev, false);
+    int done = 0;
+    while (done < total) {
+        const int n = (total - done < BLOCK) ? (total - done) : BLOCK;
+        for (int i = 0; i < n; i++) {
+            const int16_t v = (int16_t)((int)((double)amp * sin(phase)));
+            buf[i * 2] = v;
+            buf[i * 2 + 1] = v;
+            phase += step;
+            if (phase > 2.0 * M_PI) {
+                phase -= 2.0 * M_PI;
+            }
+        }
+        esp_codec_dev_write(s_dev, buf, n * AUDIO_CHANNELS * AUDIO_BYTES_PER_SAMPLE);
+        done += n;
+    }
+    esp_codec_dev_set_out_mute(s_dev, true);
+}
+
+/** 自检用的激励任务：放一次真实音效后挂起，由调用方 vTaskDelete 收尾。 */
+static void tone_task(void *arg)
+{
+    (void)arg;
+    audio_out_play(AUDIO_SND_PRESS); /* 用真实音效做激励：顺便验证"用户实际听到的声音"有多大 */
+    for (;;) {
+        vTaskDelay(portMAX_DELAY);
+    }
+}
+
+void audio_in_selftest_echo(int ms)
+{
+    if (!audio_in_start()) {
+        ESP_LOGW(TAG, "回声自检跳过：录音通路不可用");
+        return;
+    }
+    enum { BLOCK = 256 };
+    int16_t buf[BLOCK * AUDIO_CHANNELS];
+    const int total = (AUDIO_SAMPLE_RATE * ms) / 1000;
+    int frames_done = 0;
+    int32_t peak = 0;
+    double sumsq = 0.0;
+    uint32_t n_samples = 0;
+
+    /* 先把音量拉满，用 1 kHz 满幅正弦做激励：如果喇叭能响、麦克风能听，
+     * 峰值会从噪声底跳到几千；若两者都没变化，问题就出在这条链路的某一端，
+     * 再"对着麦克风说话"复查即可区分是哪一端。
+     *
+     * 激励必须在**另一个任务**里放：录制这边读 I2S 是阻塞的，本任务放音会
+     * 让 RX DMA 溢出（4×256 帧 ≈ 64 ms），录到的就不是同一时刻的声音了。 */
+    const int saved_volume = s_volume;
+    esp_codec_dev_set_out_vol(s_dev, 100);
+    TaskHandle_t tone = NULL;
+    xTaskCreatePinnedToCore(tone_task, "selftest_tone", 3072, NULL, 3, &tone, 0);
+    int32_t peak_before_tone = 0;
+    const int half = total / 2;
+    while (frames_done < total) {
+        const int want = (total - frames_done < BLOCK) ? (total - frames_done) : BLOCK;
+        const int bytes = want * AUDIO_CHANNELS * AUDIO_BYTES_PER_SAMPLE;
+        const int rc = esp_codec_dev_read(s_dev, buf, bytes);
+        if (rc != ESP_CODEC_DEV_OK) {
+            ESP_LOGW(TAG, "回声自检读取出错（%d）", rc);
+            break;
+        }
+        for (int i = 0; i < want; i++) {
+            const int32_t l = buf[i * 2];
+            const int32_t a = l < 0 ? -l : l;
+            if (a > peak) {
+                peak = a;
+            }
+            if (frames_done < half && a > peak_before_tone) {
+                peak_before_tone = a;
+            }
+            sumsq += (double)l * (double)l;
+            n_samples++;
+        }
+        frames_done += want;
+    }
+    audio_in_stop();
+    if (tone != NULL) {
+        vTaskDelete(tone);
+    }
+    esp_codec_dev_set_out_vol(s_dev, saved_volume);
+    const double rms = n_samples ? sqrt(sumsq / (double)n_samples) : 0.0;
+    ESP_LOGI(TAG, "回声自检：录 %d 帧，音量 100 + 真实音效激励，左槽峰值 %d（前半段无激励时 %d），RMS %.0f",
+             frames_done, (int)peak, (int)peak_before_tone, rms);
+    ESP_LOGI(TAG, "  判读：峰值 >> 前半段基线（例如 >1500）→ 喇叭与麦克风都通；"
+                  "两者接近 → 喇叭没响或麦克风没听到，可对着麦克风说话再验证");
 }
