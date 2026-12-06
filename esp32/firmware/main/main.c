@@ -41,8 +41,13 @@ static const char *TAG = "app";
 /** BOOT 键按住开机 → 触摸诊断模式（串口打印候选映射 + 屏幕触摸光标）。 */
 static bool s_bringup_touch;
 
-/** LVGL 任务周期：30ms ≈ 33fps，与 lv_conf.h 的 LV_DEF_REFR_PERIOD 一致。 */
-#define LVGL_TASK_PERIOD_MS 30
+/** LVGL 任务周期：**10 ms**。
+ *
+ * 为什么不是 30 ms：本地播放目标是 24 fps（41.7 ms/帧），而帧是"换了源指针"后由
+ * 这个循环里的 lv_timer_handler 才真正上屏。30 ms 一拍会把 41.7 ms 量化成 50/60 ms，
+ * 实测只有 22.9~23.6 fps 且节奏不匀。10 ms 一拍能把量化误差压到 ±10 ms 内，
+ * 代价是空转次数变多（lv_timer_handler 没有脏区时几乎不花钱）。 */
+#define LVGL_TASK_PERIOD_MS 10
 #define LVGL_TASK_STACK 8192
 #define LVGL_TASK_PRIO 5
 #define LVGL_TASK_CORE 1

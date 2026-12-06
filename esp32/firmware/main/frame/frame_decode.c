@@ -42,12 +42,15 @@ static const char *TAG = "frame";
  * 历史：早期烘焙是 200 宽、固件用 tjpgd 的 1/2 降采样显示成 100 宽。实测单帧
  * 80 ms（彩 46 / 罩 33），而 15 fps 的预算只有 66 ms —— 一半以上的算力在解
  * 马上就要被丢掉的像素。改成"烘焙即显示分辨率"后解码降到 ~20 ms，带宽也减半。 */
-#define FRAME_SRC_W 100
-#define FRAME_SRC_H 134
+/* 解码槽尺寸上限。**不是**"老板子上的 100x134"了：资源包改统一缩放后，
+ * 各动画画布宽高随内容变化（实测最大 266x152，例如放烟花/蝴蝶环绕），
+ * 槽太小会直接丢帧（日志"帧尺寸超出缓冲上限"）。留 5% 余量。 */
+#define FRAME_SRC_W 280
+#define FRAME_SRC_H 168
 /** tjpgd 降采样档位：0=1/1, 1=1/2, 2=1/4, 3=1/8。产物已是显示尺寸，取 0。 */
 #define FRAME_SCALE 0
-#define FRAME_OUT_W ((FRAME_SRC_W + (1 << FRAME_SCALE) - 1) >> FRAME_SCALE) /* 100 */
-#define FRAME_OUT_H ((FRAME_SRC_H + (1 << FRAME_SCALE) - 1) >> FRAME_SCALE) /* 134 */
+#define FRAME_OUT_W ((FRAME_SRC_W + (1 << FRAME_SCALE) - 1) >> FRAME_SCALE)
+#define FRAME_OUT_H ((FRAME_SRC_H + (1 << FRAME_SCALE) - 1) >> FRAME_SCALE)
 #define FRAME_MAX_PIX ((size_t)FRAME_OUT_W * FRAME_OUT_H)
 #define FRAME_SLOT_BYTES (FRAME_MAX_PIX * 3) /* RGB565(w*h*2) + A8(w*h) */
 

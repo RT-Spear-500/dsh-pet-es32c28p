@@ -43,8 +43,11 @@ static bool s_pending;
 static bool s_active;
 static char s_current[48];
 
-static uint8_t *s_col_buf;  /**< 单帧彩色 JPEG 缓冲（PSRAM） */
-static uint8_t *s_mask_buf; /**< 单帧遮罩 JPEG 缓冲（PSRAM） */
+/* 帧数据**双缓冲**：一帧正在解码上屏，下一帧已经在读了。
+ * 为什么：SD 卡读一帧要 3~8 ms，如果和渲染串在关键路径上，24 fps 的 41.6 ms 预算
+ * 会被吃掉一截（实测 22.9 fps）。提前读能把这段延迟藏进"等下一帧"的空闲里。 */
+static uint8_t *s_col_buf[2];  /**< 彩色 JPEG 缓冲 × 2（PSRAM） */
+static uint8_t *s_mask_buf[2]; /**< 遮罩 JPEG 缓冲 × 2（PSRAM） */
 
 static uint32_t s_played;
 static uint32_t s_errors;
@@ -110,6 +113,15 @@ static void play_task(void *arg)
             uint32_t decoded = 0;
             bool interrupted = false;
 
+            /* 预读第 0 帧到缓冲 0，之后每帧都"先渲染当前、再预读下一帧"。
+             * 这样 SD 读延迟永远落在等下一帧的空间里，不占渲染关键路径。 */
+            int cur = 0;
+            bool have[2] = {false, false};
+            size_t col_len[2] = {0, 0};
+            size_t mask_len[2] = {0, 0};
+            have[0] = (local_assets_read_frame(anim, 0, s_col_buf[0], LOCAL_PLAY_FRAME_BYTES, &col_len[0],
+                                            s_mask_buf[0], LOCAL_PLAY_FRAME_BYTES, &mask_len[0]) == ESP_OK);
+
             for (;;) {
                 /* 有新命令（切动画/停止）就立刻让位，别把旧动画播完 */
                 xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -121,22 +133,37 @@ static void play_task(void *arg)
                 }
 
                 const int frame = (int)(decoded % anim->frames);
-                size_t col_len = 0;
-                size_t mask_len = 0;
                 const int64_t t0 = esp_timer_get_time();
-                esp_err_t err = local_assets_read_frame(anim, frame, s_col_buf, LOCAL_PLAY_FRAME_BYTES,
-                                                        &col_len, s_mask_buf, LOCAL_PLAY_FRAME_BYTES, &mask_len);
-                if (err != ESP_OK) {
+
+                /* 当前帧没预读到（首帧读失败 / 单帧动画来回换槽）就现场补读一次 */
+                if (!have[cur]) {
+                    have[cur] = (local_assets_read_frame(anim, frame, s_col_buf[cur], LOCAL_PLAY_FRAME_BYTES,
+                                                        &col_len[cur], s_mask_buf[cur], LOCAL_PLAY_FRAME_BYTES,
+                                                        &mask_len[cur]) == ESP_OK);
+                }
+                if (!have[cur]) {
                     s_errors++;
                     if (s_errors <= 3) {
-                        ESP_LOGE(TAG, "读帧失败（%s 帧 %d）：%s", anim->name, frame, esp_err_to_name(err));
+                        ESP_LOGE(TAG, "读帧失败（%s 帧 %d）", anim->name, frame);
                     }
-                } else if (!frame_decode_render(s_col_buf, col_len, s_mask_buf, mask_len)) {
+                } else if (!frame_decode_render(s_col_buf[cur], col_len[cur], s_mask_buf[cur], mask_len[cur])) {
                     s_errors++;
                 } else {
                     decoded++;
                     s_played++;
                 }
+                have[cur] = false;
+
+                /* 预读下一帧到另一个缓冲（帧数 > 1 才有意义） */
+                if (anim->frames > 1) {
+                    const int next_frame = (int)(decoded % anim->frames);
+                    const int other = 1 - cur;
+                    have[other] = (local_assets_read_frame(anim, next_frame, s_col_buf[other], LOCAL_PLAY_FRAME_BYTES,
+                                                          &col_len[other], s_mask_buf[other],
+                                                          LOCAL_PLAY_FRAME_BYTES, &mask_len[other]) == ESP_OK);
+                    cur = other;
+                }
+
                 s_avg_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
 
                 /* 每 120 帧报一次**实测**帧率：这是判断"流畅不流畅"的唯一硬指标。
@@ -212,11 +239,13 @@ esp_err_t local_play_init(void)
     if (s_lock == NULL || s_signal == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    s_col_buf = heap_caps_malloc(LOCAL_PLAY_FRAME_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_mask_buf = heap_caps_malloc(LOCAL_PLAY_FRAME_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (s_col_buf == NULL || s_mask_buf == NULL) {
-        ESP_LOGE(TAG, "帧缓冲分配失败");
-        return ESP_ERR_NO_MEM;
+    for (int i = 0; i < 2; i++) {
+        s_col_buf[i] = heap_caps_malloc(LOCAL_PLAY_FRAME_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_mask_buf[i] = heap_caps_malloc(LOCAL_PLAY_FRAME_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_col_buf[i] == NULL || s_mask_buf[i] == NULL) {
+            ESP_LOGE(TAG, "帧缓冲分配失败");
+            return ESP_ERR_NO_MEM;
+        }
     }
     if (xTaskCreatePinnedToCore(play_task, "local_play", LOCAL_PLAY_TASK_STACK, NULL, LOCAL_PLAY_TASK_PRIO,
                                 &s_task, LOCAL_PLAY_TASK_CORE) != pdPASS) {
