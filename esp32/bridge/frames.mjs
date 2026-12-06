@@ -301,8 +301,12 @@ export function createFrameService(opts) {
       /** 设备 frame_ack：确认在途帧（stale 的忽略）。 */
       ack(seq, decodeMs) {
         if (inFlightSeq === null || seq !== inFlightSeq) return false;
+        /* 诊所：ack 往返 = 从发帧到收到 ack。板子侧实测"组装 9 ms + ack 写 2 ms"，
+         * 所以这个数如果远大于那两项，问题就在链路/调度而不是解码。 */
+        const rttMs = inFlightAt > 0 ? Date.now() - inFlightAt : -1;
         inFlightSeq = null;
         acked += 1;
+        if (acked <= 12) logger.info('帧 ack 往返', { name: o.name, rttMs });
         if (Number.isFinite(decodeMs)) lastDecodeMs = Number(decodeMs);
         return true;
       },

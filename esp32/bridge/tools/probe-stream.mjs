@@ -80,7 +80,10 @@ if (args[0] === '--list') {
 const dumpFlag = args.indexOf('--dump');
 const dumpPath = dumpFlag >= 0 ? args[dumpFlag + 1] : null;
 
-const animName = args.find((a) => !/^\d+$/.test(a) && a !== '--dump' && a !== dumpPath) ?? '待机呼吸休闲';
+/** `--ack`：像真设备一样每帧回 frame_ack。bridge 的推流泵是 ack 驱动的，
+ *  不回 ack 时它只按超时兜底推进（实测约 3.7 fps），会误导"推流慢"的判断。 */
+const ackMode = args.includes('--ack');
+const animName = args.find((a) => !/^\d+$/.test(a) && a !== '--dump' && a !== dumpPath && a !== '--ack') ?? '待机呼吸休闲';
 const seconds = Number(args.find((a) => /^\d+$/.test(a)) ?? 12);
 
 const cfg = readConfig();
@@ -147,6 +150,12 @@ ws.on('message', (data, isBinary) => {
   if (isBinary) {
     frames += 1;
     bytes += data.length;
+    /* 帧头：kind(1) + seq(4, LE) + w(2) + h(2) + colorLen(4) + maskLen(4) + …，
+     * seq 在偏移 1。回 ack 时只要 seq 对得上，bridge 就认为这帧被消化了。 */
+    if (ackMode && data.length >= 5) {
+      const seq = data.readUInt32LE(1);
+      ws.send(JSON.stringify({ t: 'frame_ack', seq, decode_ms: 5 }));
+    }
     if (dumpPath !== null && frames === 1) {
       writeFileSync(dumpPath, data);
       console.log(`[probe] 已落盘首帧 ${data.length} B -> ${dumpPath}`);
