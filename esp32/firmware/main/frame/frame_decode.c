@@ -89,6 +89,7 @@ static bool s_ready;
 static uint8_t s_jd_pool[FRAME_JD_POOL] __attribute__((aligned(4)));
 static frame_decode_stats_t s_stats;
 static uint32_t s_last_seq; /**< 最近一次交给 UI 的 seq（过期的直接丢） */
+#define FRAME_SEQ_RESET_GAP 128 /**< seq 回退超过这么多 → 认为对端换了会话 */
 
 /*────────────────────────────────────────────────────────────────────────────
  * JPEG 解码
@@ -294,6 +295,13 @@ static void decode_job(int job)
         ESP_LOGW(TAG, "帧头非法（长度 %" PRIu32 "）", len);
         return;
     }
+    /* 新会话防护：seq 大幅回退（正常推流只单调增）只可能是对端重开了会话，
+     * 此时必须清掉 last_seq，否则下面会把**每一帧**都当过期帧丢掉。
+     * 128 的余量足以区分"正常乱序"和"换了会话"。 */
+    if (hdr.seq + FRAME_SEQ_RESET_GAP < s_last_seq) {
+        ESP_LOGW(TAG, "seq 大幅回退（%" PRIu32 " 远小于 %" PRIu32 "），按新推流会话处理", hdr.seq, s_last_seq);
+        s_last_seq = 0;
+    }
     /* 过期帧（UI 已经显示更新的）直接丢：宁可掉帧也不要让画面倒退 */
     if (hdr.seq <= s_last_seq) {
         s_stats.dropped++;
@@ -475,6 +483,14 @@ const lv_image_dsc_t *frame_decode_take(void)
     }
     xSemaphoreGive(s_lock);
     return dsc;
+}
+
+void frame_decode_reset(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_last_seq = 0;
+    s_ready_seq = 0;
+    xSemaphoreGive(s_lock);
 }
 
 void frame_decode_get_stats(frame_decode_stats_t *out)

@@ -43,6 +43,9 @@ typedef struct net_link_status {
     uint32_t rx_text;         /**< 收到的文本消息数 */
     uint32_t rx_frames;       /**< 收到的二进制帧数 */
     uint32_t frame_bytes;     /**< 累计帧字节数（用来验证带宽） */
+    uint32_t last_ack_ms;     /**< 最近一次 frame_ack 的发送阻塞耗时（毫秒） */
+    int8_t tx_dbm;            /**< 当前最大发射功率（dBm，-1 未知） */
+    int8_t ps_mode;           /**< WiFi 省电模式：0=关，1=最小调制，2=最大调制 */
     uint32_t reconnects;      /**< 重连次数 */
     char last_msg[96];        /**< 最近一条下行消息的类型与摘要（调试用） */
 

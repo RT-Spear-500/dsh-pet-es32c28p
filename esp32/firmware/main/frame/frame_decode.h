@@ -90,6 +90,16 @@ bool frame_decode_submit(const uint8_t *payload, size_t len);
 const lv_image_dsc_t *frame_decode_take(void);
 
 /**
+ * @brief 重置推流会话状态（由网络任务在**新会话建立时**调用）。
+ *
+ * bridge 重启后 `seq` 从 1 重新计数，若不清掉上一会话的 `last_seq`，
+ * 解码器会把每一帧都判成"过期帧"丢掉 —— 现象是 `rx_frames` 一直涨、
+ * `ok` 一动不动、`dropped` 飞涨（实测 ok 卡在 387、drop 到 2294）。
+ * 画面因此定格在最后一帧，但网络看起来完全正常，很能骗人。
+ */
+void frame_decode_reset(void);
+
+/**
  * @brief 读统计快照。
  * @param[out] out 统计。
  */

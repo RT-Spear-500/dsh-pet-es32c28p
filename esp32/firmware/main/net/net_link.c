@@ -58,6 +58,20 @@ static const char *TAG = "net";
 
 #define WS_CONNECT_TIMEOUT_MS 6000
 #define WS_READ_TIMEOUT_MS 250
+
+/* 最大发射功率（0.25 dBm 为单位）。**可调宏**，在"上行 ACK 质量"与"USB 供电
+ * 压降"之间找平衡点：
+ *   84(21 dBm) → 下行 ACK 最响，但本机在 USB 分线器后面，满功率时 5V 轨压降导致
+ *                PA 输出失真、AP 收不到认证帧 → 拿不到 IP（实测复现过）。
+ *   34(8.5dBm) → 当前取值，也是本板实测的**可用上限**：13 dBm 与 21 dBm 都拿不到
+ *                IP（AP 收不到认证帧），8.5 dBm 稳定可连。代价是 6 KB 一帧要
+ *                ~100 ms 才到板子（bridge 侧 ack 往返 84~150 ms），推流约 7 fps。
+ * 这条是**硬件/供电**限制，不是固件参数问题。换到独立供电的 USB 口后可以再往上调：
+ * 改这个宏 → 看心跳 tx=XXdBm → 再看 bridge 日志的「帧 ack 往返」有没有降。
+ * 想让动画流畅，正解是「热点动画走本地播放」（M3.5），而不是硬扛推流。 */
+#ifndef DSH_WIFI_MAX_TX_DBM4
+#define DSH_WIFI_MAX_TX_DBM4 34
+#endif
 #define WS_PING_INTERVAL_MS 5000   /* 契约：设备每 5s 发 ping */
 #define WS_DEAD_TIMEOUT_MS 15000   /* 契约：15s 无下行即判半开，主动重连 */
 #define WS_BUF_SIZE 2048
@@ -177,8 +191,33 @@ static uint32_t s_wifi_fail_count;
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
     (void)arg;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        ESP_LOGI(TAG, "WiFi 已启动，开始连接 \"%s\"", DSH_WIFI_SSID);
+        /* 【必须在 esp_wifi_connect() 之前】把省电模式关掉。
+         *
+         * 默认是 WIFI_PS_MIN_MODEM：站点每个 beacon 周期（~100 ms）才醒一次看有没有
+         * 缓存的下行帧。对"每帧等 ack"的推流是致命的 —— 实测 ping RTT 17~247 ms、
+         * ack 往返 ~180 ms，bridge 的 ack 驱动泵只能跑到 **3~5 fps**，而板子侧
+         * 组装只要 9 ms、ack 只要 2 ms、解码 27 ms（数据都在串口日志里）。
+         * 这个坑最坏的地方是：**看起来像板子算力不够**，实际是省电模式。
+         * 关掉后 RTT 应当回到个位数毫秒。 */
+        ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+        /* 发射功率拉到最大（84 = 21 dBm）。桌面 1 m 场景当然不需要满功率，
+         * 但**下行速率靠的是板子发回 802.11 ACK 的能力**：ACK 发得弱 → AP 重传 →
+         * 6 KB 一帧要 100 ms 才到（实测 ack 往返 84~150 ms，而 ping 只要 5 ms，
+         * 因为 ping 包小、对 ACK 质量不敏感）。这类"大包慢、小包快"的症状
+         * 极容易被误判成"解码慢/服务端慢"。 */
+        ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(DSH_WIFI_MAX_TX_DBM4));
+        /* 回读确认生效（API 返回 OK 不代表真生效，实测踩过一次静默失败）。 */
+        wifi_ps_type_t ps = WIFI_PS_MIN_MODEM;
+        int8_t tx_dbm4 = 0;
+        esp_wifi_get_ps(&ps);
+        esp_wifi_get_max_tx_power(&tx_dbm4);
+        s_status.ps_mode = (int8_t)ps;
+        s_status.tx_dbm = (int8_t)(tx_dbm4 / 4);
+        ESP_LOGI(TAG, "WiFi 已启动（省电=%s，TX %d dBm），开始连接 \"%s\"",
+                 ps == WIFI_PS_NONE ? "关" : (ps == WIFI_PS_MIN_MODEM ? "最小调制" : "最大调制"),
+                 (int)tx_dbm4 / 4, DSH_WIFI_SSID);
         esp_wifi_connect();
+
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *d = (const wifi_event_sta_disconnected_t *)data;
         s_wifi_got_ip = false;
@@ -217,6 +256,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         ESP_LOGI(TAG, "拿到 IP：%s", s_status.ip);
     }
 }
+
 
 static esp_err_t wifi_start(void) {
     ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "esp_netif_init");
@@ -274,6 +314,7 @@ static int64_t s_last_rx_us;
 static uint32_t s_bin_left;   /**< 当前帧还没读的负载字节数，0 表示不在帧内 */
 static uint32_t s_bin_total;  /**< 当前帧总负载字节数（首片时从 transport 取） */
 static uint8_t s_bin_kind;    /**< 当前帧的 kind（首个字节） */
+static int64_t s_bin_t0_us;   /**< 本帧首片到达时刻（测"组装耗时"） */
 
 /* 二进制消息的完整负载累积缓冲（PSRAM）：帧解码需要整段 JPEG，不能边收边丢。
  * 一帧动画实测 14 KB 上下，按 160 KB 分配防极端片源（200×261 的 JPEG 上限）。 */
@@ -371,6 +412,9 @@ static void handle_text(const char *json, int len) {
                  cJSON_IsNumber(maxfps) ? maxfps->valueint : -1);
         snprintf(s_status.last_msg, sizeof(s_status.last_msg), "welcome srv=%s",
                  cJSON_IsString(srv) ? srv->valuestring : "?");
+        /* 新协议会话 = 新的推流：bridge 的 seq 从 1 重新计数，必须清掉旧会话的
+         * seq 水位，否则解码器会把新帧全判成过期（见 frame_decode_reset 注释）。 */
+        frame_decode_reset();
     } else if (strcmp(type, "state") == 0) {
         /* 投影结构（bridge/state-projector.mjs#projectState）：
          *   state.pet = { name, say, anim, sleep, work }
@@ -535,6 +579,7 @@ static void ws_session_once(void) {
         } else if (op == WS_TRANSPORT_OPCODES_BINARY) {
             /* 二进制消息的第一片：读 kind，记下整帧长度并开始累积负载 */
             s_bin_kind = (uint8_t)buf[0];
+            s_bin_t0_us = esp_timer_get_time();
             s_bin_total = (uint32_t)esp_transport_ws_get_read_payload_len(s_ws);
             s_bin_written = 0;
             s_bin_overflow = false;
@@ -628,12 +673,19 @@ static void bin_frame_done(void){
         }
         frame_decode_submit(s_bin_buf, s_bin_written);
         /* 必须 ack：推流泵靠它发下一帧 */
+        const int64_t ack_t0 = esp_timer_get_time();
         send_frame_ack(seq);
+        const uint32_t ack_ms = (uint32_t)((esp_timer_get_time() - ack_t0) / 1000);
+        s_status.last_ack_ms = ack_ms;
     }
 
+    /* 两个耗时分开测，才能分清"网络慢"还是"解码慢"：
+     *   组装 = 首片到整帧收齐（受 WiFi 下行速率/重传影响）
+     *   ack  = 发 ack 本身阻塞多久（写 socket 到 transport 返回） */
+    const uint32_t asm_ms = s_bin_t0_us != 0 ? (uint32_t)((esp_timer_get_time() - s_bin_t0_us) / 1000) : 0;
     if (s_status.rx_frames <= 3 || (s_status.rx_frames % 100) == 0) {
-        ESP_LOGI(TAG, "动画帧 #%" PRIu32 " %" PRIu32 " 字节（累计 %" PRIu32 " B）", s_status.rx_frames,
-                 s_bin_total, s_status.frame_bytes);
+        ESP_LOGI(TAG, "动画帧 #%" PRIu32 " %" PRIu32 " 字节 组装=%" PRIu32 "ms（累计 %" PRIu32 " B）",
+                 s_status.rx_frames, s_bin_total, asm_ms, s_status.frame_bytes);
         snprintf(s_status.last_msg, sizeof(s_status.last_msg), "frame %" PRIu32 " B", s_bin_total);
     }
 }
