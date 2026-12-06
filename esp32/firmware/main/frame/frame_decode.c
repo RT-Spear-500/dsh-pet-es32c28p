@@ -88,6 +88,12 @@ static bool s_ready;
 
 static uint8_t s_jd_pool[FRAME_JD_POOL] __attribute__((aligned(4)));
 static frame_decode_stats_t s_stats;
+
+/** 遮罩解码临时平面（PSRAM）。遮罩可能以半分辨率烘焙（省 flash），先解到这里再放大。 */
+static uint8_t *s_mask_tmp;
+
+/** 本地播放用的自增序号（与网络 seq 无关，只用于日志/统计）。 */
+static uint32_t s_local_seq;
 static uint32_t s_last_seq; /**< 最近一次交给 UI 的 seq（过期的直接丢） */
 #define FRAME_SEQ_RESET_GAP 128 /**< seq 回退超过这么多 → 认为对端换了会话 */
 
@@ -280,6 +286,108 @@ static void report_frame(const frame_slot_t *slot, uint16_t ow, uint16_t oh, uin
 }
 
 /*────────────────────────────────────────────────────────────────────────────
+ * 渲染
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/**
+ * 遮罩重采样（双线性）。
+ *
+ * 遮罩是 alpha 平面，软边 + 大面积透明，**降到一半分辨率再放大几乎看不出来**，
+ * 而它的 JPEG 体积能降到 1/4 —— 这是本地资源包能塞进 flash 的关键（见 pack-assets.mjs）。
+ * 注意重采样用双线性而不是最近邻：最近邻会让角色边缘出现 2px 的锯齿台阶，
+ * 在 2.8" 小屏上很明显。
+ *
+ * 尺寸相同的常见情况直接 memcpy，不做插值。
+ */
+static void alpha_resample(const uint8_t *src, int sw, int sh, uint8_t *dst, int dw, int dh)
+{
+    if (sw == dw && sh == dh) {
+        memcpy(dst, src, (size_t)dw * dh);
+        return;
+    }
+    for (int y = 0; y < dh; y++) {
+        const int sy = (y * sh) / dh;
+        const int sy2 = (sy + 1 < sh) ? sy + 1 : sh - 1;
+        const int fy = ((y * sh) % dh) * 256 / dh; /* 0..255 权重 */
+        const uint8_t *r0 = src + (size_t)sy * sw;
+        const uint8_t *r1 = src + (size_t)sy2 * sw;
+        uint8_t *out = dst + (size_t)y * dw;
+        for (int x = 0; x < dw; x++) {
+            const int sx = (x * sw) / dw;
+            const int sx2 = (sx + 1 < sw) ? sx + 1 : sw - 1;
+            const int fx = ((x * sw) % dw) * 256 / dw;
+            const int top = r0[sx] * (256 - fx) + r0[sx2] * fx;
+            const int bot = r1[sx] * (256 - fx) + r1[sx2] * fx;
+            out[x] = (uint8_t)((top * (256 - fy) + bot * fy) >> 16);
+        }
+    }
+}
+
+/**
+ * 把一对 JPEG（彩色 + 遮罩）解进"当前不在显示的那个槽"，并标记为待显示。
+ *
+ * **网络推流与本地播放共用这一条渲染路径**，区别只在数据来自哪里（PSRAM 负载缓冲
+ * vs flash 资源包）。好处是两条路径的像素结果完全一致，不会出现"本地播的和推流的
+ * 看起来不一样"这种难以定位的问题。
+ *
+ * @param seq 仅用于日志/统计
+ * @return true 成功
+ */
+static bool render_pair(const uint8_t *color, size_t color_len, const uint8_t *mask, size_t mask_len, uint32_t seq)
+{
+    const int target = (s_display_slot == 0) ? 1 : 0;
+    frame_slot_t *slot = &s_slots[target];
+
+    const int64_t t0 = esp_timer_get_time();
+    uint16_t ow = 0;
+    uint16_t oh = 0;
+    if (!decode_one(color, color_len, (uint16_t *)slot->buf, NULL, &ow, &oh)) {
+        s_stats.errors++;
+        return false;
+    }
+    const uint32_t color_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+
+    /* 遮罩平面紧跟在彩色平面之后（RGB565A8 的布局就是这样） */
+    const int64_t tmask = esp_timer_get_time();
+    uint8_t *alpha = slot->buf + (size_t)ow * oh * 2;
+    uint16_t mw = 0;
+    uint16_t mh = 0;
+    if (s_mask_tmp == NULL || !decode_one(mask, mask_len, NULL, s_mask_tmp, &mw, &mh)) {
+        s_stats.errors++;
+        return false;
+    }
+    if (mw > ow || mh > oh) {
+        /* 遮罩比彩色还大说明烘焙端配错了，铺上去必然错位 */
+        s_stats.errors++;
+        ESP_LOGW(TAG, "遮罩 %ux%u 大于彩色 %ux%u", (unsigned)mw, (unsigned)mh, (unsigned)ow, (unsigned)oh);
+        return false;
+    }
+    alpha_resample(s_mask_tmp, mw, mh, alpha, ow, oh);
+    const uint32_t mask_ms = (uint32_t)((esp_timer_get_time() - tmask) / 1000);
+
+    slot->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    slot->dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
+    slot->dsc.header.flags = 0;
+    slot->dsc.header.w = ow;
+    slot->dsc.header.h = oh;
+    slot->dsc.header.stride = (uint32_t)ow * 2; /* 彩色平面一行字节数，不是 w*3 */
+    slot->dsc.header.reserved_2 = 0;
+    slot->dsc.data_size = (uint32_t)((size_t)ow * oh * 3);
+    slot->dsc.data = slot->buf;
+    slot->dsc.reserved = NULL;
+    slot->dsc.reserved_2 = NULL;
+
+    const uint32_t cost_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+    report_frame(slot, ow, oh, seq, cost_ms, color_ms, mask_ms);
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_ready_slot = target;
+    s_ready_seq = seq;
+    xSemaphoreGive(s_lock);
+    return true;
+}
+
+/*────────────────────────────────────────────────────────────────────────────
  * 解码任务
  *──────────────────────────────────────────────────────────────────────────*/
 
@@ -295,72 +403,31 @@ static void decode_job(int job)
         ESP_LOGW(TAG, "帧头非法（长度 %" PRIu32 "）", len);
         return;
     }
+    /* 水位 = max(已显示, 已解好待显示)。只比 last_seq 是不够的：解码任务可以在
+     * UI 还没取走上一帧时先解好下一帧，若此时来了一帧更旧的，只比 last_seq 会漏判，
+     * 于是"新帧刚解好就被旧帧覆盖"，画面出现倒退。 */
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const uint32_t watermark = (s_last_seq > s_ready_seq) ? s_last_seq : s_ready_seq;
+    xSemaphoreGive(s_lock);
+
     /* 新会话防护：seq 大幅回退（正常推流只单调增）只可能是对端重开了会话，
-     * 此时必须清掉 last_seq，否则下面会把**每一帧**都当过期帧丢掉。
+     * 此时必须清掉水位，否则下面会把**每一帧**都当过期帧丢掉。
      * 128 的余量足以区分"正常乱序"和"换了会话"。 */
-    if (hdr.seq + FRAME_SEQ_RESET_GAP < s_last_seq) {
-        ESP_LOGW(TAG, "seq 大幅回退（%" PRIu32 " 远小于 %" PRIu32 "），按新推流会话处理", hdr.seq, s_last_seq);
+    if (hdr.seq + FRAME_SEQ_RESET_GAP < watermark) {
+        ESP_LOGW(TAG, "seq 大幅回退（%" PRIu32 " 远小于 %" PRIu32 "），按新推流会话处理", hdr.seq, watermark);
+        xSemaphoreTake(s_lock, portMAX_DELAY);
         s_last_seq = 0;
-    }
-    /* 过期帧（UI 已经显示更新的）直接丢：宁可掉帧也不要让画面倒退 */
-    if (hdr.seq <= s_last_seq) {
+        s_ready_seq = 0;
+        xSemaphoreGive(s_lock);
+    } else if (hdr.seq <= watermark) {
+        /* 过期帧（UI 已经显示更新的）直接丢：宁可掉帧也不要让画面倒退 */
         s_stats.dropped++;
         return;
     }
 
-    /* 永远不写 UI 正在显示的那个槽 */
-    const int target = (s_display_slot == 0) ? 1 : 0;
-    frame_slot_t *slot = &s_slots[target];
-
-    const int64_t t0 = esp_timer_get_time();
     const uint8_t *color = data + FRAME_HEADER_LEN;
     const uint8_t *mask = color + hdr.color_len;
-
-    uint16_t ow = 0;
-    uint16_t oh = 0;
-    if (!decode_one(color, hdr.color_len, (uint16_t *)slot->buf, NULL, &ow, &oh)) {
-        s_stats.errors++;
-        return;
-    }
-    const uint32_t color_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
-
-    /* 遮罩平面紧跟在彩色平面之后（RGB565A8 的布局就是这样） */
-    const int64_t tmask = esp_timer_get_time();
-    uint8_t *alpha = slot->buf + (size_t)ow * oh * 2;
-    uint16_t mw = 0;
-    uint16_t mh = 0;
-    if (!decode_one(mask, hdr.mask_len, NULL, alpha, &mw, &mh)) {
-        s_stats.errors++;
-        return;
-    }
-    const uint32_t mask_ms = (uint32_t)((esp_timer_get_time() - tmask) / 1000);
-    if (mw != ow || mh != oh) {
-        /* 两边尺寸不一致说明烘焙端出了问题，铺上去会错位，丢掉这一帧 */
-        s_stats.errors++;
-        ESP_LOGW(TAG, "彩色/遮罩尺寸不一致：%ux%u vs %ux%u", (unsigned)ow, (unsigned)oh, (unsigned)mw,
-                 (unsigned)mh);
-        return;
-    }
-
-    slot->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
-    slot->dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
-    slot->dsc.header.flags = 0;
-    slot->dsc.header.w = ow;
-    slot->dsc.header.h = oh;
-    slot->dsc.header.stride = (uint32_t)ow * 2; /* 彩色平面一行字节数，不是 w*3 */
-    slot->dsc.header.reserved_2 = 0;
-    slot->dsc.data_size = (uint32_t)((size_t)ow * oh * 3);
-    slot->dsc.data = slot->buf;
-    slot->dsc.reserved = NULL;
-    slot->dsc.reserved_2 = NULL;
-
-    const uint32_t cost_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
-    report_frame(slot, ow, oh, hdr.seq, cost_ms, color_ms, mask_ms);
-
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_ready_slot = target;
-    s_ready_seq = hdr.seq;
-    xSemaphoreGive(s_lock);
+    render_pair(color, hdr.color_len, mask, hdr.mask_len, hdr.seq);
 }
 
 static void decode_task(void *arg)
@@ -415,6 +482,13 @@ esp_err_t frame_decode_init(void)
                      (unsigned)FRAME_MAX_PAYLOAD);
             return ESP_ERR_NO_MEM;
         }
+    }
+
+    /* 遮罩临时平面：最大按输出分辨率分配，半分辨率遮罩也放得下 */
+    s_mask_tmp = heap_caps_malloc((size_t)FRAME_OUT_W * FRAME_OUT_H, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_mask_tmp == NULL) {
+        ESP_LOGE(TAG, "遮罩临时平面分配失败（%u 字节）", (unsigned)((size_t)FRAME_OUT_W * FRAME_OUT_H));
+        return ESP_ERR_NO_MEM;
     }
 
     if (xTaskCreatePinnedToCore(decode_task, "frame_dec", FRAME_TASK_STACK, NULL, FRAME_TASK_PRIO, NULL,
@@ -483,6 +557,15 @@ const lv_image_dsc_t *frame_decode_take(void)
     }
     xSemaphoreGive(s_lock);
     return dsc;
+}
+
+bool frame_decode_render(const uint8_t *color, size_t color_len, const uint8_t *mask, size_t mask_len)
+{
+    if (!s_ready || color == NULL || mask == NULL || color_len == 0 || mask_len == 0) {
+        return false;
+    }
+    s_local_seq++;
+    return render_pair(color, color_len, mask, mask_len, s_local_seq);
 }
 
 void frame_decode_reset(void)

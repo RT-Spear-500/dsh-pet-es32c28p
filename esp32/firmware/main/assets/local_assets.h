@@ -1,0 +1,73 @@
+/**
+ * @file local_assets.h
+ * @brief 读 `assets` flash 分区里的**本地动画资源包**（格式见 bake/tools/pack-assets.mjs）。
+ *
+ * 设计要点：
+ *   - 资源包是**只读**的，构建期由 PC 生成、烧进独立分区，设备端不做文件系统
+ *     （理由见 pack-assets.mjs 头部注释）。
+ *   - 启动时只把 15 个动画的索引读进内存（不到 1 KB），帧表在**开始播放某个动画时**
+ *     才读（每个约 4 KB）—— 3500 帧的帧表全塞内存没必要。
+ *   - 读帧用 esp_partition_read 读进 PSRAM 缓冲，一次一帧（约 4 KB），
+ *     不 mmap 整个 11 MB 分区：省地址空间，也不用担心 cache 映射限制。
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+
+/** 一个本地动画的元信息（指向资源包索引，不拥有内存）。 */
+typedef struct {
+    char name[32];      /**< UTF-8 动画名，与 bridge 的 anim.name 完全一致 */
+    uint16_t frames;    /**< 帧数 */
+    uint8_t fps;        /**< 原始帧率（源动画的 fps，播放端可再限速） */
+    bool loop;          /**< 是否无限循环（待机/呼吸类） */
+    uint16_t width;     /**< 彩色平面宽（= 显示尺寸） */
+    uint16_t height;    /**< 彩色平面高 */
+    uint16_t mask_w;    /**< 遮罩存储尺寸（通常是宽高的一半） */
+    uint16_t mask_h;    /**< 遮罩存储高 */
+} local_anim_t;
+
+/**
+ * 挂载资源包：查找分区、校验头部魔数/版本，把动画索引读进内存。
+ *
+ * 没有分区或分区为空（只烧了 app，没烧 assets）时返回 ESP_ERR_NOT_FOUND 并打日志，
+ * **不阻塞开机** —— 没资源包时推流照样能用，只是热点动画不流畅。
+ */
+esp_err_t local_assets_init(void);
+
+/** 本地动画数量（0 表示没有资源包）。 */
+int local_assets_count(void);
+
+/** 按下标取动画元信息（越界返回 NULL）。 */
+const local_anim_t *local_assets_get(int index);
+
+/** 按名字查动画（找不到返回 NULL）。 */
+const local_anim_t *local_assets_find(const char *name);
+
+/**
+ * 读某动画的帧表到内部缓存（切动画时调用一次，约 4 KB 读 + 字符串比较）。
+ * @return 成功时后续 local_assets_read_frame 可用
+ */
+esp_err_t local_assets_prepare(const local_anim_t *anim);
+
+/**
+ * 读一帧的彩色/遮罩 JPEG 字节（帧表必须已 prepare）。
+ *
+ * @param anim    动画
+ * @param frame   帧下标
+ * @param col_buf 彩色输出缓冲
+ * @param col_cap 容量
+ * @param col_len 实际长度
+ * @param mask_buf 遮罩输出缓冲
+ * @param mask_cap 容量
+ * @param mask_len 实际长度
+ * @return ESP_OK 成功；缓冲不够返回 ESP_ERR_INVALID_SIZE
+ */
+esp_err_t local_assets_read_frame(const local_anim_t *anim, int frame, uint8_t *col_buf, size_t col_cap,
+                                  size_t *col_len, uint8_t *mask_buf, size_t mask_cap, size_t *mask_len);
+
+/** 资源包占用字节数（日志用）。 */
+uint32_t local_assets_pack_bytes(void);

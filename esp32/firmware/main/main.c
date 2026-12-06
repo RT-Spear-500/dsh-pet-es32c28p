@@ -26,6 +26,8 @@
 #include "freertos/task.h"
 #include "hal/hal.h"
 #include "hal/hal_esp32.h"
+#include "assets/local_assets.h"
+#include "assets/local_play.h"
 #include "frame/frame_decode.h"
 #include "net/net_link.h"
 #include "nvs_flash.h"
@@ -247,6 +249,23 @@ void app_main(void) {
     const esp_err_t dec_err = frame_decode_init();
     if (dec_err != ESP_OK) {
         ESP_LOGE(TAG, "帧解码器初始化失败：%s（画面将停留在占位块）", esp_err_to_name(dec_err));
+    }
+
+    /* 本地资源包 + 本地播放器：热点动画从 flash 直读直解，不走网络。
+     * 没有资源包（只烧了 app）时只警告，推流路径照常工作。 */
+    const esp_err_t assets_err = local_assets_init();
+    if (assets_err == ESP_OK) {
+        const esp_err_t play_err = local_play_init();
+        if (play_err != ESP_OK) {
+            ESP_LOGE(TAG, "本地播放器初始化失败：%s（热点动画将退回推流）", esp_err_to_name(play_err));
+        }
+        /* **开机即动**：有资源包就先播待机动画，不等 WiFi/DSH。
+         * 网络稍后连上时 bridge 会发 anim 指令，播放器会立即切过去（新命令抢占旧动画）。 */
+        if (local_play_start("待机呼吸休闲", 24, true)) {
+            ESP_LOGI(TAG, "开机本地播放：待机呼吸休闲（等网络时不至于黑屏站着）");
+        }
+    } else if (assets_err == ESP_ERR_NOT_FOUND || assets_err == ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "没有本地资源包：热点动画走推流（烧 assets.pack 可显著省带宽）");
     }
 
     const esp_err_t net_err = net_link_start();

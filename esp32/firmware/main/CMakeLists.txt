@@ -6,11 +6,13 @@
 idf_component_register(
     SRCS
         "main.c"
+        "assets/local_assets.c"
+        "assets/local_play.c"
         "bsp/bsp_display.c"
         "bsp/bsp_touch.c"
         "hal/hal_esp32.c"
         "frame/frame_decode.c"
-    "net/net_link.c"
+        "net/net_link.c"
         # ── 共享 UI（与 esp32/pc-sim 编译同一份源码）──────────────────────────
         "../../shared/ui/ui_app.c"
         "../../shared/ui/ui_bar.c"

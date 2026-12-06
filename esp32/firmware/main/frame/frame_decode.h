@@ -97,6 +97,21 @@ const lv_image_dsc_t *frame_decode_take(void);
  * `ok` 一动不动、`dropped` 飞涨（实测 ok 卡在 387、drop 到 2294）。
  * 画面因此定格在最后一帧，但网络看起来完全正常，很能骗人。
  */
+/**
+ * 直接渲染一对 JPEG（彩色 + 遮罩），跳过网络负载队列。
+ *
+ * 本地播放（flash 资源包）用它：数据不经 WS 传输，但**走与推流完全相同的解码/上屏
+ * 路径**，所以两条路径的像素结果一致。遮罩允许是彩色分辨率的整数分之一
+ * （资源包按半分辨率烘焙以省 flash），这里会自动双线性放大。
+ *
+ * @param color     彩色 JPEG（yuvj420p）
+ * @param color_len 长度
+ * @param mask      遮罩 JPEG（3 分量，R 通道即 alpha）
+ * @param mask_len  长度
+ * @return true 已解好并标记待显示
+ */
+bool frame_decode_render(const uint8_t *color, size_t color_len, const uint8_t *mask, size_t mask_len);
+
 void frame_decode_reset(void);
 
 /**

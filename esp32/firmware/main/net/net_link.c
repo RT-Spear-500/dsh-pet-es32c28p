@@ -32,10 +32,15 @@
 #include "esp_transport_tcp.h"
 #include "esp_transport_ws.h"
 #include "esp_wifi.h"
+#include "esp_random.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_heap_caps.h"
+#include "esp_mac.h"
 #include "hal/hal.h"
+#include "assets/local_assets.h"
+#include "assets/local_play.h"
 #include "frame/frame_decode.h"
 
 /* 凭据文件是本地私有的（.gitignore）。没配网也必须能编过、能开机，
@@ -79,6 +84,29 @@ static const char *TAG = "net";
 
 /** 状态快照。写入只发生在 net_task / WiFi 事件上下文，且字段尽量小。 */
 static net_link_status_t s_status;
+
+/* 发射功率退避梯：认证反复失败就往下退一档。
+ * 实测链路吞吐与发射功率**无关**（21 dBm 与 8.5 dBm 的 ack 往返都是 ~90 ms），
+ * 所以"功率低一点"不会牺牲帧率，但能显著提高关联成功率 —— 这台板子在 USB 供电下
+ * 高功率发射会让 AP 收不到认证帧（reason=2）。 */
+static int s_tx_dbm4 = DSH_WIFI_MAX_TX_DBM4;
+
+static void wifi_lower_tx_power(void)
+{
+    if (s_tx_dbm4 <= 34) {
+        return;
+    }
+    s_tx_dbm4 = (s_tx_dbm4 > 52) ? 52 : 34;
+    const esp_err_t err = esp_wifi_set_max_tx_power(s_tx_dbm4);
+    ESP_LOGW(TAG, "认证反复失败 → 发射功率降到 %d dBm（%s）；链路吞吐与功率无关，稳定优先",
+             s_tx_dbm4 / 4, esp_err_to_name(err));
+}
+
+/* 认证反复失败时的自我修复手段（定义在 wifi_start 之前，这里先声明：
+ * 断开事件处理器在文件靠前的位置就要用它们）。 */
+static void wifi_lower_tx_power(void);
+static void wifi_maybe_rotate_mac(void);
+
 static volatile bool s_started;
 static volatile bool s_wifi_got_ip;
 
@@ -200,12 +228,12 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
          * 这个坑最坏的地方是：**看起来像板子算力不够**，实际是省电模式。
          * 关掉后 RTT 应当回到个位数毫秒。 */
         ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-        /* 发射功率拉到最大（84 = 21 dBm）。桌面 1 m 场景当然不需要满功率，
-         * 但**下行速率靠的是板子发回 802.11 ACK 的能力**：ACK 发得弱 → AP 重传 →
-         * 6 KB 一帧要 100 ms 才到（实测 ack 往返 84~150 ms，而 ping 只要 5 ms，
-         * 因为 ping 包小、对 ACK 质量不敏感）。这类"大包慢、小包快"的症状
-         * 极容易被误判成"解码慢/服务端慢"。 */
-        ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(DSH_WIFI_MAX_TX_DBM4));
+        /* 发射功率：默认 8.5 dBm（34）。**实测功率与吞吐无关** —— 21 dBm 和
+         * 8.5 dBm 的 ack 往返都是 ~90 ms（6 KB 一帧 ≈ 500 kbps），说明瓶颈在
+         * AP 的调度/空口，不是本机 ACK 太弱。反过来高功率会让这块板子
+         * 在 USB 供电下认证失败（AP 收不到 auth 帧，reason=2），所以稳定优先。
+         * 换到独立供电的 USB 口后可以调大 DSH_WIFI_MAX_TX_DBM4 再看。 */
+        ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(s_tx_dbm4));
         /* 回读确认生效（API 返回 OK 不代表真生效，实测踩过一次静默失败）。 */
         wifi_ps_type_t ps = WIFI_PS_MIN_MODEM;
         int8_t tx_dbm4 = 0;
@@ -227,6 +255,15 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         s_status.rssi = 0;
         /* reason=15/204 等常见于密码错/找不到 AP，直接打出来，省得抓包 */
         s_wifi_fail_count++;
+        /* 认证类失败（2=AUTH_EXPIRE, 15=4WAY_HANDSHAKE_TIMEOUT, 205=CONNECTION_FAIL）
+         * 说明"AP 根本不肯回应我们"，两类对策都用上：
+         *   1) 降发射功率 —— 高功率在本板 USB 供电下会让认证帧发不出去；
+         *   2) 换 STA MAC —— 手机热点会把反复失败过的 MAC 临时拉黑。
+         * 注意顺序：换 MAC 会把失败计数清零，所以要在算退避之前做。 */
+        if (d != NULL && (d->reason == 2 || d->reason == 15 || d->reason == 205)) {
+            wifi_lower_tx_power();
+            wifi_maybe_rotate_mac();
+        }
         /* 指数退避：3s → 6 → 12 → 24 → 48（封顶 60s）。
          * 固定 3s 重连会形成"重连风暴"：便宜的 AP 会直接限流，表现为
          * **auth 阶段超时（reason=2）**、scan 却一切正常 —— 很容易误判成
@@ -258,7 +295,89 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
 }
 
 
-static esp_err_t wifi_start(void) {
+
+/* ── STA MAC 管理 ────────────────────────────────────────────────────────────
+ * 为什么要能换 MAC：**手机热点会把反复认证失败的 MAC 临时拉黑**。现象极具迷惑性 ——
+ * 扫描一切正常（RSSI -23、authmode 正常），但每次都停在 `auth -> init (0x200)`
+ * （reason=2 AUTH_EXPIRE），换一个 MAC 立刻就能连上。家用路由偶尔也这样
+ * （失败的关联记录被短时间缓存）。
+ *
+ * 策略：
+ *   - 默认用 eFuse 里的出厂 MAC（稳定、便于在路由器列表里识别）；
+ *   - 认证连续失败到阈值就生成"本地管理地址"（LAA，第一字节置 0x02，后 3 字节随机），
+ *     存进 NVS，以后一直用它；再失败再换。这样设备在热点侧永远是"新设备"。
+ * 隐私角度这也是手机/笔记本的默认做法（私有 MAC）。
+ * ─────────────────────────────────────────────────────────────────────────── */
+#define MAC_NVS_NS "dshnet"
+#define MAC_NVS_KEY "sta_mac"
+#define MAC_ROTATE_AFTER_FAILS 4
+
+static bool s_mac_rotated;
+
+static void log_mac(const char *why, const uint8_t *mac)
+{
+    ESP_LOGW(TAG, "%s：%02X:%02X:%02X:%02X:%02X:%02X", why, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+/**
+ * 应用 STA MAC。
+ * @param rotate true = 生成新的本地管理 MAC 并写 NVS；false = 优先用 NVS 里存的，没有就用出厂 MAC
+ */
+static void wifi_apply_sta_mac(bool rotate)
+{
+    uint8_t mac[6] = {0};
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
+        return;
+    }
+    uint8_t stored[6] = {0};
+    size_t len = sizeof(stored);
+    nvs_handle_t h;
+    bool have_stored = false;
+    if (nvs_open(MAC_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        have_stored = (nvs_get_blob(h, MAC_NVS_KEY, stored, &len) == ESP_OK && len == sizeof(stored));
+        nvs_close(h);
+    }
+
+    if (rotate || have_stored) {
+        if (rotate) {
+            /* 保留高 3 字节 OUI、第一字节标"本地管理"、后 3 字节随机 */
+            const uint32_t rnd = esp_random();
+            mac[0] |= 0x02;
+            mac[3] = (uint8_t)(rnd >> 16);
+            mac[4] = (uint8_t)(rnd >> 8);
+            mac[5] = (uint8_t)rnd;
+            if (nvs_open(MAC_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+                nvs_set_blob(h, MAC_NVS_KEY, mac, sizeof(mac));
+                nvs_commit(h);
+                nvs_close(h);
+            }
+            log_mac("认证反复失败 → 换用新的 STA MAC（已存 NVS，重启沿用）", mac);
+        } else {
+            memcpy(mac, stored, sizeof(mac));
+            log_mac("沿用 NVS 里保存的 STA MAC", mac);
+        }
+        s_mac_rotated = true;
+    }
+
+    const esp_err_t err = esp_wifi_set_mac(WIFI_IF_STA, mac);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "设置 STA MAC 失败：%s（继续用出厂 MAC）", esp_err_to_name(err));
+        s_mac_rotated = false;
+    }
+}
+
+/** 认证类失败多到一定程度就换 MAC。 */
+static void wifi_maybe_rotate_mac(void)
+{
+    if (s_mac_rotated || s_wifi_fail_count < MAC_ROTATE_AFTER_FAILS) {
+        return;
+    }
+    wifi_apply_sta_mac(true);
+    s_wifi_fail_count = 0; /* 换了身份，退避重来 */
+}
+/** 初始化 netif / WiFi 驱动、注册事件、配置 STA。 */
+static esp_err_t wifi_start(void)
+{
     ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "esp_netif_init");
     esp_err_t err = esp_event_loop_create_default();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
@@ -278,6 +397,9 @@ static esp_err_t wifi_start(void) {
     ESP_RETURN_ON_ERROR(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                             wifi_event_handler, NULL, NULL),
                         TAG, "注册 IP_EVENT");
+
+    wifi_apply_sta_mac(false);
+
 
     wifi_config_t cfg = {0};
     strncpy((char *)cfg.sta.ssid, DSH_WIFI_SSID, sizeof(cfg.sta.ssid) - 1);
@@ -369,6 +491,19 @@ static void send_hello(void) {
         cJSON_AddItemToArray(caps, cJSON_CreateString("frame"));
         cJSON_AddItemToArray(caps, cJSON_CreateString("pcm"));
         cJSON_AddItemToArray(caps, cJSON_CreateString("asr"));
+        /* **本地优先**（协议 §4）：把 flash 资源包里已有的动画名逐个声明成
+         * `anim:<名字>`，bridge 命中就不再推流，只发一条 anim 指令。
+         * 这是本项目省带宽的主要手段：热点动画一个像素都不上网。 */
+        const int anims = local_assets_count();
+        for (int i = 0; i < anims; i++) {
+            const local_anim_t *a = local_assets_get(i);
+            if (a == NULL) {
+                continue;
+            }
+            char cap[48];
+            snprintf(cap, sizeof(cap), "anim:%s", a->name);
+            cJSON_AddItemToArray(caps, cJSON_CreateString(cap));
+        }
     }
     if (ws_send_json(root)) {
         ESP_LOGI(TAG, "已发 hello");
@@ -469,11 +604,41 @@ static void handle_text(const char *json, int len) {
     } else if (strcmp(type, "anim") == 0) {
         const cJSON *name = cJSON_GetObjectItemCaseSensitive(root, "name");
         const cJSON *source = cJSON_GetObjectItemCaseSensitive(root, "source");
-        ESP_LOGI(TAG, "anim：name=%s source=%s（M3 才会真正播）",
-                 cJSON_IsString(name) ? name->valuestring : "?",
-                 cJSON_IsString(source) ? source->valuestring : "?");
-        snprintf(s_status.last_msg, sizeof(s_status.last_msg), "anim %s",
-                 cJSON_IsString(name) ? name->valuestring : "?");
+        const cJSON *fps_j = cJSON_GetObjectItemCaseSensitive(root, "fps");
+        const cJSON *loop_j = cJSON_GetObjectItemCaseSensitive(root, "loop");
+        const char *anim_name = cJSON_IsString(name) ? name->valuestring : "";
+        const bool want_local = cJSON_IsString(source) && strcmp(source->valuestring, "local") == 0;
+        const uint8_t fps = cJSON_IsNumber(fps_j) ? (uint8_t)fps_j->valueint : 0;
+        /* loop 未给时按动画名推断（待机/呼吸类循环），与 bridge 的判定规则一致 */
+        bool loop = false;
+        if (cJSON_IsBool(loop_j)) {
+            loop = cJSON_IsTrue(loop_j);
+        } else {
+            loop = (strstr(anim_name, "待机") != NULL || strstr(anim_name, "呼吸") != NULL ||
+                    strstr(anim_name, "循环") != NULL);
+        }
+
+        /* 本地优先：即使 bridge 说要推流，只要资源包里有，也从 flash 播 ——
+         * 网络链路是瓶颈（实测 ~7 fps），能用本地就别用网络。 */
+        const bool have_local = (local_assets_find(anim_name) != NULL);
+        if (have_local) {
+            const local_anim_t *la = local_assets_find(anim_name);
+            const uint8_t use_fps = fps ? fps : (la ? la->fps : 24);
+            if (local_play_start(anim_name, use_fps, loop)) {
+                ESP_LOGI(TAG, "anim：%s → 本地播放（%u fps%s，bridge 说 source=%s）", anim_name, (unsigned)use_fps,
+                         loop ? " 循环" : "", want_local ? "local" : "stream");
+            } else {
+                ESP_LOGW(TAG, "anim：%s 本地播放启动失败", anim_name);
+            }
+        } else {
+            /* 不在本地：由 bridge 随后推帧（长尾动画） */
+            if (local_play_active()) {
+                local_play_stop();
+            }
+            ESP_LOGI(TAG, "anim：%s 走推流（source=%s）", anim_name,
+                     cJSON_IsString(source) ? source->valuestring : "?");
+        }
+        snprintf(s_status.last_msg, sizeof(s_status.last_msg), "anim %s", anim_name[0] ? anim_name : "?");
     } else if (strcmp(type, "pong") == 0) {
         /* 只用于刷新 s_last_rx_us，不用打印 */
     } else if (strcmp(type, "error") == 0) {

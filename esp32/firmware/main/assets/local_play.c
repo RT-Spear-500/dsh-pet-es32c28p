@@ -1,0 +1,241 @@
+/**
+ * @file local_play.c
+ * @brief 本地播放引擎：flash 资源包 → tjpgd 解码 → LVGL 上屏，全程不走网络。
+ *
+ * 帧节奏用**绝对时间**推进（deadline += 1/fps），而不是 vTaskDelay(interval)：
+ * 解码耗时抖动（21~30 ms）会逐帧累积成漂移，用绝对时间可以自动补偿——某一帧慢了
+ * 下一帧就少睡一点，长期帧率仍然准确。这也是所有播放器/渲染循环的标准做法。
+ */
+
+#include "local_play.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#include "assets/local_assets.h"
+#include "frame/frame_decode.h"
+
+static const char *TAG = "local_play";
+
+/** 播放命令（任务与调用方之间传递） */
+typedef struct {
+    const local_anim_t *anim;
+    uint8_t fps;
+    bool loop;
+    bool stop;
+} play_cmd_t;
+
+static SemaphoreHandle_t s_lock;
+static SemaphoreHandle_t s_signal;
+static TaskHandle_t s_task;
+static bool s_ready;
+
+static play_cmd_t s_cmd;           /**< 待处理命令（s_lock 保护） */
+static bool s_pending;
+static bool s_active;
+static char s_current[32];
+
+static uint8_t *s_col_buf;  /**< 单帧彩色 JPEG 缓冲（PSRAM） */
+static uint8_t *s_mask_buf; /**< 单帧遮罩 JPEG 缓冲（PSRAM） */
+
+static uint32_t s_played;
+static uint32_t s_errors;
+static uint32_t s_avg_ms;
+
+/** 实际播放任务：按绝对时间节奏推进帧号，解码上屏。 */
+static void play_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        xSemaphoreTake(s_signal, portMAX_DELAY);
+
+        for (;;) {
+            play_cmd_t cmd;
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            cmd = s_cmd;
+            s_pending = false;
+            xSemaphoreGive(s_lock);
+
+            if (cmd.stop || cmd.anim == NULL) {
+                s_active = false;
+                s_current[0] = '\0';
+                break;
+            }
+
+            const local_anim_t *anim = cmd.anim;
+            const uint8_t fps = (cmd.fps > 0 && cmd.fps <= 60) ? cmd.fps : (anim->fps ? anim->fps : 24);
+            const uint32_t frame_us = 1000000u / fps;
+            snprintf(s_current, sizeof(s_current), "%s", anim->name);
+
+            if (local_assets_prepare(anim) != ESP_OK) {
+                ESP_LOGE(TAG, "帧表读取失败：%s", anim->name);
+                s_active = false;
+                break;
+            }
+
+            ESP_LOGI(TAG, "本地播放开始：%s %u 帧 @%u fps%s（%ux%u，遮罩 %ux%u）", anim->name,
+                     (unsigned)anim->frames, (unsigned)fps, cmd.loop ? " 循环" : "", (unsigned)anim->width,
+                     (unsigned)anim->height, (unsigned)anim->mask_w, (unsigned)anim->mask_h);
+            s_active = true;
+
+            int64_t next_us = esp_timer_get_time();
+            const int64_t run_start_us = next_us;
+            uint32_t decoded = 0;
+            bool interrupted = false;
+
+            for (;;) {
+                /* 有新命令（切动画/停止）就立刻让位，别把旧动画播完 */
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                const bool has_new = s_pending;
+                xSemaphoreGive(s_lock);
+                if (has_new) {
+                    interrupted = true;
+                    break;
+                }
+
+                const int frame = (int)(decoded % anim->frames);
+                size_t col_len = 0;
+                size_t mask_len = 0;
+                const int64_t t0 = esp_timer_get_time();
+                esp_err_t err = local_assets_read_frame(anim, frame, s_col_buf, LOCAL_PLAY_FRAME_BYTES,
+                                                        &col_len, s_mask_buf, LOCAL_PLAY_FRAME_BYTES, &mask_len);
+                if (err != ESP_OK) {
+                    s_errors++;
+                    if (s_errors <= 3) {
+                        ESP_LOGE(TAG, "读帧失败（%s 帧 %d）：%s", anim->name, frame, esp_err_to_name(err));
+                    }
+                } else if (!frame_decode_render(s_col_buf, col_len, s_mask_buf, mask_len)) {
+                    s_errors++;
+                } else {
+                    decoded++;
+                    s_played++;
+                }
+                s_avg_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+
+                /* 每 120 帧报一次**实测**帧率：这是判断"流畅不流畅"的唯一硬指标。
+                 * 单帧耗时只说明解码够快，真实帧率还要看节奏/调度有没有被打断
+                 * （例如网络任务抢核、flash 读缓存抖动）。 */
+                if (decoded > 0 && decoded % 120 == 0) {
+                    const int64_t span_us = esp_timer_get_time() - run_start_us;
+                    const double fps_real = span_us > 0 ? (double)decoded * 1000000.0 / (double)span_us : 0.0;
+                    ESP_LOGI(TAG, "%s：已播 %" PRIu32 " 帧，实测 %.1f fps（目标 %u），单帧均 %" PRIu32 " ms", anim->name,
+                             decoded, fps_real, (unsigned)fps, s_avg_ms);
+                }
+
+                next_us += frame_us;
+                const int64_t now = esp_timer_get_time();
+                if (next_us > now) {
+                    /* 睡到下一帧的绝对时刻；按 ms 向上取整避免提前醒 */
+                    const int64_t wait_us = next_us - now;
+                    TickType_t ticks = (TickType_t)((wait_us + 999) / (1000000 / configTICK_RATE_HZ));
+                    if (ticks == 0) {
+                        ticks = 1;
+                    }
+                    vTaskDelay(ticks);
+                } else if (now - next_us > (int64_t)frame_us * 3) {
+                    /* 落后超过 3 帧：重置基准，避免"追赶式快放" */
+                    next_us = now;
+                }
+
+                if (!cmd.loop && decoded >= anim->frames) {
+                    break;
+                }
+            }
+
+            if (!interrupted) {
+                ESP_LOGI(TAG, "本地播放结束：%s 共 %" PRIu32 " 帧（单帧均 %" PRIu32 " ms）", anim->name, decoded,
+                         s_avg_ms);
+            }
+            s_active = false;
+            s_current[0] = '\0';
+            if (!interrupted) {
+                break;
+            }
+        }
+    }
+}
+
+esp_err_t local_play_init(void)
+{
+    if (s_ready) {
+        return ESP_OK;
+    }
+    s_lock = xSemaphoreCreateMutex();
+    s_signal = xSemaphoreCreateBinary();
+    if (s_lock == NULL || s_signal == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    s_col_buf = heap_caps_malloc(LOCAL_PLAY_FRAME_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_mask_buf = heap_caps_malloc(LOCAL_PLAY_FRAME_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_col_buf == NULL || s_mask_buf == NULL) {
+        ESP_LOGE(TAG, "帧缓冲分配失败");
+        return ESP_ERR_NO_MEM;
+    }
+    if (xTaskCreatePinnedToCore(play_task, "local_play", LOCAL_PLAY_TASK_STACK, NULL, LOCAL_PLAY_TASK_PRIO,
+                                &s_task, LOCAL_PLAY_TASK_CORE) != pdPASS) {
+        ESP_LOGE(TAG, "播放任务创建失败");
+        return ESP_ERR_NO_MEM;
+    }
+    s_ready = true;
+    ESP_LOGI(TAG, "本地播放就绪（单帧缓冲 %u KB × 2，核 %d）", LOCAL_PLAY_FRAME_BYTES / 1024,
+             LOCAL_PLAY_TASK_CORE);
+    return ESP_OK;
+}
+
+bool local_play_start(const char *name, uint8_t fps, bool loop)
+{
+    if (!s_ready || name == NULL) {
+        return false;
+    }
+    const local_anim_t *anim = local_assets_find(name);
+    if (anim == NULL) {
+        return false; /* 资源包里没有 → 调用方回退推流 */
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_cmd.anim = anim;
+    s_cmd.fps = fps ? fps : anim->fps;
+    s_cmd.loop = loop;
+    s_cmd.stop = false;
+    s_pending = true;
+    xSemaphoreGive(s_lock);
+    xSemaphoreGive(s_signal);
+    return true;
+}
+
+void local_play_stop(void)
+{
+    if (!s_ready) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_cmd.anim = NULL;
+    s_cmd.stop = true;
+    s_pending = true;
+    xSemaphoreGive(s_lock);
+    xSemaphoreGive(s_signal);
+}
+
+bool local_play_active(void) { return s_active; }
+
+const char *local_play_current(void) { return s_current; }
+
+void local_play_get_stats(uint32_t *played, uint32_t *errors, uint32_t *avg_ms)
+{
+    if (played != NULL) {
+        *played = s_played;
+    }
+    if (errors != NULL) {
+        *errors = s_errors;
+    }
+    if (avg_ms != NULL) {
+        *avg_ms = s_avg_ms;
+    }
+}
