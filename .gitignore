@@ -97,3 +97,6 @@ esp32/tools/fontgen/node_modules/
 
 # 本地资源包（11 MB，由 bake/tools/pack-assets.mjs 生成，不入库）
 esp32/firmware/assets.pack
+# ── 烘焙产出的资源包（149 MB / 10 MB，走 TF 卡与 flash 分区，不入仓库） ──
+/assets-*.pack
+/assets-sd.pack

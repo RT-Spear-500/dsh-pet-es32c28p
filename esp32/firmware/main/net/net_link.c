@@ -463,6 +463,7 @@ static bool ws_send_json(cJSON *root); /* 定义在下面，先声明 */
 /* 待发的上行命令：LVGL 任务只置标志，net_task 在循环里真正写出。
  * 只留"最新一条"就够了 —— 连点两下摸头，合并成一次也合理。 */
 static volatile bool s_cmd_pending;
+static uint32_t s_pong_logged; /**< pong 日志节流计数（诊断用） */
 static char s_cmd_op[16];
 
 bool net_link_send_cmd(const char *op)
@@ -560,8 +561,13 @@ static void send_ping(void) {
     cJSON_Delete(root);
     /* 心跳是"链路还活着"的唯一证据：把**发出去了没有**和**多久没收到下行**都打出来。
      * bridge 记录"设备心跳超时"时，必须能在这条日志里找到同一时刻的对应记录。 */
-    ESP_LOGI(TAG, "ping：%s，距上次下行 %" PRId64 " ms", ok ? "已发" : "**发送失败**",
-             (esp_timer_get_time() - s_last_rx_us) / 1000);
+    /* 只在**每 12 次**（约 1 分钟）记一行：UART 115200 下一行日志要阻塞几毫秒，
+     * 每秒都打会把 Core0 上的 local_play 帧率从 24.0 拉到 23.5（实测）。 */
+    static uint32_t ping_logged;
+    if (!ok || (++ping_logged % 12) == 0) {
+        ESP_LOGI(TAG, "ping：%s，距上次下行 %" PRId64 " ms", ok ? "已发" : "**发送失败**",
+                 (esp_timer_get_time() - s_last_rx_us) / 1000);
+    }
 }
 
 /** 处理一条下行文本消息。未知 `t` 必须忽略（协议 §3 前向兼容）。 */
@@ -572,7 +578,7 @@ static void handle_text(const char *json, int len) {
         cJSON *probe = cJSON_ParseWithLength(json, (size_t)len);
         if (probe != NULL) {
             const cJSON *tv = cJSON_GetObjectItemCaseSensitive(probe, "t");
-            if (cJSON_IsString(tv)) {
+            if (cJSON_IsString(tv) && (strcmp(tv->valuestring, "pong") != 0 || (++s_pong_logged % 12) == 0)) {
                 ESP_LOGI(TAG, "下行 %s（%d 字节）", tv->valuestring, len);
             }
             cJSON_Delete(probe);

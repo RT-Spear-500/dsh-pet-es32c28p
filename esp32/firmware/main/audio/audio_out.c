@@ -61,6 +61,7 @@ static sound_t s_snd[AUDIO_SND_COUNT];
 
 /* 播放请求：s_gen 每变一次表示"有更新的音效要播"，正在播的立刻收尾。 */
 static volatile uint32_t s_gen;
+static uint32_t s_write_errors; /**< I2S 写入失败次数（诊断"没声音"用） */
 static volatile int s_want = -1;
 static TaskHandle_t s_task;
 static int s_volume = AUDIO_DEFAULT_VOLUME;
@@ -257,7 +258,13 @@ static void play_one(const sound_t *s)
             buf[i * 2 + 1] = v;
         }
         const int bytes = (int)(n * AUDIO_CHANNELS * AUDIO_BYTES_PER_SAMPLE);
-        esp_codec_dev_write(s_dev, buf, bytes);
+        const int wrote = esp_codec_dev_write(s_dev, buf, bytes);
+        if (wrote < 0) {
+            s_write_errors++;
+            if (s_write_errors <= 3) {
+                ESP_LOGE(TAG, "I2S 写入失败（%d）：音效听不到就查这里", wrote);
+            }
+        }
         off += n;
     }
     esp_codec_dev_set_out_mute(s_dev, true);
@@ -330,6 +337,10 @@ void audio_out_play(audio_snd_t which)
     if (s_snd[which].pcm == NULL || s_snd[which].samples == 0) {
         return;
     }
+    /* 每次播放都记一行：这是"触摸 → 音频"链路唯一的旁证（用户报没声音时，
+     * 有这行说明固件确实调到了播放，没有就是触摸回调没走到）。 */
+    static const char *const kNames[AUDIO_SND_COUNT] = {"press", "release"};
+    ESP_LOGI(TAG, "播放音效 %s（%u 采样）", kNames[which], (unsigned)s_snd[which].samples);
     s_gen++; /* 打断正在播的那一段 */
     s_want = (int)which;
     xTaskNotifyGive(s_task);
