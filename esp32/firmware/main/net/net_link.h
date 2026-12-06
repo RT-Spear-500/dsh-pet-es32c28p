@@ -69,6 +69,17 @@ esp_err_t net_link_start(void);
 void net_link_get_status(net_link_status_t *out);
 
 /**
+ * 请求向上游发送一条 `{"t":"cmd","op":...}`（菜单/摸摸头等设备发起的动作）。
+ *
+ * **线程安全**：只置一个待发标志，真正的写入由 net_task 在 WS 循环里完成 ——
+ * esp_transport 的写不是线程安全的，从 LVGL 任务直接写会和心跳打架。
+ *
+ * @param op 协议规定的操作名，如 "pet"（摸摸头）
+ * @return false 表示当前没连上（命令丢弃，调用方应给本地反馈）
+ */
+bool net_link_send_cmd(const char *op);
+
+/**
  * @brief 取走一条待显示的台词（来自 bridge 的 `say` / `toast` 消息）。
  *
  * 网络任务不能碰 LVGL，所以它只把文字放进单槽邮箱，由 lvgl_task 每拍调用本函数

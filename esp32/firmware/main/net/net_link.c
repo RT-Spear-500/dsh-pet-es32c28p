@@ -458,6 +458,43 @@ static void bin_frame_done(void);
  * 正确做法：`esp_transport_ws_send_raw()` 显式指定 opcode，并自己带上 FIN
  * （send_raw 不会替你补 FIN 位）。
  */
+static bool ws_send_json(cJSON *root); /* 定义在下面，先声明 */
+
+/* 待发的上行命令：LVGL 任务只置标志，net_task 在循环里真正写出。
+ * 只留"最新一条"就够了 —— 连点两下摸头，合并成一次也合理。 */
+static volatile bool s_cmd_pending;
+static char s_cmd_op[16];
+
+bool net_link_send_cmd(const char *op)
+{
+    if (op == NULL || op[0] == '\0' || !s_status.ws_connected) {
+        return false;
+    }
+    strncpy(s_cmd_op, op, sizeof(s_cmd_op) - 1);
+    s_cmd_op[sizeof(s_cmd_op) - 1] = '\0';
+    s_cmd_pending = true;
+    return true;
+}
+
+/** 把待发命令写出去（只能在 net_task 里调用）。 */
+static void flush_pending_cmd(void)
+{
+    if (!s_cmd_pending) {
+        return;
+    }
+    s_cmd_pending = false;
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return;
+    }
+    cJSON_AddStringToObject(root, "t", "cmd");
+    cJSON_AddStringToObject(root, "op", s_cmd_op);
+    if (ws_send_json(root)) {
+        ESP_LOGI(TAG, "上行命令：cmd op=%s", s_cmd_op);
+    }
+    cJSON_Delete(root);
+}
+
 static bool ws_send_json(cJSON *root) {
     if (s_ws == NULL || root == NULL) {
         return false;
@@ -698,6 +735,9 @@ static void ws_session_once(void) {
             send_ping();
             last_ping_us = now_us;
         }
+
+        /* 把 LVGL 任务排队的上行命令发出去（必须在 net_task 上下文里写） */
+        flush_pending_cmd();
 
         /* 半开连接：15s 没有任何下行就主动断（契约 §2） */
         if (now_us - s_last_rx_us > WS_DEAD_TIMEOUT_MS * 1000) {

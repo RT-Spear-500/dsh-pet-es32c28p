@@ -38,7 +38,8 @@
 static lv_obj_t *s_stage;
 static lv_obj_t *s_ring;
 static lv_obj_t *s_pet;      /**< 占位块（真帧到达后隐藏） */
-static lv_obj_t *s_pet_img;  /**< 真帧图层（lv_image） */
+static lv_obj_t *s_pet_img; /**< 真帧图层（lv_image） */
+static lv_obj_t *s_hit;     /**< 舞台触摸命中层（透明，仅收事件） */
 static lv_obj_t *s_mood_dot;
 static lv_obj_t *s_mood_label;
 static void (*s_on_pet_tap)(void *user);
@@ -79,9 +80,71 @@ const char *ui_mood_name(ui_mood_t mood)
     }
 }
 
-static void pet_clicked_cb(lv_event_t *e)
+/* ── 摸头手感 ────────────────────────────────────────────────────────────────
+ * 【为什么需要一个独立命中层】
+ * 真动画上来后，占位宠物会被隐藏（它才是原来挂着 CLICKED 回调的对象），而真帧用的
+ * lv_image 是不可点的 —— 于是**点宠物毫无反应**，只有菜单能点。这类 bug 在模拟器上
+ * 也能复现，但很容易被"触摸是好的（菜单能开）"误导。
+ *
+ * 修法：在舞台最上层放一个透明、可点的命中层，覆盖整个舞台；它只负责收触摸，
+ * 视觉完全透明。z 序在 dock 之下（dock 后创建），所以不会抢菜单/按钮的点击。
+ *
+ * 【手感】网络往返要 100~500 ms，等 DSH 回来再动就"没反应"。所以：
+ *   - 按下立刻把宠物缩小一点（240/256），抬起弹回 —— 手指有即时反馈；
+ *   - 单击再叠一个快速回弹（256→214→256，约 180 ms），像被戳了一下；
+ *   - 同时本地立刻播一个"点击回应"动画（不等待网络），DSH 的正式回应随后覆盖。
+ * 这三层是"手感"的关键：**任何操作都必须在一帧内给出可见反馈**。
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+/** 只缩放真帧图层（占位块不参与：它是个容器，缩放会露边）。 */
+static void anim_pet_scale_cb(void *var, int32_t v)
+{
+    lv_image_set_scale((lv_obj_t *)var, (uint16_t)v);
+}
+
+static void pet_set_scale(uint16_t scale, uint32_t dur_ms)
+{
+    if (s_pet_img == NULL || lv_obj_has_flag(s_pet_img, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_pet_img);
+    lv_anim_set_values(&a, lv_image_get_scale(s_pet_img), scale);
+    lv_anim_set_duration(&a, dur_ms);
+    lv_anim_set_exec_cb(&a, anim_pet_scale_cb);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+}
+
+static void pet_hit_pressed_cb(lv_event_t *e)
 {
     (void)e;
+    pet_set_scale(240, 70);
+}
+
+static void pet_hit_released_cb(lv_event_t *e)
+{
+    (void)e;
+    pet_set_scale(256, 90);
+}
+
+static void pet_hit_clicked_cb(lv_event_t *e)
+{
+    (void)e;
+    /* 被戳一下的快速回弹 */
+    if (s_pet_img != NULL && !lv_obj_has_flag(s_pet_img, LV_OBJ_FLAG_HIDDEN)) {
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, s_pet_img);
+        lv_anim_set_values(&a, 256, 214);
+        lv_anim_set_duration(&a, 70);
+        lv_anim_set_playback_duration(&a, 120);
+        lv_anim_set_playback_delay(&a, 30);
+        lv_anim_set_exec_cb(&a, anim_pet_scale_cb);
+        lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+        lv_anim_start(&a);
+    }
     if (s_on_pet_tap != NULL) {
         s_on_pet_tap(s_user);
     }
@@ -131,9 +194,9 @@ static lv_obj_t *create_pet(lv_obj_t *parent)
     lv_obj_set_style_shadow_opa(pet, 90, 0);
     lv_obj_set_style_shadow_offset_y(pet, 8, 0);
     lv_obj_set_style_pad_all(pet, 0, 0);
-    lv_obj_add_flag(pet, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(pet, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(pet, pet_clicked_cb, LV_EVENT_CLICKED, NULL);
+    /* 点击统一交给舞台最上层的透明命中层（见 pet_hit_*_cb）：
+     * 占位块会被真帧替换并隐藏，不能让它成为唯一的可点对象。 */
+    lv_obj_remove_flag(pet, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
     /* 占位五官：两个圆点眼睛 + 一条嘴线。真美术进来后整块替换。 */
     static const int16_t eye_x[2] = {26, 54};
@@ -223,6 +286,21 @@ void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *use
     lv_obj_set_style_text_color(s_mood_label, lv_color_hex(UI_COLOR_INK_FAINT), 0);
     lv_obj_set_style_text_letter_space(s_mood_label, 2, 0);
     lv_label_set_text(s_mood_label, ui_mood_name(UI_MOOD_IDLE));
+
+    /* 触摸命中层：透明、可点，覆盖整个舞台。放在最后创建 → z 序最高，
+     * 但 dock 是之后创建的兄弟对象，仍然在它之上，不会抢按钮。 */
+    s_hit = lv_obj_create(s_stage);
+    lv_obj_remove_style_all(s_hit);
+    lv_obj_set_pos(s_hit, 0, 0);
+    lv_obj_set_size(s_hit, HAL_DISPLAY_WIDTH, UI_STAGE_H);
+    lv_obj_set_style_bg_opa(s_hit, 0, 0);
+    lv_obj_set_style_border_width(s_hit, 0, 0);
+    lv_obj_remove_flag(s_hit, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_hit, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_hit, pet_hit_pressed_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_hit, pet_hit_released_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(s_hit, pet_hit_released_cb, LV_EVENT_PRESS_LOST, NULL);
+    lv_obj_add_event_cb(s_hit, pet_hit_clicked_cb, LV_EVENT_CLICKED, NULL);
 
     ui_stage_set_mood(UI_MOOD_IDLE);
 }

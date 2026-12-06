@@ -22,6 +22,7 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hal/hal.h"
@@ -84,9 +85,54 @@ static void on_dock_item(int index, void *user) {
     ESP_LOGI(TAG, "[dock] 第 %d 项被点击 —— M2：映射到 cmd.op", index);
 }
 
+/* 从本地资源包里挑一个"点击回应"动画（名字前缀匹配），随机化避免每次一样。
+ * 挑不到就返回 NULL，此时只靠网络那条路。 */
+static const char *pick_local_click_anim(void)
+{
+    static const char prefix[] = "点击回应";
+    static char picked[32];
+    const size_t prefix_len = sizeof(prefix) - 1;
+
+    /* 先数一遍，再随机取第 k 个匹配项：避免在栈上攒名字（返回栈指针是 UB）。 */
+    uint32_t hits = 0;
+    for (int i = 0; i < (int)local_assets_count(); i++) {
+        const local_anim_t *a = local_assets_get(i);
+        if (a != NULL && strncmp(a->name, prefix, prefix_len) == 0) {
+            hits++;
+        }
+    }
+    if (hits == 0) {
+        return NULL;
+    }
+    uint32_t want = esp_random() % hits;
+    for (int i = 0; i < (int)local_assets_count(); i++) {
+        const local_anim_t *a = local_assets_get(i);
+        if (a != NULL && strncmp(a->name, prefix, prefix_len) == 0 && want-- == 0) {
+            strncpy(picked, a->name, sizeof(picked) - 1);
+            picked[sizeof(picked) - 1] = '\0';
+            return picked;
+        }
+    }
+    return NULL;
+}
+
+/**
+ * 摸头（点宠物）。
+ *
+ * 手感的核心是"**一帧内就要有反馈**"，所以这里分两路走：
+ *   1) 本地立刻播一个"点击回应"动画 —— 不等网络，手指抬起就能看到宠物动；
+ *   2) 同时给 bridge 发 `cmd:pet`，让 DSH/PC 端也同步做反应（真正权威的那个
+ *      回应随后会以 anim 指令回来，把本地这个覆盖掉）。
+ * 如果网络没连上，第 1 步照样生效 —— 断网时摸头也有反应，这是刻意的。
+ */
 static void on_pet_tap(void *user) {
     (void)user;
-    ESP_LOGI(TAG, "[pet] 点到宠物本体 —— M2：播点击回应动画 + 非矩形命中判定");
+    const char *name = pick_local_click_anim();
+    if (name != NULL && local_play_start(name, 0, false)) {
+        ESP_LOGI(TAG, "[pet] 摸头 → 本地立刻播 %s（不等网络）", name);
+    }
+    const bool queued = net_link_send_cmd("pet");
+    ESP_LOGI(TAG, "[pet] 摸头 → %s", queued ? "已排队通知 bridge（cmd:pet）" : "网络未连接，仅本地响应");
 }
 
 /*────────────────────────────────────────────────────────────────────────────
