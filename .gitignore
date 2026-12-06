@@ -95,3 +95,5 @@ esp32/firmware/managed_components/
 # 字库生成工具的依赖（lv_font_conv）
 esp32/tools/fontgen/node_modules/
 
+# 本地资源包（11 MB，由 bake/tools/pack-assets.mjs 生成，不入库）
+esp32/firmware/assets.pack

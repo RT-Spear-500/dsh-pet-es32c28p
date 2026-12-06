@@ -1,17 +1,24 @@
 # =============================================================================
-# 分区表：按 16MB Flash 规划
+# 分区表：按 16MB Flash 规划（N16R8）
 #
-# 为什么 assets 分区只有 4MB 而不是计划里说的 8MB：
-#   烘焙实测单帧约 11-15KB，15 个热动画约 40-50MB —— 远超任何内置分区。
-#   所以**热集放 TF 卡**，内置只放"无卡也能开机"的最小保底集（待机/点击/睡觉 3-5 个）。
-#   4MB 足够放下 ~300 帧的保底集 + 中文字库 + OTA 元数据余量。
-#   （v1 不做 OTA，但分区先留出位置，免得后期改分区表要重烧全部数据。）
+# 布局思路（M3.5 起）：
+#   - app 3 MB：当前固件 2.2 MB，留 ~35% 余量（后面还要加语音/灯效）。
+#   - assets 12 MB：**热点动画资源包**（裸分区，自定义格式，见 bake/tools/pack-assets.mjs）。
+#     实测 15 个热点动画 = 10.80 MiB（彩色 q70 + 半分辨率遮罩），12 MB 有富余。
+#     为什么不做 littlefs：资源只读、构建期生成，文件系统只会带来簇浪费和挂载代码；
+#     裸分区顺序读、偏移查表即可，PC 侧一个镜像 + esptool 一次写入。
+#   - storage 832 KB：留给以后"设备端缓存长尾动画/日志/设置"，现在空着。
+#   - coredump 64 KB：崩溃现场，比串口日志可靠（串口一断就没了）。
+#
+# 注意：partitions.csv 一改，**必须全片擦除后重烧**（分区偏移变了，旧数据会错位）：
+#   idf.py -p COM3 erase-flash flash
+#   然后 esp32/scripts/flash-assets.ps1 烧资源包
 # =============================================================================
 # Name,     Type, SubType, Offset,   Size,     Flags
 nvs,        data, nvs,     0x9000,   0x6000,
 otadata,    data, ota,     0xf000,   0x2000,
 phy_init,   data, phy,     0x11000,  0x1000,
-ota_0,      app,  ota_0,   0x20000,  0x400000,
-ota_1,      app,  ota_1,   0x420000, 0x400000,
-assets,     data, littlefs, 0x820000, 0x400000,
-storage,    data, littlefs, 0xC20000, 0x3E0000,
+ota_0,      app,  ota_0,   0x20000,  0x300000,
+assets,     data, 0x40,    0x320000, 0xC00000,
+storage,    data, littlefs, 0xF20000, 0xD0000,
+coredump,   data, coredump, 0xFF0000, 0x10000,
