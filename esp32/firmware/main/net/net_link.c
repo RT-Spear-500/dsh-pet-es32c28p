@@ -556,12 +556,28 @@ static void send_ping(void) {
     }
     cJSON_AddStringToObject(root, "t", "ping");
     cJSON_AddNumberToObject(root, "ts", (double)dsh_hal_ticks_ms());
-    ws_send_json(root);
+    const bool ok = ws_send_json(root);
     cJSON_Delete(root);
+    /* 心跳是"链路还活着"的唯一证据：把**发出去了没有**和**多久没收到下行**都打出来。
+     * bridge 记录"设备心跳超时"时，必须能在这条日志里找到同一时刻的对应记录。 */
+    ESP_LOGI(TAG, "ping：%s，距上次下行 %" PRId64 " ms", ok ? "已发" : "**发送失败**",
+             (esp_timer_get_time() - s_last_rx_us) / 1000);
 }
 
 /** 处理一条下行文本消息。未知 `t` 必须忽略（协议 §3 前向兼容）。 */
 static void handle_text(const char *json, int len) {
+    /* 诊断：把收到的下行消息类型打出来，用于对齐 bridge 的"设备心跳超时"
+     * （设备说一直在收 pong，桥说 15s 没消息 —— 必须有一方看错）。 */
+    {
+        cJSON *probe = cJSON_ParseWithLength(json, (size_t)len);
+        if (probe != NULL) {
+            const cJSON *tv = cJSON_GetObjectItemCaseSensitive(probe, "t");
+            if (cJSON_IsString(tv)) {
+                ESP_LOGI(TAG, "下行 %s（%d 字节）", tv->valuestring, len);
+            }
+            cJSON_Delete(probe);
+        }
+    }
     cJSON *root = cJSON_ParseWithLength(json, (size_t)len);
     if (root == NULL) {
         ESP_LOGW(TAG, "JSON 解析失败（%d 字节）", len);

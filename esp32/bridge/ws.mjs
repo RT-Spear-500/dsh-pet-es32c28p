@@ -614,6 +614,11 @@ export function createBridgeWsServer(opts) {
       return;
     }
     const t = typeof msg.t === 'string' ? msg.t : '';
+    /* 诊断：把"设备到底发来了什么"打出来。心跳超时排查时，这行与设备端
+     * `net: ping：已发` 必须一一对应；对不上就说明帧没到 bridge 或 ws 没派发。 */
+    if (t !== '' && t !== 'ack') {
+      log.info('收到设备消息', { session: session.id, t, bytes: Buffer.byteLength(raw) });
+    }
     if (!t) {
       session.fail('bad_json', '消息缺少 t 字段');
       return;

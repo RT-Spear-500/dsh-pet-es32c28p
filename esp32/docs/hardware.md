@@ -56,9 +56,9 @@
 | 3 | `IO3` | 扩展排针 P4 | 双向 | 空闲可用。[IO表] |
 | 4 | `I2S_MCK` | ES8311 `MCLK` | out | 主时钟。[原理图] |
 | 5 | `I2S_SCK` | ES8311 `SCLK` | out | 位时钟 BCLK。[原理图] |
-| 6 | `I2S_DO` | ES8311 `DSDIN` | **out** | 播放数据 I2S TX。[原理图][IO表] |
+| 6 | `I2S_DI` | ES8311 `ASDOUT` | **in** | 录音数据 I2S RX。⚠️ 见 §I2S 数据脚说明 |
 | 7 | `I2S_LRC` | ES8311 `LRCK` | out | 帧/左右声道时钟。[原理图] |
-| 8 | `I2S_DI` | ES8311 `ASDOUT` | **in** | 录音数据 I2S RX。[原理图][IO表] |
+| 8 | `I2S_DO` | ES8311 `DSDIN` | **out** | 播放数据 I2S TX。⚠️ 见 §I2S 数据脚说明 |
 | 9 | `BAT_ADC` | 电池分压 | in (ADC1_CH8) | 未装电池时无效。[原理图][IO表] |
 | 10 | `LCD_CS` | ILI9341 `CS` | out | 低有效。[IO表] |
 | 11 | `LCD_MOSI` | ILI9341 `SDA` | out | SPI 数据。[IO表] |
@@ -110,11 +110,25 @@
 ## 6. 音频子系统
 
 - **ES8311**（I2C 0x18，与触摸同总线）做 ADC+DAC；**SC8002B** 差分功放；**LMA2718B381-OA7** 模拟 MEMS 咪。
-- I2S 全双工：MCLK=4 / BCLK=5 / WS=7 / DOUT=6 / DIN=8。
+- I2S 全双工：MCLK=4 / BCLK=5 / WS=7 / **DOUT=8 / DIN=6**（2026-12-06 按厂商三个示例修正，
+  早期版本此处记成 DOUT=6/DIN=8，两者互换了；详见 §I2S 数据脚说明）。
 - 播放链：I2S TX → ES8311 DAC → `OUTP/OUTN` → SC8002B `+IN/-IN` → `SP+/SP-` → `JP3` → 喇叭。
 - 录音链：MEMS → ES8311 `MIC1P/MIC1N` → ADC → `ASDOUT` → I2S RX。
 - **`AUDIO_EN`(GPIO1) 低电平才供电**，初始化后必须先拉低再放音，否则静音且查不出原因。
 - 上电顺序建议：先配好 I2S 与 ES8311 → 最后拉低 `AUDIO_EN`（避免功放自激/爆音）。
+
+### I2S 数据脚说明（2026-12-06 修正）
+
+早期本文件把 `DSDIN`（播放）与 `ASDOUT`（录音）记反了。板子随附的 Arduino 示例
+`Example_16_music`、`Example_17_echo`、`Example_30_ai_chat` **三个都一致**：
+
+| 信号 | 厂商示例 | 早期文档（错） |
+|---|---|---|
+| ESP32 I2S `dout`（→ ES8311 DSDIN，播放） | **GPIO8** | GPIO6 |
+| ESP32 I2S `din`（← ES8311 ASDOUT，录音） | **GPIO6** | GPIO8 |
+
+固件里 `audio/audio_out.c` 的 `AUDIO_I2S_DOUT_GPIO` 已按厂商示例取 8；
+若实测无声，改成 6 再验证（改一行重烧 40 秒）。
 
 ## 7. 其它外设
 
@@ -157,9 +171,9 @@
 
 #define BSP_I2S_MCK        4
 #define BSP_I2S_BCLK       5
-#define BSP_I2S_DOUT       6
+#define BSP_I2S_DOUT       8       /* 厂商示例（music/echo/ai_chat）一致：DOUT=8 */
 #define BSP_I2S_LRCK       7
-#define BSP_I2S_DIN        8
+#define BSP_I2S_DIN        6       /* 对应 ES8311 ASDOUT（录音时用） */
 #define BSP_AUDIO_EN       1   // 低有效
 
 #define BSP_LED_WS2812    42
