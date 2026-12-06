@@ -158,3 +158,9 @@ void dsh_hal_log(dsh_hal_log_level_t level, const char *tag, const char *fmt, ..
     fputc('\n', stderr);
     fflush(stderr);
 }
+
+/* 模拟器不出声（M4 音效只在真机上验证）。保留空实现让共享 UI 代码能照常链接。 */
+void dsh_hal_audio_play(dsh_hal_sound_t which)
+{
+    (void)which;
+}

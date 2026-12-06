@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "吃汤圆",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 208,
+    "y": 60,
+    "w": 228,
+    "h": 274
+  },
+  "width": 140,
+  "height": 168,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2362719
+}

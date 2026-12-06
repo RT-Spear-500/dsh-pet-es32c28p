@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "踢毽子",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 190,
+    "y": 26,
+    "w": 262,
+    "h": 310
+  },
+  "width": 110,
+  "height": 130,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1419175
+}

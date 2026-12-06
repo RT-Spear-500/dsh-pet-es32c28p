@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "深度思考碎碎念",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 92,
+    "y": 50,
+    "w": 462,
+    "h": 288
+  },
+  "width": 140,
+  "height": 87,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1167720
+}

@@ -14,6 +14,8 @@
 
 #include "esp_err.h"
 
+#include "assets/local_assets.h"
+
 #define LOCAL_PLAY_TASK_STACK 6144
 #define LOCAL_PLAY_TASK_PRIO 5
 #define LOCAL_PLAY_TASK_CORE 0 /**< 与网络/解码同核，LVGL 独占另一核 */
@@ -36,6 +38,9 @@ bool local_play_start(const char *name, uint8_t fps, bool loop);
 
 /** 停止播放（保留画面在最后一帧）。 */
 void local_play_stop(void);
+
+/** 当前正在播放的本地动画（没在播/已结束返回 NULL）。UI 用它取锚点。 */
+const local_anim_t *local_play_current_anim(void);
 
 /** 是否正在本地播放。 */
 bool local_play_active(void);

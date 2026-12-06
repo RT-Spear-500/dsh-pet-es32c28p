@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "吃糖葫芦",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 200,
+    "y": 58,
+    "w": 252,
+    "h": 276
+  },
+  "width": 140,
+  "height": 153,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2139051
+}

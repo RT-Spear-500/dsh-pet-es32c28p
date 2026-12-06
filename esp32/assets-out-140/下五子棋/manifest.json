@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "下五子棋",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 200,
+    "y": 48,
+    "w": 246,
+    "h": 300
+  },
+  "width": 140,
+  "height": 171,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2207675
+}

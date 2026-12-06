@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "侧身急躁跑",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 30,
+    "y": 50,
+    "w": 436,
+    "h": 286
+  },
+  "width": 140,
+  "height": 92,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1162460
+}

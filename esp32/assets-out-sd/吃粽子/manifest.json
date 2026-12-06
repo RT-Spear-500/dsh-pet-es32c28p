@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "吃粽子",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 206,
+    "y": 60,
+    "w": 234,
+    "h": 276
+  },
+  "width": 98,
+  "height": 116,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1427148
+}

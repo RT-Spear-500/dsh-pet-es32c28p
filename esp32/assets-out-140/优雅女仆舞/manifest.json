@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "优雅女仆舞",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 200,
+    "y": 50,
+    "w": 268,
+    "h": 290
+  },
+  "width": 140,
+  "height": 151,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1902446
+}

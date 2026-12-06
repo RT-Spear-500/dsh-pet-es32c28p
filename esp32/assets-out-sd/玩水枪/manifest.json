@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "玩水枪",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 28,
+    "y": 60,
+    "w": 570,
+    "h": 300
+  },
+  "width": 240,
+  "height": 126,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1632590
+}

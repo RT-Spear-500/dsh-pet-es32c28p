@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "待机呼吸休闲",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 192,
+    "y": 56,
+    "w": 248,
+    "h": 278
+  },
+  "width": 140,
+  "height": 157,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2132492
+}

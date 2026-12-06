@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "吃长寿面",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 124,
+    "y": 56,
+    "w": 318,
+    "h": 276
+  },
+  "width": 140,
+  "height": 122,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1574015
+}

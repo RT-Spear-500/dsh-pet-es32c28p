@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "原地左转奔跑",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 118,
+    "y": 54,
+    "w": 352,
+    "h": 284
+  },
+  "width": 148,
+  "height": 120,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1418178
+}

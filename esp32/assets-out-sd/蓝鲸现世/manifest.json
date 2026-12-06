@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "蓝鲸现世",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 126,
+    "y": 34,
+    "w": 360,
+    "h": 300
+  },
+  "width": 152,
+  "height": 126,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1549325
+}

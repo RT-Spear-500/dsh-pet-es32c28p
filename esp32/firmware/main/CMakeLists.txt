@@ -14,6 +14,7 @@ idf_component_register(
         "frame/frame_decode.c"
         "net/net_link.c"
         "storage/sd_card.c"
+    "audio/audio_out.c"
         # ── 共享 UI（与 esp32/pc-sim 编译同一份源码）──────────────────────────
         "../../shared/ui/ui_app.c"
         "../../shared/ui/ui_bar.c"
@@ -31,11 +32,12 @@ idf_component_register(
         # 共享层是 `#include "ui/ui_app.h"` / `#include "hal/hal.h"` 的写法，
         # 所以 include 根是 esp32/shared，而不是 esp32/shared/ui。
         "../../shared"
-    REQUIRES
+    REQUIRES esp_codec_dev
         esp_lcd
         esp_driver_spi
         esp_driver_gpio
         esp_driver_i2c
+        esp_driver_i2s
         esp_timer
         esp_wifi
         esp_netif

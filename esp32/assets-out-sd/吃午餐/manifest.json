@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "吃午餐",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 202,
+    "y": 58,
+    "w": 232,
+    "h": 278
+  },
+  "width": 98,
+  "height": 116,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1425373
+}

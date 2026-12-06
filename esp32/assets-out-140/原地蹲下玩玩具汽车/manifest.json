@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "原地蹲下玩玩具汽车",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 70,
+    "y": 50,
+    "w": 480,
+    "h": 298
+  },
+  "width": 140,
+  "height": 87,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 858800
+}

@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "吃白饭",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 198,
+    "y": 58,
+    "w": 240,
+    "h": 282
+  },
+  "width": 100,
+  "height": 118,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1405092
+}

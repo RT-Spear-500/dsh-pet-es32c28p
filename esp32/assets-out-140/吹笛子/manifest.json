@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "吹笛子",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 70,
+    "y": 20,
+    "w": 478,
+    "h": 318
+  },
+  "width": 140,
+  "height": 93,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1116301
+}

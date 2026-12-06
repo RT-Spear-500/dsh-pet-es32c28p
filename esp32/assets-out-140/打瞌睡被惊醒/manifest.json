@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "打瞌睡被惊醒",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 196,
+    "y": 18,
+    "w": 254,
+    "h": 316
+  },
+  "width": 140,
+  "height": 174,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2075903
+}

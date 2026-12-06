@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "舞狮头",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 198,
+    "y": 30,
+    "w": 248,
+    "h": 306
+  },
+  "width": 140,
+  "height": 173,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2289513
+}

@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "玩游戏气急败坏",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 164,
+    "y": 54,
+    "w": 288,
+    "h": 292
+  },
+  "width": 140,
+  "height": 142,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1935499
+}

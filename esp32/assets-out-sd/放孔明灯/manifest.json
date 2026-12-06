@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "放孔明灯",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 158,
+    "y": 0,
+    "w": 282,
+    "h": 354
+  },
+  "width": 118,
+  "height": 148,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1592586
+}

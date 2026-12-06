@@ -387,12 +387,20 @@ void ui_set_status_ring(int32_t permille)
     ui_stage_set_ring(permille);
 }
 
+void ui_set_pet_frame_ex(const lv_image_dsc_t *dsc, int16_t anchor_x, int16_t anchor_y)
+{
+    if (!s_inited) {
+        return;
+    }
+    ui_stage_set_pet_frame(dsc, anchor_x, anchor_y);
+}
+
 void ui_set_pet_frame(const lv_image_dsc_t *dsc)
 {
     if (!s_inited) {
         return;
     }
-    ui_stage_set_pet_frame(dsc);
+    ui_stage_set_pet_frame(dsc, INT16_MIN, INT16_MIN);
 }
 
 void ui_dock_open(void)

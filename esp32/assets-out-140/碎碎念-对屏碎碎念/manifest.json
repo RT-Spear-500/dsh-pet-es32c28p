@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "碎碎念-对屏碎碎念",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 210,
+    "y": 58,
+    "w": 222,
+    "h": 276
+  },
+  "width": 140,
+  "height": 174,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2495434
+}

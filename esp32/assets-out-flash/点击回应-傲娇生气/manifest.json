@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "点击回应-傲娇生气",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 200,
+    "y": 58,
+    "w": 232,
+    "h": 278
+  },
+  "width": 92,
+  "height": 112,
+  "k": 0.4,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1188162
+}

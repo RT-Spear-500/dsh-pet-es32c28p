@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "荡秋千",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 186,
+    "y": 14,
+    "w": 294,
+    "h": 320
+  },
+  "width": 140,
+  "height": 152,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1826313
+}

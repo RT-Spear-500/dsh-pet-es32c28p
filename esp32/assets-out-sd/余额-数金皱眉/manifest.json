@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "余额-数金皱眉",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 206,
+    "y": 58,
+    "w": 246,
+    "h": 276
+  },
+  "width": 104,
+  "height": 116,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1422906
+}

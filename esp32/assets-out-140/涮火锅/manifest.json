@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "涮火锅",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 198,
+    "y": 58,
+    "w": 242,
+    "h": 296
+  },
+  "width": 140,
+  "height": 171,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2290343
+}

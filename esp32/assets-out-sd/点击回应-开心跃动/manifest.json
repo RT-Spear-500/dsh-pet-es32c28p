@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "点击回应-开心跃动",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 180,
+    "y": 14,
+    "w": 282,
+    "h": 324
+  },
+  "width": 118,
+  "height": 136,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1551332
+}

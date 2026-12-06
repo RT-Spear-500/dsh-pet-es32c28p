@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "被鼠标拖拽悬空反馈",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 198,
+    "y": 22,
+    "w": 256,
+    "h": 312
+  },
+  "width": 140,
+  "height": 171,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2181204
+}

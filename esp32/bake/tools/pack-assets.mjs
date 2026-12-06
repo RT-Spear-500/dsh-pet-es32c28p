@@ -71,7 +71,7 @@ const HEADER_BYTES = 32;
 const ANIM_ENTRY_BYTES = 80;
 const FRAME_ENTRY_BYTES = 16;
 const MAGIC = 0x4b505344; // 'DSPK'
-const VERSION = 2; /* v2：name 32→48 字节（最长动画名 33 字节），最多 256 个动画 */
+const VERSION = 3; /* v3：+ 每动画锚点（源坐标 → 画布像素），修「角色忽大忽小/随机偏移」 */
 
 const NAME_BYTES = 48;
 const FLAG_LOOP = 1 << 0;
@@ -183,6 +183,21 @@ for (const dir of animDirs) {
       `遮罩 ${(mask.sizes.reduce((a, b) => a + b, 0) / 1024).toFixed(0).padStart(4)} KB ` +
       `(${ms.width}x${ms.height}) = ${totalKB.toFixed(0)} KB`,
   );
+  /* 锚点换算：源画布上的参考点（水平中心、底边）落到本动画画布里的像素位置。
+   * 所有动画共用同一源坐标系，所以按"源坐标 × 统一缩放系数"摆放就能保证
+   * 角色在屏幕上位置一致 —— 这正是修"播放动画时角色随机偏移/缩小"的关键。
+   *   k 从 manifest.k 取（统一缩放模式）；老产物没有 k 时按 width/crop.w 反推。 */
+  const k = Number(manifest.k) > 0 ? Number(manifest.k) : manifest.width / manifest.crop.w;
+  const srcW = Number(manifest.srcW) || 640;
+  const srcH = Number(manifest.srcH) || 360;
+  const refX = srcW / 2;
+  const refY = srcH;
+  const anchorX = Math.round((refX - manifest.crop.x) * k);
+  const anchorY = Math.round((refY - manifest.crop.y) * k);
+  if (Math.abs(anchorX) > 32000 || Math.abs(anchorY) > 32000) {
+    throw new Error(`${tag} 锚点超出 i16：${anchorX},${anchorY}`);
+  }
+
   packed.push({
     name: tag,
     manifest,
@@ -192,6 +207,8 @@ for (const dir of animDirs) {
     maskSizes: mask.sizes,
     maskW: ms.width,
     maskH: ms.height,
+    anchorX,
+    anchorY,
   });
 }
 
@@ -257,6 +274,9 @@ for (const a of animations) {
   buf.writeUInt16LE(a.maskH, entryOff + 58);
   buf.writeUInt32LE(a.frameTableOff, entryOff + 60);
   buf.writeUInt32LE(a.dataBytes, entryOff + 64);
+    /* v3 锚点：源参考点（水平中心/底边）在本动画画布中的像素位置（i16） */
+    buf.writeInt16LE(a.anchorX, entryOff + 68);
+    buf.writeInt16LE(a.anchorY, entryOff + 70);
   entryOff += ANIM_ENTRY_BYTES;
 }
 

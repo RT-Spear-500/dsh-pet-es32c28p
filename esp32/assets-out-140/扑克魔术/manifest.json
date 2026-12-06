@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "扑克魔术",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 176,
+    "y": 60,
+    "w": 264,
+    "h": 274
+  },
+  "width": 140,
+  "height": 145,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2008934
+}

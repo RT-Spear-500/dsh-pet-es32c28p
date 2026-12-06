@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "拆礼物",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 154,
+    "y": 42,
+    "w": 318,
+    "h": 300
+  },
+  "width": 134,
+  "height": 126,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1465712
+}

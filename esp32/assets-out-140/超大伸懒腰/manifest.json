@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "超大伸懒腰",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 208,
+    "y": 54,
+    "w": 226,
+    "h": 280
+  },
+  "width": 140,
+  "height": 173,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2457024
+}

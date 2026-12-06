@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "吃饭·碗饭",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 198,
+    "y": 62,
+    "w": 236,
+    "h": 272
+  },
+  "width": 140,
+  "height": 161,
+  "frames": 123,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1126276
+}

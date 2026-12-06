@@ -28,6 +28,8 @@ typedef struct {
     uint16_t height;    /**< 彩色平面高 */
     uint16_t mask_w;    /**< 遮罩存储尺寸（通常是宽高的一半） */
     uint16_t mask_h;    /**< 遮罩存储高 */
+    int16_t anchor_x;   /**< 源参考点（水平中心）在本画布中的 x（v3 锚点） */
+    int16_t anchor_y;   /**< 源参考点（底边）在本画布中的 y（v3 锚点） */
 } local_anim_t;
 
 /**

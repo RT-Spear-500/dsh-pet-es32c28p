@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "放烟花",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 18,
+    "y": 0,
+    "w": 604,
+    "h": 360
+  },
+  "width": 140,
+  "height": 83,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1160130
+}

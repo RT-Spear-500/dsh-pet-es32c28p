@@ -29,6 +29,7 @@
 #include "hal/hal_esp32.h"
 #include "assets/local_assets.h"
 #include "storage/sd_card.h"
+#include "audio/audio_out.h"
 #include "assets/local_play.h"
 #include "frame/frame_decode.h"
 #include "net/net_link.h"
@@ -159,7 +160,14 @@ static void lvgl_task(void *arg) {
              * 所以不能拿栈上的临时结构去喂它。 */
             const lv_image_dsc_t *dsc = frame_decode_take();
             if (dsc != NULL) {
-                ui_set_pet_frame(dsc);
+                /* 本地动画用**锚点**摆放（角色位置恒定）；推流帧走旧的中心/贴底逻辑。
+                 * 尺寸对不上说明这一帧不是这个本地动画画的，别套锚点。 */
+                const local_anim_t *playing = local_play_current_anim();
+                if (playing != NULL && dsc->header.w == playing->width && dsc->header.h == playing->height) {
+                    ui_set_pet_frame_ex(dsc, playing->anchor_x, playing->anchor_y);
+                } else {
+                    ui_set_pet_frame(dsc);
+                }
             }
         }
 
@@ -317,6 +325,13 @@ void app_main(void) {
         }
     } else if (assets_err == ESP_ERR_NOT_FOUND || assets_err == ESP_ERR_INVALID_STATE) {
         ESP_LOGW(TAG, "没有本地资源包：热点动画走推流（烧 assets.pack 可显著省带宽）");
+    }
+
+    /* 音频：ES8311 + I2S 喇叭，触摸反馈的小黄鸭音效。
+     * 放在网络之前是因为它只依赖 I2C0/GPIO，初始化 ~50 ms；失败也不影响其他模块。 */
+    const esp_err_t audio_err = audio_out_init();
+    if (audio_err != ESP_OK) {
+        ESP_LOGW(TAG, "音频不可用：%s（触摸将只有画面反馈）", esp_err_to_name(audio_err));
     }
 
     const esp_err_t net_err = net_link_start();

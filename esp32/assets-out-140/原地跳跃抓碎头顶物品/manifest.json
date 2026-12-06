@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "原地跳跃抓碎头顶物品",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 110,
+    "y": 0,
+    "w": 420,
+    "h": 338
+  },
+  "width": 140,
+  "height": 113,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1180102
+}

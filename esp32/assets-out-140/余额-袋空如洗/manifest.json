@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "余额-袋空如洗",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 70,
+    "y": 36,
+    "w": 504,
+    "h": 324
+  },
+  "width": 140,
+  "height": 90,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 908970
+}

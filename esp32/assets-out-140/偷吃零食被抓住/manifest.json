@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "偷吃零食被抓住",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 206,
+    "y": 26,
+    "w": 236,
+    "h": 308
+  },
+  "width": 140,
+  "height": 183,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2403538
+}

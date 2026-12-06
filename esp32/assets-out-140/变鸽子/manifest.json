@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "变鸽子",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 116,
+    "y": 16,
+    "w": 412,
+    "h": 318
+  },
+  "width": 140,
+  "height": 108,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1117524
+}

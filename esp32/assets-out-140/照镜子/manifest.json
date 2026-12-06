@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "照镜子",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 194,
+    "y": 50,
+    "w": 270,
+    "h": 284
+  },
+  "width": 140,
+  "height": 147,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1956637
+}

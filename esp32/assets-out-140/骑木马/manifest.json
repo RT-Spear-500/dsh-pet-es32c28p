@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "骑木马",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 150,
+    "y": 12,
+    "w": 348,
+    "h": 348
+  },
+  "width": 140,
+  "height": 140,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1704513
+}

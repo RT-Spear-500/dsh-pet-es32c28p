@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "摇扇纳凉",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 150,
+    "y": 50,
+    "w": 324,
+    "h": 286
+  },
+  "width": 140,
+  "height": 124,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1550543
+}

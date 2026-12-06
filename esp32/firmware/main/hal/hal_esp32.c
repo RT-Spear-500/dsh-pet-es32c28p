@@ -15,6 +15,8 @@
 
 #include "hal/hal.h"
 
+#include "audio/audio_out.h"
+
 #include <stdarg.h>
 #include <string.h>
 
@@ -318,4 +320,11 @@ void dsh_hal_log(dsh_hal_log_level_t level, const char *tag, const char *fmt, ..
     va_start(args, fmt);
     esp_log_writev(esp_level, tag != NULL ? tag : "ui", fmt, args);
     va_end(args);
+}
+
+/* ── 音频反馈 ─────────────────────────────────────────────────────────────
+ * UI 的按下/松手反馈音：转给 audio_out（ES8311 + I2S）。**异步**，不阻塞 LVGL。 */
+void dsh_hal_audio_play(dsh_hal_sound_t which)
+{
+    audio_out_play(which == DSH_HAL_SOUND_RELEASE ? AUDIO_SND_RELEASE : AUDIO_SND_PRESS);
 }

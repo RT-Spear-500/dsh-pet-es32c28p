@@ -84,6 +84,19 @@ void ui_set_status_ring(int32_t permille);
  */
 void ui_set_pet_frame(const lv_image_dsc_t *dsc);
 
+/**
+ * 带锚点的换帧（本地播放动画用）。
+ *
+ * @param anchor_x 源参考点（水平中心）在本帧画布中的 x；传 INT16_MIN 表示"没有锚点"，
+ *                 退化为按画布居中 + 底部贴阴影摆放（推流帧走这条路径）。
+ * @param anchor_y 源参考点（底边）在本帧画布中的 y
+ *
+ * 为什么需要锚点：不同动画的裁切框大小/位置不同，若一律"画布居中"摆放，
+ * 宽特效动画会让角色看起来忽大忽小、忽左忽右。锚点把源坐标系固定住，
+ * 所有动画的角色就都站在同一个位置。
+ */
+void ui_set_pet_frame_ex(const lv_image_dsc_t *dsc, int16_t anchor_x, int16_t anchor_y);
+
 /** 打开 Dock 菜单（等同底盘菜单按钮 / 底部上滑）。 */
 void ui_dock_open(void);
 

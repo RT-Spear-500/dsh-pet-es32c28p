@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "堆雪人",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 194,
+    "y": 60,
+    "w": 296,
+    "h": 286
+  },
+  "width": 140,
+  "height": 135,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1658849
+}

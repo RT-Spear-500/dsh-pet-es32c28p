@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "余额-分文不剩",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 74,
+    "y": 38,
+    "w": 474,
+    "h": 322
+  },
+  "width": 200,
+  "height": 136,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1593338
+}

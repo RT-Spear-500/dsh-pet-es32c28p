@@ -25,7 +25,7 @@
 static const char *TAG = "assets";
 
 #define PACK_MAGIC 0x4b505344u /* 'DSPK' 小端 */
-#define PACK_VERSION 2         /* v2：动画名 32→48 字节，最多 256 个动画 */
+#define PACK_VERSION 3         /* v3：+ 每动画锚点（修角色忽大忽小/随机偏移） */
 #define PACK_HEADER_BYTES 32
 #define PACK_ANIM_ENTRY_BYTES 80
 #define PACK_FRAME_ENTRY_BYTES 16
@@ -67,6 +67,8 @@ static frame_entry_t *s_frame_table;
 static uint16_t s_frame_table_frames;
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+static uint16_t rd16u(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
 static uint32_t rd32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -145,6 +147,8 @@ static esp_err_t load_pack(void)
         a->meta.mask_w = rd16(e + 56);
         a->meta.mask_h = rd16(e + 58);
         a->frame_table_off = rd32(e + 60);
+        a->meta.anchor_x = (int16_t)rd16u(e + 68);
+        a->meta.anchor_y = (int16_t)rd16u(e + 70);
         if (a->meta.frames == 0 || a->meta.width == 0 || a->meta.height == 0) {
             ESP_LOGW(TAG, "跳过异常动画条目：%s", a->meta.name);
             continue;

@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "余额-钱袋如常",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 70,
+    "y": 38,
+    "w": 480,
+    "h": 322
+  },
+  "width": 140,
+  "height": 94,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 941143
+}

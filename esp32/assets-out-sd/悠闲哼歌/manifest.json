@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "悠闲哼歌",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 140,
+    "y": 2,
+    "w": 352,
+    "h": 332
+  },
+  "width": 148,
+  "height": 140,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1621196
+}

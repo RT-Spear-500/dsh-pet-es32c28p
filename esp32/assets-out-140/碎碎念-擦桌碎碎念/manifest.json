@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "碎碎念-擦桌碎碎念",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 198,
+    "y": 60,
+    "w": 240,
+    "h": 274
+  },
+  "width": 140,
+  "height": 160,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2235677
+}

@@ -264,6 +264,14 @@ void local_play_stop(void)
 
 bool local_play_active(void) { return s_active; }
 
+const local_anim_t *local_play_current_anim(void)
+{
+    if (!s_active) {
+        return NULL;
+    }
+    return local_assets_find(s_current);
+}
+
 const char *local_play_current(void) { return s_current; }
 
 void local_play_get_stats(uint32_t *played, uint32_t *errors, uint32_t *avg_ms)

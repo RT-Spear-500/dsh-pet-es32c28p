@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "被吓一跳",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 202,
+    "y": 28,
+    "w": 236,
+    "h": 306
+  },
+  "width": 140,
+  "height": 182,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 2377971
+}

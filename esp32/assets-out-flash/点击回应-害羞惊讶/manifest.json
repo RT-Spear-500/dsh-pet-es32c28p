@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "点击回应-害羞惊讶",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 110,
+    "y": 60,
+    "w": 330,
+    "h": 276
+  },
+  "width": 132,
+  "height": 110,
+  "k": 0.4,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1353307
+}

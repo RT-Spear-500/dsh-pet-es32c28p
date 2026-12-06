@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "中秋赏月吃月饼",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 194,
+    "y": 46,
+    "w": 394,
+    "h": 288
+  },
+  "width": 166,
+  "height": 120,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1652033
+}

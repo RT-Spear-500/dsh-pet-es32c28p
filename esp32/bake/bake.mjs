@@ -577,7 +577,21 @@ async function bakeOne(ctx, name, order, total) {
   }
   const crop = computeCrop(probe.srcW, probe.srcH, bbox);
   if (crop.fallback) warn(`${tag} ⚠   ${name}: alpha 全透明，退化为整帧裁切`);
-  const outH = computeOutHeight(crop.w, crop.h, ctx.width);
+  /* 输出尺寸有两种模式：
+   *   - 固定宽（ctx.width）：旧行为，所有动画都缩放到同一宽度。**问题很大**：源裁切宽
+   *     222~632，宽动画（放烟花/蝴蝶环绕）里的角色会被压到 0.22 倍，看起来"忽大忽小"。
+   *   - 统一系数（ctx.k）：所有动画乘同一个比例，角色大小/位置在源坐标系里保持一致，
+   *     画布宽高随内容变化（宽特效画布更宽，但角色不变形）。这是修"随机缩小"的关键。
+   */
+  let outW;
+  let outH;
+  if (ctx.k > 0) {
+    outW = Math.max(2, Math.round((crop.w * ctx.k) / 2) * 2);
+    outH = Math.max(2, Math.round((crop.h * ctx.k) / 2) * 2);
+  } else {
+    outW = ctx.width;
+    outH = computeOutHeight(crop.w, crop.h, outW);
+  }
 
   // ---- 3) 第二趟：彩色 JPEG + alpha raw ----
   tMark = performance.now();
@@ -586,14 +600,14 @@ async function bakeOne(ctx, name, order, total) {
     srcFile,
     name,
     crop,
-    ctx.width,
+    outW,
     outH,
     fpsFilter,
     colorMatrixFilter(probe.colorSpace),
   );
   t.encode = performance.now() - tMark;
 
-  const frameBytes = ctx.width * outH;
+  const frameBytes = outW * outH;
   if (rawMask.length === 0 || rawMask.length % frameBytes !== 0) {
     throw new Error(`alpha raw 长度 ${rawMask.length} 不是整帧（${frameBytes} 字节/帧）`);
   }
@@ -620,7 +634,7 @@ async function bakeOne(ctx, name, order, total) {
   for (let i = 0; i < frames; i++) {
     const jpeg = encodeGrayJpeg(
       rawMask.subarray(i * frameBytes, (i + 1) * frameBytes),
-      ctx.width,
+      outW,
       outH,
       MASK_QUALITY,
     );
@@ -639,8 +653,9 @@ async function bakeOne(ctx, name, order, total) {
     srcW: probe.srcW,
     srcH: probe.srcH,
     crop: { x: crop.x, y: crop.y, w: crop.w, h: crop.h },
-    width: ctx.width,
+    width: outW,
     height: outH,
+    k: ctx.k,
     frames,
     fps: fpsOut,
     colorEnc: { codec: 'jpeg', quality: COLOR_QUALITY },
@@ -653,7 +668,7 @@ async function bakeOne(ctx, name, order, total) {
 
   const ms = performance.now() - startedAt;
   log(
-    `${tag} ✔   ${name}  ${frames}帧 ${ctx.width}x${outH} ` +
+    `${tag} ✔   ${name}  ${frames}帧 ${outW}x${outH} ` +
       `crop(${crop.x},${crop.y},${crop.w},${crop.h}) ${fmtBytes(bytes)} ` +
       `用时 ${fmtSec(ms)}（探测${fmtSec(t.probe)} bbox${fmtSec(t.bbox)} 彩编${fmtSec(t.encode)} 遮编${fmtSec(t.mask)}）`,
   );
@@ -664,7 +679,7 @@ async function bakeOne(ctx, name, order, total) {
     bytes,
     colorBytes,
     maskBytes,
-    width: ctx.width,
+    width: outW,
     height: outH,
     crop,
     ms,
@@ -728,6 +743,7 @@ const USAGE = `ESP32 宠物动画烘焙管线（WebM/VP9-alpha → 彩色 JPEG +
   --only <动画名>      只烘焙指定动画，可重复（如 --only A --only B）；给出时忽略 --preset
   --out <目录>         输出目录（默认 esp32/assets-out，相对路径按仓库根解析）
   --width <像素>       输出宽（默认 200，按裁切框等比算高）
+    --k <系数>           统一缩放系数（如 0.46）：所有动画乘同一比例，角色大小/位置一致，**推荐**
   --fps <数字>         输出帧率（默认沿用源 24fps；降到 12 可省约一半体积）
   --jobs <并发>        同时处理几条动画（默认 4）
   --force              忽略已有 manifest，强制重烤
@@ -762,6 +778,7 @@ function parseArgs(argv) {
     only: [],
     out: DEFAULT_OUT_DIR,
     width: DEFAULT_WIDTH,
+    k: 0, /* >0 时按统一比例缩放（角色大小一致），忽略 width */
     fps: 0,
     jobs: 4,
     force: false,
@@ -771,7 +788,7 @@ function parseArgs(argv) {
     help: false,
   };
 
-  const takesValue = new Set(['preset', 'only', 'out', 'width', 'fps', 'jobs', 'src', 'ffmpeg', 'ffprobe']);
+  const takesValue = new Set(['preset', 'only', 'out', 'width', 'k', 'fps', 'jobs', 'src', 'ffmpeg', 'ffprobe']);
 
   for (let i = 0; i < argv.length; i++) {
     const raw = argv[i];
@@ -820,10 +837,16 @@ function parseArgs(argv) {
       case 'ffprobe':
         opts.ffprobe = value;
         break;
+      case 'k': {
+        /* 统一缩放系数：0.2~1.0 合理。给 0 表示回到固定宽模式。 */
+        const n = Number(value);
+        if (!Number.isFinite(n) || n < 0 || n > 2) return { error: `--k 需要 0~2 的数字，收到：${value}` };
+        opts.k = n;
+        break;
+      }
       case 'width': {
         const n = Number(value);
-        if (!Number.isInteger(n) || n < 16 || n > 1024) return { error: `--width 需要 16~1024 的整数，收到：${value}` };
-        opts.width = n;
+        if (!Number.isInteger(n) || n < 16 || n > 1024) return { error: `--width 需要 16~1024 的整数，收到：${value}` };        opts.width = n;
         break;
       }
       case 'fps': {
@@ -961,6 +984,7 @@ async function main() {
     srcDir,
     outDir,
     width: opts.width,
+      k: opts.k,
     fps: opts.fps,
     jobs: opts.jobs,
     force: opts.force,

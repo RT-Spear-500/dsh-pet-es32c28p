@@ -28,6 +28,12 @@
 #define SHADOW_H 10
 #define SHADOW_X ((HAL_DISPLAY_WIDTH - SHADOW_W) / 2) /* 94 */
 #define SHADOW_Y 126
+
+/* **锚点地面**：源画布参考点（水平中心 / 底边）在屏幕上钉住的位置。
+ * 所有本地动画的精灵都按这个点摆放 → 角色位置恒定，不再"随机偏移"。
+ * 偏移 +17 是让角色脚底落在阴影带上（源画布底边比脚底低约 26px×k）。 */
+#define PET_GROUND_X (HAL_DISPLAY_WIDTH / 2)
+#define PET_GROUND_Y (SHADOW_Y + 17)
 #define MOOD_DOT_X 12
 #define MOOD_DOT_Y 10
 #define MOOD_DOT_SIZE 7
@@ -40,6 +46,7 @@ static lv_obj_t *s_ring;
 static lv_obj_t *s_pet;      /**< 占位块（真帧到达后隐藏） */
 static lv_obj_t *s_pet_img; /**< 真帧图层（lv_image） */
 static lv_obj_t *s_hit;     /**< 舞台触摸命中层（透明，仅收事件） */
+static bool s_scale_busy;   /**< 触摸缩放动画进行中（防止换帧兜底打架） */
 static lv_obj_t *s_mood_dot;
 static lv_obj_t *s_mood_label;
 static void (*s_on_pet_tap)(void *user);
@@ -102,6 +109,16 @@ static void anim_pet_scale_cb(void *var, int32_t v)
     lv_image_set_scale((lv_obj_t *)var, (uint16_t)v);
 }
 
+/** 缩放动画收尾：标记空闲，并按最终值兜底（释放后一定是 256）。 */
+static void scale_anim_ready_cb(lv_anim_t *a)
+{
+    (void)a;
+    s_scale_busy = false;
+    if (s_pet_img != NULL) {
+        lv_image_set_scale(s_pet_img, 256);
+    }
+}
+
 static void pet_set_scale(uint16_t scale, uint32_t dur_ms)
 {
     if (s_pet_img == NULL || lv_obj_has_flag(s_pet_img, LV_OBJ_FLAG_HIDDEN)) {
@@ -114,17 +131,26 @@ static void pet_set_scale(uint16_t scale, uint32_t dur_ms)
     lv_anim_set_duration(&a, dur_ms);
     lv_anim_set_exec_cb(&a, anim_pet_scale_cb);
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_set_user_data(&a, NULL);
+    s_scale_busy = true;
+    lv_anim_set_ready_cb(&a, scale_anim_ready_cb);
     lv_anim_start(&a);
 }
 
 static void pet_hit_pressed_cb(lv_event_t *e)
 {
     (void)e;
+    /* 按下立刻"嘎"一声 —— 触摸反馈的第一层是听觉，越早越好（不等 LVGL 重绘）。 */
+    dsh_hal_audio_play(DSH_HAL_SOUND_PRESS);
+    (void)e;
     pet_set_scale(240, 70);
 }
 
 static void pet_hit_released_cb(lv_event_t *e)
 {
+    (void)e;
+    /* 松手给"收尾"音：按下/松手两个听觉事件分开，手感比单声"啪"更实。 */
+    dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE);
     (void)e;
     pet_set_scale(256, 90);
 }
@@ -143,6 +169,8 @@ static void pet_hit_clicked_cb(lv_event_t *e)
         lv_anim_set_playback_delay(&a, 30);
         lv_anim_set_exec_cb(&a, anim_pet_scale_cb);
         lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+        s_scale_busy = true;
+        lv_anim_set_ready_cb(&a, scale_anim_ready_cb);
         lv_anim_start(&a);
     }
     if (s_on_pet_tap != NULL) {
@@ -251,6 +279,9 @@ void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *use
     lv_obj_set_style_border_width(s_stage, 0, 0);
     lv_obj_set_style_pad_all(s_stage, 0, 0);
     lv_obj_remove_flag(s_stage, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    /* 允许子对象溢出到舞台外：跳跃/高举类动画的精灵会高出舞台顶部，
+     * 硬裁会把头顶切掉。溢出只覆盖到气泡下方的空白区，不影响布局。 */
+    lv_obj_add_flag(s_stage, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
 
     s_ring = create_ring(s_stage);
 
@@ -338,23 +369,37 @@ void ui_stage_set_ring(int32_t permille)
     lv_arc_set_value(s_ring, permille);
 }
 
-void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc)
+void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc, int16_t anchor_x, int16_t anchor_y)
 {
     if (s_pet_img == NULL || dsc == NULL || dsc->header.w == 0 || dsc->header.h == 0) {
         return;
     }
     const int32_t w = (int32_t)dsc->header.w;
-    const int32_t h = (int32_t)dsc->header.h;
 
-    /* 底部对齐到地面阴影：脚踩在影子上才不"飘"。顶部越界时贴顶。 */
-    int32_t y = SHADOW_Y - h + 4;
-    if (y < 0) {
-        y = 0;
+    int32_t x;
+    int32_t y;
+    if (anchor_x != INT16_MIN && anchor_y != INT16_MIN) {
+        /* **锚点定位**（本地动画）：把"源画布上的固定参考点"钉在屏幕固定位置，
+         * 于是所有动画不论裁切框多大，角色都站在同一处、大小一致。
+         * 之前一律按画布居中/贴底摆放，宽特效动画会让角色看起来忽大忽小、忽左忽右。 */
+        x = PET_GROUND_X - (int32_t)anchor_x;
+        y = PET_GROUND_Y - (int32_t)anchor_y;
+    } else {
+        /* 无锚点（推流帧）：退化为画布居中 + 底部贴阴影，保持 M3 的老行为。 */
+        x = (HAL_DISPLAY_WIDTH - w) / 2;
+        y = SHADOW_Y - (int32_t)dsc->header.h + 4;
+        if (y < 0) {
+            y = 0;
+        }
     }
-    const int32_t x = (HAL_DISPLAY_WIDTH - w) / 2;
 
     lv_image_set_src(s_pet_img, dsc);
     lv_obj_set_pos(s_pet_img, x, y);
+    /* 防御：触摸反馈的缩放动画万一被打断，宠物会永远停在缩小状态。
+     * 这里在动画帧到达时兜底恢复 1.0（快速滑动时肉眼看不出来）。 */
+    if (lv_image_get_scale(s_pet_img) != 256 && !s_scale_busy) {
+        lv_image_set_scale(s_pet_img, 256);
+    }
 
     if (lv_obj_has_flag(s_pet_img, LV_OBJ_FLAG_HIDDEN)) {
         /* 第一帧真实动画到达：换成真美术，占位块（含呼吸动画）从此隐藏 */

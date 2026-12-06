@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "蝴蝶蜜蜂环绕头顶开花",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 2,
+    "y": 4,
+    "w": 632,
+    "h": 336
+  },
+  "width": 140,
+  "height": 74,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 874500
+}

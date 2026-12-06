@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "凭空生花",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 118,
+    "y": 22,
+    "w": 434,
+    "h": 322
+  },
+  "width": 182,
+  "height": 136,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1621675
+}

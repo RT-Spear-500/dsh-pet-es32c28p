@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "睡觉-起来",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 182,
+    "y": 58,
+    "w": 264,
+    "h": 288
+  },
+  "width": 110,
+  "height": 120,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1358829
+}

@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "工作状态-思考冒泡",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 182,
+    "y": 48,
+    "w": 256,
+    "h": 286
+  },
+  "width": 108,
+  "height": 120,
+  "k": 0.42,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1548139
+}

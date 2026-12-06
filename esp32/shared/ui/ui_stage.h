@@ -41,7 +41,7 @@ void ui_stage_set_ring(int32_t permille);
  *            由调用方保证在下次换图前不被覆盖）。
  * @note 必须在 LVGL 任务上下文调用。
  */
-void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc);
+void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc, int16_t anchor_x, int16_t anchor_y);
 
 #ifdef __cplusplus
 }

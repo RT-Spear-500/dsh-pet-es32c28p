@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "整体换装试色",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 188,
+    "y": 50,
+    "w": 290,
+    "h": 284
+  },
+  "width": 140,
+  "height": 137,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1565580
+}

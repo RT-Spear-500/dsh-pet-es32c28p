@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "余额-金袋叮当",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 74,
+    "y": 30,
+    "w": 512,
+    "h": 330
+  },
+  "width": 140,
+  "height": 90,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 894873
+}

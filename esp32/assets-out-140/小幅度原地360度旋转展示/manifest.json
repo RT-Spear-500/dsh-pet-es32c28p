@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "小幅度原地360度旋转展示",
+  "srcW": 640,
+  "srcH": 360,
+  "crop": {
+    "x": 188,
+    "y": 44,
+    "w": 282,
+    "h": 290
+  },
+  "width": 140,
+  "height": 144,
+  "frames": 241,
+  "fps": 24,
+  "colorEnc": {
+    "codec": "jpeg",
+    "quality": 85
+  },
+  "maskEnc": {
+    "codec": "jpeg-gray",
+    "quality": 70
+  },
+  "bytes": 1738708
+}
