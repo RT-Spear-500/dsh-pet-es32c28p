@@ -26,6 +26,7 @@ import { createDispatcher } from './dispatch.mjs';
 import { createAudioService } from './audio.mjs';
 import { createFrameService } from './frames.mjs';
 import { createBridgeWsServer } from './ws.mjs';
+import { discoverDshBase } from './discover.mjs';
 
 /** 一次 /state 长轮询的挂起时长（dsh-pet 上限 10s）。 */
 const POLL_TIMEOUT_MS = 10_000;
@@ -44,7 +45,7 @@ const USAGE = `dsh-pet bridge（ESP32 桌宠 ⇄ DeepSeek Harness）
   --bindIp <ipv4>        覆盖 bindIp（必须是本机网卡地址，禁止 0.0.0.0）
   --port <n>             覆盖端口（0 = 系统分配，仅本机自测用）
   --assets <dir>         覆盖烘焙产物目录（默认 esp32/assets-out）
-  --dsh-base <url>       覆盖 dsh-pet 基址（必须回环）
+  --dsh-base <url|auto>  覆盖 dsh-pet 基址（必须回环；auto=自动发现端口）
   --log-level <level>    debug | info | warn | error | silent
   --no-audio             关闭音频（TTS/ASR 转发）
   --allow-live-dispatch  显式允许真实 spawn「dsh headless」（覆盖 dispatch.dryRun=true）
@@ -169,9 +170,19 @@ async function main() {
     }
     throw error;
   }
-  const config = loaded.config;
+  let config = loaded.config;
   const logger = createLogger({ level: config.log.level });
   const log = logger.child('main');
+
+  if (config.dshBaseAuto) {
+    // dshBase="auto"：DSH 桌面端每次启动都换端口，启动时现扫一遍本机回环端口。
+    // 失败不致命到静默 —— 直接抛出去让用户看到明确提示，比"连不上但不知道为啥"好。
+    const resolved = await discoverDshBase({
+      mount: config.dshMount,
+      log: logger.child('discover'),
+    });
+    config = { ...config, dshBase: resolved, dshBaseAuto: false };
+  }
 
   if (cli.printConfig) {
     console.log(JSON.stringify({ ...config, token: maskToken(config.token) }, null, 2));

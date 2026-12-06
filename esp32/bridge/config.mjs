@@ -59,7 +59,10 @@ export function buildTemplate() {
   return {
     _comment: '首次运行生成的模板。填好 bindIp 后重启 bridge；token 是设备配对凭据，不要外传。',
     token: randomBytes(16).toString('hex'),
-    dshBase: 'http://127.0.0.1:58428/dsh-pet-7340',
+    // "auto" = 自动发现 DSH 端口（推荐，DSH 每次重启都会换端口）
+    dshBase: 'auto',
+    // 插件挂载名；只有 dsh-pet 的挂载路径会变时才需要改
+    dshMount: 'dsh-pet-7340',
     bindIp: '',
     port: 8790,
     maxfps: 15,
@@ -188,19 +191,29 @@ export function assertBindIp(raw) {
 }
 
 /**
- * 校验 `dshBase`：必须是回环地址，且是 http(s) URL。
+ * 校验 `dshBase`：必须是回环地址，且是 http(s) URL；也接受特殊值 `"auto"`。
+ *
+ * 【为什么支持 "auto"】DSH 桌面端用 `--port 0` 启动，端口每次重启都变
+ * （实测 58428 → 61099），写死的 dshBase 每重启一次就失效一次。填 `"auto"`
+ * 后由 discover.mjs 扫本机回环监听端口自动找到插件挂载点。
  *
  * @param {unknown} raw - 配置里的原值。
- * @returns {string} 去掉末尾斜杠的基址。
+ * @returns {string} 去掉末尾斜杠的基址，或字符串 `"auto"`。
  * @throws {ConfigError} 非法 URL / 非回环主机。
  */
 export function assertDshBase(raw) {
   const text = typeof raw === 'string' ? raw.trim() : '';
+  if (text.toLowerCase() === 'auto') {
+    return 'auto';
+  }
   let url;
   try {
     url = new URL(text);
   } catch {
-    throw new ConfigError(`dshBase=${JSON.stringify(raw)} 不是合法 URL（示例：http://127.0.0.1:58428/dsh-pet-7340）。`);
+    throw new ConfigError(
+      `dshBase=${JSON.stringify(raw)} 不是合法 URL（示例：http://127.0.0.1:58428/dsh-pet-7340，` +
+        '或填 "auto" 让 bridge 自动发现端口）。',
+    );
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new ConfigError(`dshBase 只支持 http/https，当前是 ${url.protocol}`);
@@ -257,7 +270,13 @@ export function normalizeConfig(raw, meta = {}) {
     );
   }
 
-  const dshBase = assertDshBase(raw.dshBase ?? 'http://127.0.0.1:58428/dsh-pet-7340');
+  const dshBase = assertDshBase(raw.dshBase ?? 'auto');
+  const dshBaseAuto = dshBase === 'auto';
+  // 插件挂载名：DSH 里 dsh-pet 的路由前缀。只有插件重装换挂载名时才需要改。
+  const dshMount = str(raw.dshMount, 'dsh-pet-7340').trim().replace(/^\/+|\/+$/g, '') || 'dsh-pet-7340';
+  if (dshBaseAuto) {
+    warn('info', `dshBase=auto → 启动时扫描本机回环监听端口，自动定位 /${dshMount}/state（DSH 每次重启都换端口）`);
+  }
   const bindIp = assertBindIp(raw.bindIp);
   const bindIpAuto = String(raw.bindIp ?? '').trim().toLowerCase() === 'auto';
   if (bindIpAuto) {
@@ -337,6 +356,8 @@ export function normalizeConfig(raw, meta = {}) {
     configPath,
     token,
     dshBase,
+    dshBaseAuto,
+    dshMount,
     bindIp,
     bindIpAuto,
     port,
