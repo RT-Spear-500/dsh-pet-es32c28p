@@ -252,6 +252,13 @@ static void stage_on_pet_tap(void *user)
     }
 }
 
+/** 舞台的提示回调：静音/音量变化时用气泡反馈（比只改 10px 图标直观得多）。 */
+static void stage_on_notice(const char *text, void *user)
+{
+    (void)user;
+    ui_set_bubble_text(text);
+}
+
 /*────────────────────────────────────────────────────────────────────────────
  * 公共 API
  *──────────────────────────────────────────────────────────────────────────*/
@@ -301,6 +308,7 @@ int ui_app_init(void)
     /* 创建顺序 = 叠放顺序：气泡 → 舞台 → 底盘 → Dock（Dock 最上层）。 */
     ui_bubble_create(s_screen);
     ui_stage_create(s_screen, stage_on_pet_tap, NULL);
+    ui_stage_set_notice_cb(stage_on_notice, NULL);
     {
         ui_bar_cbs_t bar_cbs = {
             .on_ptt_press = bar_on_ptt_press,

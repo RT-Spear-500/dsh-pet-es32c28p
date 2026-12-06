@@ -33,6 +33,10 @@ typedef struct sim_options {
     bool open_dock;        /**< --dock：截图前打开 Dock */
     bool demo_swipe;       /**< --demo-swipe：注入一次「从底部上滑」合成事件 */
     bool ptt_pressed;      /**< --ptt：启动时把「按住说话」置为按下态（视觉验证） */
+    bool has_tap;          /**< --tap：注入一次点按（面板坐标） */
+    int tap_x;
+    int tap_y;
+    int tap_hold_ms;
     ui_mood_t mood;        /**< --mood */
     int32_t ring;          /**< --ring：0..1000 */
     const char *bubble;    /**< --bubble：初始台词 */
@@ -59,6 +63,8 @@ static void print_usage(const char *argv0)
 "  --font-check         verify CJK font coverage (cmap lookup) and exit\n"
            "\n"
            "Input / interaction helpers:\n"
+           "  --tap x,y            inject one click at panel coordinates (e.g. 281,78 hits\n"
+           "                       the audio chip; pair with --shot to verify visually)\n"
            "  --demo-swipe         inject a synthetic swipe-up-from-bottom (exercises the\n"
            "                       gesture path: SDL event -> HAL pointer -> LVGL indev -> Dock)\n"
            "  --ptt                start with the push-to-talk button held down (visual check)\n"
@@ -122,6 +128,20 @@ static int parse_args(int argc, char **argv, sim_options_t *opt)
             opt->scale = (int)v;
         } else if (strcmp(arg, "--dock") == 0) {
             opt->open_dock = true;
+        } else if (strcmp(arg, "--tap") == 0 && i + 1 < argc) {
+            const char *spec = argv[++i];
+            int tx = 0;
+            int ty = 0;
+            int hold_ms = 60;
+            const int parsed = sscanf(spec, "%d,%d,%d", &tx, &ty, &hold_ms);
+            if (parsed < 2 || tx < 0 || ty < 0 || tx >= HAL_DISPLAY_WIDTH || ty >= HAL_DISPLAY_HEIGHT || hold_ms < 1 || hold_ms > 5000) {
+                fprintf(stderr, "[sim] --tap expects x,y inside %dx%d\n", HAL_DISPLAY_WIDTH, HAL_DISPLAY_HEIGHT);
+                return -1;
+            }
+            opt->has_tap = true;
+            opt->tap_x = tx;
+            opt->tap_y = ty;
+            opt->tap_hold_ms = hold_ms;
         } else if (strcmp(arg, "--demo-swipe") == 0) {
             opt->demo_swipe = true;
         } else if (strcmp(arg, "--ptt") == 0) {
@@ -190,6 +210,27 @@ static void inject_demo_swipe(int *stage, uint64_t elapsed_ms)
     }
 }
 
+/**
+ * @brief 在面板坐标 (x,y) 注入一次点按（按下 → 抬起）。
+ *
+ * 为什么需要：静音胶囊这类新品，上板验证一次要半分钟，而"点中了没有"
+ * 完全可以在 PC 侧用合成事件 + 截图看图标变化来确认（共享 UI 代码是同一份）。
+ * stage: 0=未开始 1=已按下（等待抬起）
+ */
+static void inject_demo_tap(const sim_options_t *opt, int *stage, uint64_t elapsed_ms)
+{
+    if (!opt->has_tap) {
+        return;
+    }
+    if (*stage == 0 && elapsed_ms >= 200) {
+        push_mouse_event(SDL_MOUSEBUTTONDOWN, opt->tap_x, opt->tap_y);
+        *stage = 1;
+    } else if (*stage == 1 && elapsed_ms >= (uint64_t)(200 + opt->tap_hold_ms)) {
+        push_mouse_event(SDL_MOUSEBUTTONUP, opt->tap_x, opt->tap_y);
+        *stage = 2;
+    }
+}
+
 /*────────────────────────────────────────────────────────────────────────────
  * 演示应用层：把 UI 事件翻译成气泡/情绪变化（真机上换成状态机 + bridge）
  *──────────────────────────────────────────────────────────────────────────*/
@@ -245,10 +286,12 @@ static int run_headless(const sim_options_t *opt)
             opt->shot_path);
 
     int swipe_stage = 0;
+    int tap_stage = 0;
     for (uint32_t i = 0; i < opt->frames; i++) {
         if (opt->demo_swipe) {
             inject_demo_swipe(&swipe_stage, (uint64_t)i * 16u);
         }
+        inject_demo_tap(opt, &tap_stage, (uint64_t)i * 16u);
         (void)sim_display_pump_events(); /* 消费合成事件（headless 下队列照常工作） */
         dsh_hal_delay_ms(16);
         ui_app_tick();
@@ -276,11 +319,13 @@ static int run_windowed(const sim_options_t *opt)
     uint32_t total_frames = 0;
     uint32_t window_frames = 0;
     int swipe_stage = 0;
+    int tap_stage = 0;
 
     for (;;) {
         if (opt->demo_swipe) {
             inject_demo_swipe(&swipe_stage, SDL_GetTicks64() - start_ms);
         }
+        inject_demo_tap(opt, &tap_stage, SDL_GetTicks64() - start_ms);
         if (!sim_display_pump_events()) {
             dsh_hal_log(DSH_HAL_LOG_INFO, "sim", "window closed by user");
             break;

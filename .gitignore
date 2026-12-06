@@ -100,3 +100,7 @@ esp32/firmware/assets.pack
 # ── 烘焙产出的资源包（149 MB / 10 MB，走 TF 卡与 flash 分区，不入仓库） ──
 /assets-*.pack
 /assets-sd.pack
+
+# 崩溃现场解析用的 ELF（18 MB，本地留档即可；coredump 需与它配对）
+/crash-*.elf
+/crash-*.map

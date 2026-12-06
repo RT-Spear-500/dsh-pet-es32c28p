@@ -48,3 +48,9 @@ CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 
 # ── 主任务栈：LVGL 与 UI 在独立任务里，app_main 只做编排，默认栈足够 ──
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
+# ── 崩溃现场：存到 flash 的 coredump 分区（partitions.csv 的 coredump 64 KB）──
+# 为什么必须开：串口日志一断就没有现场，而"长时间运行偶尔崩一次"这类问题
+# 没有 backtrace 根本没法定位。开完用 `idf.py -p COM3 coredump-info` 读。
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_MAX_TASKS_NUM=16
+CONFIG_ESP_COREDUMP_STACK_SIZE=1792

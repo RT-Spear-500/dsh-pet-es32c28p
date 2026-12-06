@@ -45,6 +45,20 @@ void audio_out_play(audio_snd_t which);
 /** 设置音量（0~100）。 */
 void audio_out_set_volume(int volume);
 
+/**
+ * @brief 静音开关。
+ *
+ * 静音时 `audio_out_play()` **直接丢弃**（不进音频任务、不碰 I2S），
+ * 而不是"放出来但关功放"：后者会让已排队的音效在取消静音瞬间一起炸出来。
+ */
+void audio_out_set_muted(bool muted);
+
+/** 当前是否静音。 */
+bool audio_out_is_muted(void);
+
+/** 当前音量（0~100）。 */
+int audio_out_get_volume(void);
+
 /* ─────────── 录音（M5 语音入口用）───────────
  *
  * ES8311 的 ADC 与 DAC 共用 I2S0：BCLK/LRCK/MCLK 一套，但数据线分开

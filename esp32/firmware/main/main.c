@@ -35,6 +35,7 @@
 #include "net/net_link.h"
 #include "nvs_flash.h"
 #include "ui/ui_app.h"
+#include "ui/ui_stage.h"
 
 static const char *TAG = "app";
 
@@ -143,6 +144,40 @@ static void on_pet_tap(void *user) {
 }
 
 /*────────────────────────────────────────────────────────────────────────────
+ * 压测：模拟"用户连点"以复现长时间运行崩溃
+ *
+ * 用户报"长时间运行崩过一次"。没有 coredump 时只能靠这个：
+ * 按真实触摸路径（切本地动画 + 放两段音效 + 通知 bridge）高频循环，
+ * 让音频功放电流尖峰、动画切换导致的任务竞态、内存增长都暴露出来。
+ * DSH_STRESS_TAP_MS = 0 关闭；临时排障时改成正数（例如 200）重烧即可。
+ *──────────────────────────────────────────────────────────────────────────*/
+#define DSH_STRESS_TAP_MS 0
+
+#if DSH_STRESS_TAP_MS > 0
+static void stress_task(void *arg) {
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(8000)); /* 等系统完全就绪 */
+    /* 【安静压测】音量压到 1：音频链路（I2S/功放/编解码器）照常完整跑，
+     * 但几乎听不见 —— 用户在旁边时也能跑崩溃复现。 */
+    audio_out_set_volume(1);
+    ESP_LOGW(TAG, "压测开始：每 %d ms 模拟一次点击，音量已压到 1（内存水位看心跳日志）", DSH_STRESS_TAP_MS);
+    uint32_t round = 0;
+    for (;;) {
+        on_pet_tap(NULL);
+        dsh_hal_audio_play(DSH_HAL_SOUND_PRESS);
+        vTaskDelay(pdMS_TO_TICKS(DSH_STRESS_TAP_MS / 2));
+        dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE);
+        vTaskDelay(pdMS_TO_TICKS(DSH_STRESS_TAP_MS / 2));
+        if ((++round % 300) == 0) {
+            ESP_LOGW(TAG, "压测：已完成 %" PRIu32 " 轮（heap=%" PRIu32 " psram=%" PRIu32 "）", round,
+                     (uint32_t)esp_get_free_heap_size(),
+                     (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        }
+    }
+}
+#endif
+
+/*────────────────────────────────────────────────────────────────────────────
  * LVGL 任务
  *──────────────────────────────────────────────────────────────────────────*/
 
@@ -244,6 +279,11 @@ static void lvgl_task(void *arg) {
                           " %" PRIu32 "ms(avg %" PRIu32 "ms, 彩%" PRIu32 "/罩%" PRIu32 ") %ux%u seq=%" PRIu32,
                      fs.decoded, fs.dropped, fs.errors, fs.busy_skips, fs.last_ms, fs.avg_ms, fs.color_ms,
                      fs.mask_ms, (unsigned)fs.last_w, (unsigned)fs.last_h, fs.last_seq);
+            /* **长时间运行的硬指标**：最小空闲堆/PSRAM 是"自开机以来的最低水位"，
+             * 只要它还在往下掉就说明有泄漏；掉到接近 0 就是下一次 OOM 崩溃。 */
+            ESP_LOGI(TAG, "内存水位：内部最小空闲 %" PRIu32 " B，PSRAM 最小空闲 %" PRIu32,
+                     (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
         }
         vTaskDelayUntil(&last_wake, period);
     }
@@ -256,6 +296,29 @@ static void lvgl_task(void *arg) {
 void app_main(void) {
     ESP_LOGI(TAG, "DSH PET 启动（ESP32-S3 / %dx%d 横屏）",
              HAL_DISPLAY_WIDTH, HAL_DISPLAY_HEIGHT);
+
+    /* **崩过之后第一件要知道的事**：这次是为什么重启的。
+     * 用户报"长时间运行崩过一次"，只有这一行能把"崩溃重启"和"上电/USB 复位"
+     * 区分开：PANIC/TASK_WDT/INT_WDT 属于软件问题，BROWNOUT/电源复位 属于供电问题
+     * （音量拉高后功放电流尖峰最容易触发 brownout）。 */
+    {
+        const esp_reset_reason_t rr = esp_reset_reason();
+        const char *why = "未知";
+        switch (rr) {
+            case ESP_RST_POWERON: why = "上电"; break;
+            case ESP_RST_EXT: why = "外部复位脚"; break;
+            case ESP_RST_SW: why = "软件复位（升级/重启）"; break;
+            case ESP_RST_PANIC: why = "**软件 panic**（异常/assert，去看 coredump）"; break;
+            case ESP_RST_INT_WDT: why = "**中断看门狗**"; break;
+            case ESP_RST_TASK_WDT: why = "**任务看门狗**（某任务卡死）"; break;
+            case ESP_RST_WDT: why = "**其它看门狗**"; break;
+            case ESP_RST_DEEPSLEEP: why = "深睡眠唤醒"; break;
+            case ESP_RST_BROWNOUT: why = "**欠压 brownout**（供电不足，多半是功放音量/线材）"; break;
+            case ESP_RST_SDIO: why = "SDIO"; break;
+            default: break;
+        }
+        ESP_LOGW(TAG, "本次启动复位原因：%s（esp_reset_reason=%d）", why, (int)rr);
+    }
 
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -337,6 +400,15 @@ void app_main(void) {
     const esp_err_t audio_err = audio_out_init();
     if (audio_err != ESP_OK) {
         ESP_LOGW(TAG, "音频不可用：%s（触摸将只有画面反馈）", esp_err_to_name(audio_err));
+    } else {
+        /* 记住用户上次的静音/音量：静音是"环境不允许出声"的偏好，
+         * 重启后自动恢复有声会直接吓到人。 */
+        dsh_hal_audio_restore();
+        dsh_hal_audio_state_t as = {.muted = false, .volume = 80};
+        dsh_hal_audio_get_state(&as);
+        ESP_LOGI(TAG, "音频状态：%s，音量 %d", as.muted ? "静音" : "有声", as.volume);
+        /* UI 已经创建好了，把胶囊上的默认值刷成 NVS 里的真实值。 */
+        ui_stage_refresh_audio();
     }
 
     const esp_err_t net_err = net_link_start();
@@ -346,6 +418,10 @@ void app_main(void) {
 
     xTaskCreatePinnedToCore(lvgl_task, "lvgl", LVGL_TASK_STACK, NULL,
                             LVGL_TASK_PRIO, NULL, LVGL_TASK_CORE);
+
+#if DSH_STRESS_TAP_MS > 0
+    xTaskCreatePinnedToCore(stress_task, "stress", 4096, NULL, 4, NULL, 0);
+#endif
 
     ESP_LOGI(TAG, "启动完成：LVGL 任务在 Core%d，周期 %dms", LVGL_TASK_CORE, LVGL_TASK_PERIOD_MS);
 }

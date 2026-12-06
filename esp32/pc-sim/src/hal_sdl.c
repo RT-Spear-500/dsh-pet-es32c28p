@@ -159,8 +159,37 @@ void dsh_hal_log(dsh_hal_log_level_t level, const char *tag, const char *fmt, ..
     fflush(stderr);
 }
 
-/* 模拟器不出声（M4 音效只在真机上验证）。保留空实现让共享 UI 代码能照常链接。 */
+/* 模拟器不出声（M4 音效只在真机上验证）。保留空实现让共享 UI 代码能照常链接。
+ * 静音/音量状态仍然记账：模拟器上也要能点喇叭图标看到 UI 反应。 */
+static bool s_audio_muted = false;
+static int s_audio_volume = 80;
+
 void dsh_hal_audio_play(dsh_hal_sound_t which)
 {
     (void)which;
+}
+
+void dsh_hal_audio_get_state(dsh_hal_audio_state_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    out->muted = s_audio_muted;
+    out->volume = s_audio_volume;
+}
+
+void dsh_hal_audio_set_muted(bool muted)
+{
+    s_audio_muted = muted;
+}
+
+void dsh_hal_audio_set_volume(int volume)
+{
+    if (volume < 0) {
+        volume = 0;
+    }
+    if (volume > 100) {
+        volume = 100;
+    }
+    s_audio_volume = volume;
 }

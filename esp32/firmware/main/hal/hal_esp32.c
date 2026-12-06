@@ -23,6 +23,8 @@
 #include "bsp/bsp_display.h"
 #include "bsp/bsp_touch.h"
 #include "esp_log.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -327,4 +329,77 @@ void dsh_hal_log(dsh_hal_log_level_t level, const char *tag, const char *fmt, ..
 void dsh_hal_audio_play(dsh_hal_sound_t which)
 {
     audio_out_play(which == DSH_HAL_SOUND_RELEASE ? AUDIO_SND_RELEASE : AUDIO_SND_PRESS);
+}
+
+/* ── 音频状态（静音 / 音量）：audio_out 是运行时真源，NVS 是掉电真源 ──────
+ * 为什么要存 NVS：静音是个"我现在的环境不能出声"的偏好，重启后自动恢复有声
+ * 会直接吓到人（深夜/会议室）。音量同理，默认 80 只是出厂值。 */
+#define NVS_NS_AUDIO "pet_audio"
+#define NVS_KEY_MUTED "muted"
+#define NVS_KEY_VOLUME "volume"
+
+void dsh_hal_audio_get_state(dsh_hal_audio_state_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    out->muted = audio_out_is_muted();
+    out->volume = audio_out_get_volume();
+}
+
+void dsh_hal_audio_set_muted(bool muted)
+{
+    audio_out_set_muted(muted);
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_AUDIO, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, NVS_KEY_MUTED, muted ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+void dsh_hal_audio_set_volume(int volume)
+{
+    if (volume < 0) {
+        volume = 0;
+    }
+    if (volume > 100) {
+        volume = 100;
+    }
+    audio_out_set_volume(volume);
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS_AUDIO, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, NVS_KEY_VOLUME, (uint8_t)volume);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+/**
+ * 从 NVS 恢复静音/音量并应用到 audio_out。
+ *
+ * 顺序很关键：必须在 `audio_out_init()` **之后**调用（此时 codec 已打开，
+ * 音量/mute 才能真正写进 ES8311）。main.c 里就是按这个顺序调的。
+ */
+void dsh_hal_audio_restore(void)
+{
+    nvs_handle_t h;
+    uint8_t muted = 0;
+    uint8_t volume = 0;
+    if (nvs_open(NVS_NS_AUDIO, NVS_READONLY, &h) != ESP_OK) {
+        ESP_LOGI(TAG, "音频偏好：NVS 里还没有记录，用默认值（音量 %d）", audio_out_get_volume());
+        return; /* 没存过 → 用 audio_out 的出厂默认值 */
+    }
+    const esp_err_t vol_err = nvs_get_u8(h, NVS_KEY_VOLUME, &volume);
+    const esp_err_t mute_err = nvs_get_u8(h, NVS_KEY_MUTED, &muted);
+    nvs_close(h);
+    if (vol_err == ESP_OK && volume <= 100) {
+        audio_out_set_volume(volume);
+    }
+    if (mute_err == ESP_OK) {
+        audio_out_set_muted(muted != 0);
+    }
+    ESP_LOGI(TAG, "音频偏好已恢复：音量=%d(%s) 静音=%d(%s)", (int)volume,
+             vol_err == ESP_OK ? "从 NVS 读到" : "未存过", (int)muted,
+             mute_err == ESP_OK ? "从 NVS 读到" : "未存过");
 }

@@ -618,12 +618,88 @@ Stop-Process -Id <PID> -Force
 `net: 下行 <t>`；bridge 端 `收到设备消息 {t}`。两边时间线一对，就能区分"没发出去"、
 "没收到"还是"收到了没计入"。
 
-### 6.7 已知问题
+### 6.7 坑三：全双工 I2S 常开 RX 通道 → 中断看门狗（长时间运行崩一次）
 
-- **音效音量/是否出声待用户听觉确认**：若完全无声，先把 `AUDIO_I2S_DOUT_GPIO` 改成 6
-  再试（即早期文档的接法）。
+**现象**：用户报"长时间运行崩过一次"。上板复现手段：写一个压测固件，按真实触摸路径
+（切本地动画 + 放两段音效 + 通知 bridge）每 200 ms 循环一次 —— **26 秒就打中**：
+
+```
+Guru Meditation Error: Core 0 panic'ed (Interrupt wdt timeout on CPU0).
+rst:0xc (RTC_SW_CPU_RST)   ...
+I esp_core_dump_flash: Save core dump to flash...   ← 已开 coredump，现场留下了
+```
+
+**为什么这个 bug 值得单独记**：它的现场极具误导性。
+`addr2line` 反解出来是 CPU0 在 `prvIdleTask → esp_cpu_wait_for_intr`、
+CPU1 在 `_xtint1 → xTaskIncrementTick`（来自 lvgl_task）—— 两个核看着都"很正常"，
+但中断看门狗只会因为**某个核连续 300 ms 没能跑 tick 中断**而触发，说明某处把中断
+关了没开（或某任务在临界区里卡住）。这类问题没有 coredump 只能靠猜。
+
+**必须先开 coredump**（第一批做的话，这次能省一整轮）：
+
+```
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y   # 分区表里 coredump 64 KB 早就留好了
+CONFIG_ESP_COREDUMP_MAX_TASKS_NUM=16
+```
+
+读现场（**注意 ELF 必须和崩溃时那版一致**）：
+
+```powershell
+idf.py -p COM3 coredump-info        # 会校验 coredump 里记的 ELF SHA256 和 build/ 里的对比
+# 不匹配（报 "coredump SHA256(x) != app SHA256(y)"）时，先把崩溃那版 ELF 存好再解析：
+Copy-Item build/dsh_pet_esp32.elf ..\..\crash-elf.elf -Force
+```
+
+**根因**：为 M5（语音入口）把 I2S0 改成全双工后，`i2s_init()` 里
+`i2s_channel_enable(s_rx)` 是**开机就开、却从来没人读**——RX DMA 缓冲填满后一直停在
+溢出状态。全双工共享同一个控制器/中断上下文，反复"溢出处理"把中断路径拖进长临界区，
+最终 CPU0 的 tick 被饿死 300 ms → INT WDT。
+
+**修法**：RX 按需开关。`audio_in_start()` 里 `i2s_channel_enable(s_rx)`，
+`audio_in_stop()` 里 `i2s_channel_disable(s_rx)`；不录音时那条 DMA 通道根本不存在。
+
+**验证结果**：修复后同一压测固件连跑 **11 分钟 / 2700 轮点击**（每 200 ms 一轮，含动画切换 +
+两段音效 + bridge 通知）：`Guru`/`Interrupt wdt` 命中 **0 次**，内部最小空闲堆稳定在
+52904 B、PSRAM 最小空闲 7.4 MB 全程不动（无泄漏）。修复前同样条件 **26 秒**必崩。
+
+**通用的两条经验**：
+
+1. **没人消费的 DMA 通道不要常开**（RX/TX 同理）。"先开着，以后有人读"是崩溃种子。
+2. 压测是复现"偶发崩溃"的最低成本手段：把用户操作路径（触摸→动画→音效）做成定时循环，
+   跑通一次就能稳定复现；配合"音量压到 1"的静默模式，可以在用户旁边跑而不吵人。
+
+### 6.8 静音 / 音量：为什么做成"点击胶囊 + 长按宠物"
+
+用户需求原话是"先修掉狂响（其实是压测固件），**或者添加静音模式/音量调节**"。
+
+- **静音是真需求**：桌宠摆在桌上，会议室/深夜要能一键闭嘴；且必须**掉电保持**
+  （NVS 存 `pet_audio/muted`、`pet_audio/volume`），否则每次重启都"复活"成有声，很吓人。
+- 交互落点两个，覆盖大小手指/触屏误差：
+  - 右上角 **声音胶囊**（`🔊80` / `🔇`）：**点击**切换静音；**长按 400 ms** 轮换音量
+    30→60→80→100。胶囊只有 20 px 高，电容屏边角坐标误差容易点不中，所以还有第二个入口：
+  - **长按宠物身体** = 静音/恢复（宠物是屏幕上最大的触摸目标，"按住活物让它闭嘴"也最直觉）。
+- 两者都弹**气泡反馈**（"已静音（长按宠物可恢复）" / "音量 100"）：只改 10 px 图标用户看不出来。
+- 实现分层：`dsh_hal_audio_get_state/set_muted/set_volume`（HAL，固件写 NVS + 关 codec）+
+  `ui_stage` 只管画胶囊和手势，`ui_app` 把 `ui_stage_set_notice_cb` 接到气泡 —— PC 模拟器
+  同一份 UI 代码，用 `--tap x,y,hold_ms` 注入合成事件即可验证（见 §6.9）。
+
+### 6.9 模拟器新开关：`--tap x,y[,holdMs]`
+
+静音胶囊这类小控件上板验证一次半分钟，而"点中了没有 / 手势有没有被宠物抢走"完全可以
+在 PC 侧确认：注入一次按下→抬起，再截图看图标/气泡变化。
+
+```powershell
+& .\build\dsh_pet_pcsim.exe --frames 90 --tap 160,140,700 --shot docs\mute.png   # 长按宠物=静音
+& .\build\dsh_pet_pcsim.exe --frames 90 --tap 281,78,700  --shot docs\vol.png    # 长按胶囊=音量
+& .\build\dsh_pet_pcsim.exe --frames 40 --tap 160,140     --shot docs\tap.png    # 普通点按=回应
+```
+
+### 6.10 已知问题
+
 - 触摸缩放的按压/回弹与音效是独立通道，快速连点时以最后一次请求为准。
 - 144 px 以上画布没有继续放大（解码余量不足）；若要更大，先把解码与 LVGL 彻底分核。
+- 压测固件（`DSH_STRESS_TAP_MS > 0`）只在排障时临时开，**别留在正式固件里**：
+  一次忘关就表现为"板子连上电脑后高频自动点击、狂响"（本次就踩了这个乌龙）。
 
 ## 第 7 批 · 电池
 

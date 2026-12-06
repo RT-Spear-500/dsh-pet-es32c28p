@@ -11,6 +11,8 @@
 
 #include "ui/ui_stage.h"
 
+#include <stdio.h>
+
 #include "hal/hal.h"
 #include "ui/ui_layout.h"
 #include "ui/ui_theme.h"
@@ -41,6 +43,14 @@
 #define MOOD_LABEL_Y 5
 #define RING_ARC_WIDTH 4
 
+/* 右上角"声音"胶囊：点击 = 静音开关，长按 = 音量档位轮换。
+ * 为什么要给个可见控件（而不是只做长按宠物）：静音是**用户在被吵到的时候
+ * 第一反应要找的东西**，藏起来等于没有。24px 高在 320x240 上够点。 */
+#define SND_CHIP_W 62
+#define SND_CHIP_H 20
+#define SND_CHIP_X (HAL_DISPLAY_WIDTH - SND_CHIP_W - 8) /* 250 */
+#define SND_CHIP_Y 6
+
 static lv_obj_t *s_stage;
 static lv_obj_t *s_ring;
 static lv_obj_t *s_pet;      /**< 占位块（真帧到达后隐藏） */
@@ -49,6 +59,10 @@ static lv_obj_t *s_hit;     /**< 舞台触摸命中层（透明，仅收事件�
 static bool s_scale_busy;   /**< 触摸缩放动画进行中（防止换帧兜底打架） */
 static lv_obj_t *s_mood_dot;
 static lv_obj_t *s_mood_label;
+static lv_obj_t *s_snd_chip;  /**< 右上角声音胶囊（点击静音 / 长按调音量） */
+static lv_obj_t *s_snd_label; /**< 胶囊里的文字："♪80" / "静音" */
+static bool s_snd_long_fired; /**< 声音胶囊长按已触发：抑制随后的 CLICKED，避免"调音量又静音" */
+static bool s_pet_long_fired; /**< 宠物长按已触发（= 静音）：抑制随后的 CLICKED，避免"静音又跳一下" */
 static void (*s_on_pet_tap)(void *user);
 static void *s_user;
 
@@ -137,12 +151,116 @@ static void pet_set_scale(uint16_t scale, uint32_t dur_ms)
     lv_anim_start(&a);
 }
 
+/*────────────────────────────────────────────────────────────────────────────
+ * 右上角声音胶囊：点击静音 / 长按调音量
+ *
+ * 交互定案（为什么长按调音量而不是加第二个控件）：240px 高的屏幕上，
+ * 静音要"一秒能找到"，音量是低频操作。点击切换静音当作主交互，
+ * 长按（≥500 ms）轮换 30→60→80→100，胶囊文字实时显示档位。
+ * 状态真源在 HAL（`dsh_hal_audio_get_state`），UI 只负责画出来。
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/** 音量轮换档位（回到最响后循环）。 */
+static const int kVolumeSteps[] = {30, 60, 80, 100};
+#define VOLUME_STEP_COUNT ((int)(sizeof(kVolumeSteps) / sizeof(kVolumeSteps[0])))
+
+/** 把 HAL 里的静音/音量状态同步到胶囊文字。 */
+static void snd_chip_refresh(void)
+{
+    if (s_snd_label == NULL) {
+        return;
+    }
+    dsh_hal_audio_state_t st = {.muted = false, .volume = 80};
+    dsh_hal_audio_get_state(&st);
+    if (st.muted || st.volume <= 0) {
+        lv_label_set_text(s_snd_label, LV_SYMBOL_MUTE);
+        lv_obj_set_style_text_color(s_snd_label, lv_color_hex(UI_COLOR_INK_FAINT), 0);
+    } else {
+        lv_label_set_text_fmt(s_snd_label, LV_SYMBOL_VOLUME_MAX "%d", st.volume);
+        lv_obj_set_style_text_color(s_snd_label, lv_color_hex(UI_COLOR_INK_DIM), 0);
+    }
+}
+
+/** 提示回调：静音/音量变化时弹一条气泡，让操作有明确反馈。 */
+static void (*s_notice_cb)(const char *text, void *user);
+static void *s_notice_user;
+
+static void stage_notice(const char *text)
+{
+    if (s_notice_cb != NULL) {
+        s_notice_cb(text, s_notice_user);
+    }
+}
+
+void ui_stage_set_notice_cb(void (*cb)(const char *text, void *user), void *user)
+{
+    s_notice_cb = cb;
+    s_notice_user = user;
+}
+
+/** 切换静音（声音胶囊点击、宠物长按共用一套逻辑）。 */
+static void audio_toggle_muted(void)
+{
+    dsh_hal_audio_state_t st = {.muted = false, .volume = 80};
+    dsh_hal_audio_get_state(&st);
+    /* 音量 0 视作静音：点一下应该"变有声"，而不是把 0 静音再静一次。 */
+    const bool to_muted = !(st.muted || st.volume <= 0);
+    dsh_hal_audio_set_muted(to_muted);
+    snd_chip_refresh();
+    if (to_muted) {
+        stage_notice("已静音（长按宠物可恢复）");
+    } else {
+        stage_notice("声音已开");
+    }
+    /* 切回有声时给一声反馈，让"到底有没有声音"立刻可感知。 */
+    if (!to_muted) {
+        dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE);
+    }
+}
+
+/** 点击：静音开关。 */
+static void snd_chip_clicked_cb(lv_event_t *e)
+{
+    (void)e;
+    /* 长按已经处理过这次触摸 → 忽略紧随其后的 CLICKED，
+     * 否则"调音量"会顺手把声音静音掉（用户会以为坏了）。 */
+    if (s_snd_long_fired) {
+        s_snd_long_fired = false;
+        return;
+    }
+    audio_toggle_muted();
+}
+
+/** 长按：音量档位轮换（从当前档位往后找下一档）。 */
+static void snd_chip_long_pressed_cb(lv_event_t *e)
+{
+    (void)e;
+    s_snd_long_fired = true;
+    dsh_hal_audio_state_t st = {.muted = false, .volume = 80};
+    dsh_hal_audio_get_state(&st);
+    int next = kVolumeSteps[0];
+    for (int i = 0; i < VOLUME_STEP_COUNT; i++) {
+        if (kVolumeSteps[i] > st.volume) {
+            next = kVolumeSteps[i];
+            break;
+        }
+    }
+    dsh_hal_audio_set_volume(next);
+    dsh_hal_audio_set_muted(false); /* 调音量隐含"我要听" */
+    snd_chip_refresh();
+    {
+        char line[32];
+        snprintf(line, sizeof(line), "音量 %d", next);
+        stage_notice(line);
+    }
+    dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE); /* 用新音量响一声，直接可听 */
+}
+
 static void pet_hit_pressed_cb(lv_event_t *e)
 {
     (void)e;
     /* 按下立刻"嘎"一声 —— 触摸反馈的第一层是听觉，越早越好（不等 LVGL 重绘）。 */
     dsh_hal_audio_play(DSH_HAL_SOUND_PRESS);
-    (void)e;
     pet_set_scale(240, 70);
 }
 
@@ -155,9 +273,29 @@ static void pet_hit_released_cb(lv_event_t *e)
     pet_set_scale(256, 90);
 }
 
+/**
+ * 长按宠物身体 = 静音/取消静音。
+ *
+ * 为什么除胶囊外还要这一手：宠物本体是屏幕上最大的触摸目标，电容屏边缘/
+ * 角落的坐标误差很容易让 20px 的小胶囊点不中；而"按住宠物让它闭嘴"本身
+ * 也是最直觉的拟物交互（像按住一个活物）。
+ */
+static void pet_hit_long_pressed_cb(lv_event_t *e)
+{
+    (void)e;
+    s_pet_long_fired = true;
+    audio_toggle_muted();
+}
+
 static void pet_hit_clicked_cb(lv_event_t *e)
 {
     (void)e;
+    /* 长按（= 静音）已经消费了这次触摸 → 不要再播点击回弹/通知上层，
+     * 否则"想静音"变成"又跳一下"，手感很怪。 */
+    if (s_pet_long_fired) {
+        s_pet_long_fired = false;
+        return;
+    }
     /* 被戳一下的快速回弹 */
     if (s_pet_img != NULL && !lv_obj_has_flag(s_pet_img, LV_OBJ_FLAG_HIDDEN)) {
         lv_anim_t a;
@@ -263,6 +401,35 @@ static lv_obj_t *create_pet(lv_obj_t *parent)
     return pet;
 }
 
+/* 声音胶囊：圆角小药丸 + 一行文字。放在最上层（s_hit 之后创建）才能收到点击。 */
+static lv_obj_t *create_snd_chip(lv_obj_t *parent)
+{
+    lv_obj_t *chip = lv_obj_create(parent);
+    lv_obj_remove_style_all(chip);
+    lv_obj_set_pos(chip, SND_CHIP_X, SND_CHIP_Y);
+    lv_obj_set_size(chip, SND_CHIP_W, SND_CHIP_H);
+    lv_obj_set_style_bg_color(chip, lv_color_hex(UI_COLOR_PANEL), 0);
+    lv_obj_set_style_bg_opa(chip, LV_OPA_70, 0);
+    lv_obj_set_style_radius(chip, SND_CHIP_H / 2, 0);
+    lv_obj_set_style_border_width(chip, 1, 0);
+    lv_obj_set_style_border_color(chip, lv_color_hex(UI_COLOR_LINE), 0);
+    lv_obj_remove_flag(chip, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(chip, LV_OBJ_FLAG_CLICKABLE);
+    /* 长按判定用 LVGL 默认 400 ms：再长会让人以为没反应，再短容易把"按重一点"误判成长按。 */
+    lv_obj_add_event_cb(chip, snd_chip_clicked_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(chip, snd_chip_long_pressed_cb, LV_EVENT_LONG_PRESSED, NULL);
+
+    s_snd_label = lv_label_create(chip);
+    lv_obj_remove_style_all(s_snd_label);
+    /* 必须用 icon 字体（montserrat）：它同时有 LV_SYMBOL_* 符号和数字；
+     * body 那个 CJK 字库没有 ♪/喇叭符号，tiny(montserrat_10) 没有符号字形。 */
+    lv_obj_set_style_text_font(s_snd_label, ui_fonts.icon, 0);
+    lv_obj_set_style_text_color(s_snd_label, lv_color_hex(UI_COLOR_INK_DIM), 0);
+    lv_obj_center(s_snd_label);
+    lv_label_set_text(s_snd_label, LV_SYMBOL_VOLUME_MAX "80");
+    return chip;
+}
+
 void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *user)
 {
     if (s_stage != NULL || parent == NULL) {
@@ -332,8 +499,23 @@ void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *use
     lv_obj_add_event_cb(s_hit, pet_hit_released_cb, LV_EVENT_RELEASED, NULL);
     lv_obj_add_event_cb(s_hit, pet_hit_released_cb, LV_EVENT_PRESS_LOST, NULL);
     lv_obj_add_event_cb(s_hit, pet_hit_clicked_cb, LV_EVENT_CLICKED, NULL);
+    /* **长按宠物身体 = 静音/取消静音**。
+     * 为什么除胶囊外还要这一手：宠物本体是屏幕上最大的触摸目标，
+     * 电容屏边缘/角落的坐标误差很容易让 20px 的小胶囊点不中；
+     * "按住宠物让它闭嘴"也是最直觉的拟物交互（像按住一个活物）。 */
+    lv_obj_add_event_cb(s_hit, pet_hit_long_pressed_cb, LV_EVENT_LONG_PRESSED, NULL);
+
+    /* 声音胶囊放在命中层之后 → z 序最高，戳它不会被宠物抢走事件。 */
+    s_snd_chip = create_snd_chip(s_stage);
+    snd_chip_refresh();
 
     ui_stage_set_mood(UI_MOOD_IDLE);
+}
+
+/** 外部改了 HAL 音频状态（例如开机从 NVS 恢复）后，让胶囊重画一次。 */
+void ui_stage_refresh_audio(void)
+{
+    snd_chip_refresh();
 }
 
 void ui_stage_set_mood(ui_mood_t mood)

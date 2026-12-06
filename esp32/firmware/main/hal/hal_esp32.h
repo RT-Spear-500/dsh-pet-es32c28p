@@ -38,6 +38,14 @@ void dsh_hal_esp32_set_touch_debug(bool on);
 /** @brief 触摸调试是否打开。 */
 bool dsh_hal_esp32_touch_debug(void);
 
+/**
+ * @brief 从 NVS 恢复静音/音量（必须在 audio_out_init() 之后调用）。
+ *
+ * 单独拿出来而不是塞进 dsh_hal_init()：HAL 初始化早于音频子系统，
+ * 而音量/mute 要写到已打开的 ES8311 上才有意义。
+ */
+void dsh_hal_audio_restore(void);
+
 #ifdef __cplusplus
 }
 #endif

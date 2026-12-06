@@ -43,7 +43,7 @@ static const char *TAG = "audio";
 #define AUDIO_SAMPLE_RATE 16000
 #define AUDIO_CHANNELS 2
 #define AUDIO_BYTES_PER_SAMPLE 2
-#define AUDIO_TASK_STACK 4096
+#define AUDIO_TASK_STACK 5120 /* play_one 里 1 KB 栈缓冲 + esp_codec_dev 内部调用，留足余量 */
 #define AUDIO_TASK_PRIO 4
 #define AUDIO_TASK_CORE 0 /* 与解码/网络同核；LVGL 独占 Core 1 */
 #define AUDIO_MIC_GAIN_DB 30 /* 麦克风增益（ES8311 上限约 +30 dB）；桌宠距离 30~50 cm */
@@ -72,6 +72,7 @@ static bool s_in_open;          /**< 录音通路是否已打开 */
 static volatile int s_want = -1;
 static TaskHandle_t s_task;
 static int s_volume = AUDIO_DEFAULT_VOLUME;
+static bool s_muted = false; /**< 用户静音开关（NVS 持久化在 hal_esp32.c） */
 
 /**
  * @brief 解析 WAV（只支持 PCM s16le / 单声道 / 16 kHz），把 PCM 拷进 PSRAM。
@@ -218,7 +219,11 @@ static esp_err_t i2s_init(void)
     std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
     ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_tx, &std_cfg), TAG, "i2s_channel_init_std_mode(TX) 失败");
     ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_rx, &std_cfg), TAG, "i2s_channel_init_std_mode(RX) 失败");
-    ESP_RETURN_ON_ERROR(i2s_channel_enable(s_rx), TAG, "i2s_channel_enable(RX) 失败");
+    /* ⚠️ **RX 只在录音时开**（见 audio_in_start）。早期在 init 里就把 RX enable 了却
+     * 没人读，DMA 缓冲填满后一直停在"溢出"状态 —— 压测（每 200 ms 一次点击 +
+     * 音效）26 秒就打出 `Interrupt wdt timeout on CPU0`，coredump 显示
+     * CPU0 在 idle、CPU1 在 tick 中断里等锁。不经证实地常开一个没人消费的
+     * DMA 通道是这次崩溃的头号嫌疑，所以改成按需开关。 */
     return i2s_channel_enable(s_tx);
 }
 
@@ -392,6 +397,11 @@ void audio_out_play(audio_snd_t which)
     if (s_snd[which].pcm == NULL || s_snd[which].samples == 0) {
         return;
     }
+    /* 静音：直接丢弃，不入队不碰 I2S。**不能**"照常放、只是关掉功放" ——
+     * 那样取消静音的一瞬间会把攒下来的音效一起放出来（用户会以为是 bug）。 */
+    if (s_muted) {
+        return;
+    }
     /* 每次播放都记一行：这是"触摸 → 音频"链路唯一的旁证（用户报没声音时，
      * 有这行说明固件确实调到了播放，没有就是触摸回调没走到）。 */
     static const char *const kNames[AUDIO_SND_COUNT] = {"press", "release"};
@@ -411,22 +421,57 @@ void audio_out_set_volume(int volume)
     }
     s_volume = volume;
     if (s_ready) {
-        esp_codec_dev_set_out_vol(s_dev, s_volume);
+        /* 静音期间不动 codec 音量：避免"调音量顺带出声"的意外。 */
+        if (!s_muted) {
+            esp_codec_dev_set_out_vol(s_dev, s_volume);
+        }
     }
 }
 
+void audio_out_set_muted(bool muted)
+{
+    if (s_muted == muted) {
+        return;
+    }
+    s_muted = muted;
+    if (!s_ready) {
+        return;
+    }
+    /* 硬件层面也压住：静音瞬间要立刻没声（软件丢弃只挡新的音效，
+     * 正在播的那一段还得靠 codec mute 截断）。 */
+    esp_codec_dev_set_out_mute(s_dev, muted);
+    if (!muted) {
+        esp_codec_dev_set_out_vol(s_dev, s_volume);
+    }
+    ESP_LOGI(TAG, "静音：%s（音量 %d）", muted ? "开" : "关", s_volume);
+}
+
+bool audio_out_is_muted(void)
+{
+    return s_muted;
+}
+
+int audio_out_get_volume(void)
+{
+    return s_volume;
+}
 /* ─────────── 录音 ─────────── */
 
 bool audio_in_start(void)
 {
-    if (!s_ready || s_dev == NULL) {
+    if (!s_ready || s_dev == NULL || s_rx == NULL) {
         return false;
     }
     if (s_in_open) {
         return true;
     }
+    /* 录音才开 RX DMA：常开一个没人读的通道会让缓冲一直溢出（见 i2s_init 注释）。 */
+    if (i2s_channel_enable(s_rx) != ESP_OK) {
+        ESP_LOGW(TAG, "RX 通道开启失败");
+        return false;
+    }
     /* 麦克风增益：ES8311 ADC 默认 0 dB 在桌宠高度（30~50 cm）说话太小，
-     * 实测需要 +24 dB 左右语音才到 -6 dBFS 附近；软件侧还有 RMS 门限兜底。 */
+     * 实测 +30 dB 才能让语音到可用电平。 */
     esp_codec_dev_set_in_gain(s_dev, AUDIO_MIC_GAIN_DB);
     s_in_open = true;
     ESP_LOGI(TAG, "录音通路已开（增益 +%d dB）", AUDIO_MIC_GAIN_DB);
@@ -439,6 +484,7 @@ void audio_in_stop(void)
         return;
     }
     s_in_open = false;
+    i2s_channel_disable(s_rx);
     ESP_LOGI(TAG, "录音通路已关");
 }
 

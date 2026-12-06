@@ -220,8 +220,34 @@ typedef enum {
  * @brief 播放一个界面音效（异步，立即返回）。
  *
  * 实现方必须**不阻塞**：调用点在 LVGL 事件回调里，阻塞会直接掉手感。
+ * 静音状态下实现方**直接返回**（不占音频任务、不出声）。
  */
 void dsh_hal_audio_play(dsh_hal_sound_t which);
+
+/**
+ * @brief 音频输出的用户可控状态：静音 + 音量。
+ *
+ * 为什么这属于 HAL 而不是 UI：UI 只负责"画一个喇叭图标并接受点击"，
+ * "静音到底是关功放还是丢弃播放、音量怎么落到编解码器、要不要存 NVS"
+ * 全是平台事。PC 模拟器实现为内存变量（不发声）。
+ */
+typedef struct dsh_hal_audio_state {
+    bool muted;   /**< 是否静音 */
+    int volume;   /**< 音量 0~100（静音时仍保留原值） */
+} dsh_hal_audio_state_t;
+
+/** 读取当前音频状态（UI 初始化/每次切换后同步显示用）。 */
+void dsh_hal_audio_get_state(dsh_hal_audio_state_t *out);
+
+/**
+ * @brief 设置静音。实现在返回前完成落地（关功放 / 存 NVS）。
+ *
+ * 建议实现为幂等：重复设置同一值不产生副作用。
+ */
+void dsh_hal_audio_set_muted(bool muted);
+
+/** 设置音量 0~100（越界实现方自行夹紧）；0 等价静音但保留音量值。 */
+void dsh_hal_audio_set_volume(int volume);
 
 /*────────────────────────────────────────────────────────────────────────────
  * 后续里程碑会扩展的 HAL（此处只记录契约走向，M0 不实现）：
