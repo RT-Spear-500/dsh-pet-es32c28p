@@ -70,6 +70,9 @@ function toCArray(name, pcm) {
 /**
  * 峰值归一化到 TARGET_PEAK（与固件 AUDIO_TARGET_PEAK 一致）。
  *
+ * 增益上限 16 倍（+24 dB）：小黄鸭"松开"原素材只有 -30 dB（峰值 2142），要 ~11 倍才和
+ * "按下"等响；上限给到 16 让这类素材也能拉齐，同时不至于把底噪放大成噪声。
+ *
  * 插件素材 `click-duck.wav` 峰值只有满幅的 ~3%，直接放几乎听不见（实测麦克风
  * 回声只有 176，而同样音量的 1 kHz 正弦能到 7354）。素材响度不可控，所以在
  * **生成时**就拉齐，别指望素材本身够响。上限 8 倍，避免把底噪一起放大。
@@ -82,7 +85,7 @@ function normalize(pcm) {
     if (v > peak) peak = v;
   }
   if (peak === 0 || peak >= TARGET_PEAK) return { gain: 1, peak };
-  const gain = Math.min(TARGET_PEAK / peak, 8);
+  const gain = Math.min(TARGET_PEAK / peak, 16);
   for (let i = 0; i < pcm.length / 2; i++) {
     const v = Math.max(-32768, Math.min(32767, Math.round(pcm.readInt16LE(i * 2) * gain)));
     pcm.writeInt16LE(v, i * 2);

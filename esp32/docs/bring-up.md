@@ -567,12 +567,28 @@ lv_draw_image: Couldn't get info about the image
 - I2S0 主模式 16 kHz / 立体声 / 16 bit，MCLK = 256 × fs；ES8311 从模式只开 DAC；
 - `AUDIO_EN`(GPIO1) 低有效，交给 `esp_codec_dev` 的 `pa_pin` + `pa_reverted` 管；
 - **空闲静音**：不开声时 `set_out_mute(true)`，否则功放底噪一直"沙沙"；
-- **按下/松手分开**：从插件 `click-duck.wav` 派生 `press.wav`（0~190 ms，起音"嘎"）与
-  `release.wav`（130~345 ms，收尾），两个听觉事件分开比单声"啪"更有手感；
-- 音效优先读 `/sdcard/sound/*.wav`，没卡用**内嵌兜底**（`audio/duck_sound.h`，由
-  `bake/tools/gen-sound-header.mjs` 生成，13 KB）；
-- 播放走 Core 0 独立任务，触摸回调只 `xTaskNotify`；新音效打断旧音效（按下→松手常
-  <100 ms，叠音会像卡带）。
+- **按下/松手分开**：直接用 `dsh-whale-widget` 插件「小黄鸭」那一对音效 ——
+  `assets/Ya1.mp3`（按下"嘎"，238 ms）→ `assets-sound/press.wav`，
+  `assets/Ya2.mp3`（松开"哒"，108 ms）→ `assets-sound/release.wav`（16 kHz / 单声道 / s16le）；
+  两个听觉事件分开比单声"啪"更有手感（素材出处见插件 `PROVENANCE.md`：素材不适用 MIT，随插件原样提供）；
+- **响度对齐**：插件原素材很轻（Ya2 峰值只有 2142 ≈ -23 dB），bake 与运行时都按
+  `AUDIO_TARGET_PEAK=24000` 峰值归一化，增益上限从 8 倍提到 **16 倍**，否则松开音会比按下音
+  轻一半、听起来"没劲"；
+- 音效优先读 `/sdcard/sound/duck-press.wav` / `duck-release.wav`，没有就用**内嵌兜底**
+  （`audio/duck_sound.h`，由 `bake/tools/gen-sound-header.mjs` 生成，约 11 KB）。
+  ⚠️ 文件名带 `duck-` 前缀是**故意的**：上一版卡上留着 `press.wav`/`release.wav`（旧的"咔哒"），
+  沿用旧名会被卡上旧文件静默顶掉，改了新素材却听不出来；
+- **按下、松开之间要有固定间隔**：播放走 Core 0 独立任务，触摸回调只 `xTaskNotify`。
+  **按下音**是插播（可打断旧的按下音，触摸反馈要快）；**松手音不打断，排队等按下音播完**
+  （`s_want_release`）。以前两者都 `s_gen++`，快速点击时松手音会把"嘎"截成半声，
+  听起来像"松开被按下盖住了" —— 现在串行播放。上板自检（模拟"按下后 60 ms 就松手"）：
+  ```
+  播放音效 press（3808 采样）
+  播放音效 release（1731 采样，排队等按下音播完）
+  松手音接续：按下音后 194 ms 开始写入（按下素材 238 ms，首尾相接不叠音）
+  ```
+  194 ms 是"开始写入"的时刻：I2S DMA 里还压着按下音最后 ~44 ms，两段在同一条流里
+  首尾相接，声学间隔正好是按下素材的 238 ms，既不会叠音、也不会空一拍。
 
 **I2S 数据脚修正**：厂商三个示例（music / echo / ai_chat）一致是 `DOUT=GPIO8`、
 `DIN=GPIO6`，而本仓库早期 `hardware.md` 记成 `DOUT=6 / DIN=8`（互换）。已按厂商示例改到

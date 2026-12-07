@@ -31,6 +31,7 @@
 #include "freertos/task.h"
 
 #include "audio/duck_sound.h"
+#include "esp_timer.h"
 
 static const char *TAG = "audio";
 
@@ -69,7 +70,9 @@ static volatile uint32_t s_gen;
 static uint32_t s_write_errors; /**< I2S 写入失败次数（诊断"没声音"用） */
 static uint32_t s_read_errors;  /**< I2S 读取失败次数（诊断"录不到"用） */
 static bool s_in_open;          /**< 录音通路是否已打开 */
-static volatile int s_want = -1;
+static volatile int s_want = -1;     /**< 可打断当前播放的请求（按下音） */
+static volatile bool s_want_release; /**< 排队中的松手音：等当前音效播完再放，不打断 */
+static int64_t s_press_us;           /**< 按下音开播时刻（算"固定间隔"用，只给日志） */
 static TaskHandle_t s_task;
 static int s_volume = AUDIO_DEFAULT_VOLUME;
 static bool s_muted = false; /**< 用户静音开关（NVS 持久化在 hal_esp32.c） */
@@ -211,7 +214,8 @@ static const int16_t *load_wav_from_sd(const char *path, size_t *out_samples)
  * 直接放出来几乎听不见 —— 实测麦克风回声只有 176，而同样音量的 1 kHz 正弦
  * 能到 7354。素材响度不可控，所以**在载入时统一拉齐**，别指望素材。
  *
- * 上限 8 倍（+18 dB）：避免把底噪/喷麦一起放大成刺耳噪声。
+ * 上限 16 倍（+24 dB）：小黄鸭"松开"素材峰值只有 2142（-23 dB），要 ~11 倍才和"按下"
+ * 等响；再高就有把底噪放大成噪声的风险，所以封顶 16。
  */
 static void normalize_peak(int16_t *pcm, size_t samples, int16_t target)
 {
@@ -230,8 +234,8 @@ static void normalize_peak(int16_t *pcm, size_t samples, int16_t target)
         return;
     }
     double gain = (double)target / (double)peak;
-    if (gain > 8.0) {
-        gain = 8.0;
+    if (gain > 16.0) {
+        gain = 16.0;
     }
     for (size_t i = 0; i < samples; i++) {
         int32_t v = (int32_t)((double)pcm[i] * gain);
@@ -657,7 +661,7 @@ static void audio_task(void *arg)
         }
 
         for (;;) {
-            /* 1) 短音效优先插播（播放中若有更新的音效，play_one 自己会让位） */
+            /* 1) 按下音优先插播（播放中若有更新的按下音，play_one 自己会让位） */
             const int which = s_want;
             if (which >= 0) {
                 s_want = -1;
@@ -669,7 +673,33 @@ static void audio_task(void *arg)
                         }
                         output_on = true;
                     }
+                    if (which == AUDIO_SND_PRESS) {
+                        s_press_us = esp_timer_get_time();
+                    }
                     play_one(&s_snd[which]);
+                }
+                continue;
+            }
+            /* 1.5) 排队的松手音：**在按下音自然播完之后**才轮到这里，所以"嘎—哒"两个听觉
+             * 事件不会叠在一起（以前松手音也 s_gen++，快速点击时会把按下音截成半声，
+             * 听起来就是"松开被按下盖住了"）。 */
+            if (s_want_release) {
+                s_want_release = false;
+                if (!s_muted && s_snd[AUDIO_SND_RELEASE].pcm != NULL && s_snd[AUDIO_SND_RELEASE].samples > 0) {
+                    if (!output_on) {
+                        esp_codec_dev_set_out_mute(s_dev, false);
+                        output_on = true;
+                    }
+                    /* 这一行就是"按下和松开之间有固定间隔"的证据。注意它记的是**开始写入**的
+                     * 时刻：I2S DMA 里往往还压着按下音最后 ~40 ms 没播完，所以数值会略小于
+                     * 素材时长（238 ms）。两段在同一条 I2S 流里首尾相接，声学上不会叠音。 */
+                    if (s_press_us != 0) {
+                        const uint32_t press_ms =
+                            (uint32_t)((uint64_t)s_snd[AUDIO_SND_PRESS].samples * 1000 / AUDIO_SAMPLE_RATE);
+                        ESP_LOGI(TAG, "松手音接续：按下音后 %lld ms 开始写入（按下素材 %u ms，首尾相接不叠音）",
+                                 (long long)((esp_timer_get_time() - s_press_us) / 1000), (unsigned)press_ms);
+                    }
+                    play_one(&s_snd[AUDIO_SND_RELEASE]);
                 }
                 continue;
             }
@@ -699,10 +729,14 @@ static void audio_task(void *arg)
     }
 }
 
+
 esp_err_t audio_out_init(void)
 {
     /* 1) 先准备音源：卡上好，没卡用内嵌（内嵌一定存在） */
-    const char *names[AUDIO_SND_COUNT] = {"/sdcard/sound/press.wav", "/sdcard/sound/release.wav"};
+    /* 文件名带 duck- 前缀：上一版卡上留着 press.wav/release.wav（咔哒音），沿用旧名会让
+     * 新"小黄鸭"音效被旧卡文件悄悄顶掉（实测就是这么被覆盖的）。换名后默认走内嵌新素材，
+     * 想用卡自定义的人按新名字放文件即可（见 docs/bring-up.md §6.3）。 */
+    const char *names[AUDIO_SND_COUNT] = {"/sdcard/sound/duck-press.wav", "/sdcard/sound/duck-release.wav"};
     const int16_t *fallback[AUDIO_SND_COUNT] = {duck_sound_press, duck_sound_release};
     const size_t fallback_n[AUDIO_SND_COUNT] = {sizeof(duck_sound_press) / sizeof(duck_sound_press[0]),
                                                 sizeof(duck_sound_release) / sizeof(duck_sound_release[0])};
@@ -753,6 +787,7 @@ esp_err_t audio_out_init(void)
         return ESP_FAIL;
     }
     s_ready = true;
+
     ESP_LOGI(TAG, "音频就绪：%d Hz / 立体声 / 音量 %d（ES8311 @0x18）%s", AUDIO_SAMPLE_RATE, s_volume,
              s_stream_ring != NULL ? "，流式 PCM 环 512 ms" : "");
     return ESP_OK;
@@ -776,6 +811,16 @@ void audio_out_play(audio_snd_t which)
     /* 每次播放都记一行：这是"触摸 → 音频"链路唯一的旁证（用户报没声音时，
      * 有这行说明固件确实调到了播放，没有就是触摸回调没走到）。 */
     static const char *const kNames[AUDIO_SND_COUNT] = {"press", "release"};
+    if (which == AUDIO_SND_RELEASE) {
+        /* 松手音**不打断**当前播放：按下音（"嘎"238 ms）还没放完就切到"哒"，会把它截成
+         * 半声，用户听到的是"松开被按下盖住了"。这里只排队，音频任务在按下音播完后补放。
+         * 若按下音已经放完，这一拍就会立刻播，不会平白多等。 */
+        s_want_release = true;
+        ESP_LOGI(TAG, "播放音效 %s（%u 采样，排队等按下音播完）", kNames[which], (unsigned)s_snd[which].samples);
+        xTaskNotifyGive(s_task);
+        return;
+    }
+    s_want_release = false; /* 新的按下音作废上一次没来得及播的松手音（连点时别补放旧"哒"） */
     ESP_LOGI(TAG, "播放音效 %s（%u 采样）", kNames[which], (unsigned)s_snd[which].samples);
     s_gen++; /* 打断正在播的那一段 */
     s_want = (int)which;

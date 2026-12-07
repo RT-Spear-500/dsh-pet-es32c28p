@@ -130,8 +130,8 @@ cd ..\..
 .\esp32\scripts\flash-assets.ps1 -Port COM3
 #    b. TF 卡（全量包 + 音效）—— 卡插电脑，安全弹出后插板子
 #       copy assets-sd.pack  E:\assets.pack
-#       copy esp32\assets-sound\press.wav   E:\sound\press.wav
-#       copy esp32\assets-sound\release.wav E:\sound\release.wav
+#       copy esp32\assets-sound\press.wav   E:\sound\duck-press.wav
+#       copy esp32\assets-sound\release.wav E:\sound\duck-release.wav
 
 # 4) 验证：串口应出现
 #    sd: TF 卡已挂载：SD 58.2 GB（4-bit 20MHz，扇区 512 B）
