@@ -377,6 +377,12 @@ esp_err_t audio_out_init(void)
         ESP_LOGW(TAG, "ES8311 初始化失败（I2C 地址 0x18 / SDA=%d SCL=%d），本次运行没有声音", BSP_I2C_SDA, BSP_I2C_SCL);
         return err;
     }
+    /* **开机就把 RX 关掉**。esp_codec_dev_open() 会因为 dev_type=IN|OUT 把录音通道
+     * 一起打开；不录音的时候没人读它，DMA 只会空转（"没人消费的 DMA 通道不要常开"）。
+     * 真正录音时 audio_in_start() 再开回来。 */
+    if (i2s_channel_disable(s_rx) == ESP_OK) {
+        ESP_LOGI(TAG, "录音通道已就绪（未录音时保持关闭）");
+    }
     if (xTaskCreatePinnedToCore(audio_task, "audio_out", AUDIO_TASK_STACK, NULL, AUDIO_TASK_PRIO, &s_task, AUDIO_TASK_CORE) !=
         pdPASS) {
         ESP_LOGW(TAG, "音频任务创建失败");
@@ -466,10 +472,14 @@ bool audio_in_start(void)
         return true;
     }
     /* 录音才开 RX DMA：常开一个没人读的通道会让缓冲一直溢出（见 i2s_init 注释）。 */
-    if (i2s_channel_enable(s_rx) != ESP_OK) {
-        ESP_LOGW(TAG, "RX 通道开启失败");
+    const esp_err_t rx_err = i2s_channel_enable(s_rx);
+    if (rx_err != ESP_OK && rx_err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "RX 通道开启失败：%s（0x%X）", esp_err_to_name(rx_err), (unsigned)rx_err);
         return false;
     }
+    /* ESP_ERR_INVALID_STATE = 通道已经是开的（esp_codec_dev_open 在初始化时把
+     * IN/OUT 两个方向一起打开了）。这不是错误：我们只需要读，不需要再开一次。
+     * 早期这里把它当失败处理，现象是"按住说话没反应 + 日志 RX 通道开启失败"。 */
     /* 麦克风增益：ES8311 ADC 默认 0 dB 在桌宠高度（30~50 cm）说话太小，
      * 实测 +30 dB 才能让语音到可用电平。 */
     esp_codec_dev_set_in_gain(s_dev, AUDIO_MIC_GAIN_DB);
@@ -484,7 +494,12 @@ void audio_in_stop(void)
         return;
     }
     s_in_open = false;
-    i2s_channel_disable(s_rx);
+    /* 录完就把 RX 关掉：不录音时没有人消费这个 DMA 通道，让它一直跑着
+     * 只会白白占 CPU/中断（也是"常开未消费"这个反模式的来源）。 */
+    const esp_err_t err = i2s_channel_disable(s_rx);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "RX 通道关闭失败：%s", esp_err_to_name(err));
+    }
     ESP_LOGI(TAG, "录音通路已关");
 }
 

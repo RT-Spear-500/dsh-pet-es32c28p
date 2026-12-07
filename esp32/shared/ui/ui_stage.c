@@ -46,10 +46,21 @@
 /* 右上角"声音"胶囊：点击 = 静音开关，长按 = 音量档位轮换。
  * 为什么要给个可见控件（而不是只做长按宠物）：静音是**用户在被吵到的时候
  * 第一反应要找的东西**，藏起来等于没有。24px 高在 320x240 上够点。 */
+/* 右上角"声音"胶囊：点击 = 静音开关，长按 = 音量档位轮换。 */
 #define SND_CHIP_W 62
 #define SND_CHIP_H 20
 #define SND_CHIP_X (HAL_DISPLAY_WIDTH - SND_CHIP_W - 8) /* 250 */
 #define SND_CHIP_Y 6
+
+/* 底部确认条（M5 确认闸）：两个大按钮，横跨舞台底部。
+ * 尺寸上刻意做大：这是"可能花错钱/做错事"的最后一道闸，宁可挡住一点画面。
+ * （宠物动画的脚底在 y≈143，按钮放在 y=106 起，会盖住脚部 —— 确认是短暂的，
+ *   可读性优先。） */
+#define CONFIRM_W 88
+#define CONFIRM_H 30
+#define CONFIRM_GAP 10
+#define CONFIRM_X (((HAL_DISPLAY_WIDTH) - (CONFIRM_W * 2 + CONFIRM_GAP)) / 2) /* 67 */
+#define CONFIRM_Y (UI_STAGE_H - CONFIRM_H - 4)                                 /* 108 */
 
 static lv_obj_t *s_stage;
 static lv_obj_t *s_ring;
@@ -60,9 +71,30 @@ static bool s_scale_busy;   /**< 触摸缩放动画进行中（防止换帧兜�
 static lv_obj_t *s_mood_dot;
 static lv_obj_t *s_mood_label;
 static lv_obj_t *s_snd_chip;  /**< 右上角声音胶囊（点击静音 / 长按调音量） */
+static lv_obj_t *s_confirm_bar; /**< M5 确认条（派活/算了），默认隐藏 */
 static lv_obj_t *s_snd_label; /**< 胶囊里的文字："♪80" / "静音" */
 static bool s_snd_long_fired; /**< 声音胶囊长按已触发：抑制随后的 CLICKED，避免"调音量又静音" */
 static bool s_pet_long_fired; /**< 宠物长按已触发（= 静音）：抑制随后的 CLICKED，避免"静音又跳一下" */
+
+/* 宠物"可点区域"：真实精灵的矩形 + 一圈外扩。
+ * **为什么不全屏可点**：M0 时宠物还是占位块、屏幕上没别的东西，用整块舞台当命中区
+ * 最省事；有了真动画之后，"点空白处也算戳宠物"就不对了 —— 明明没碰到角色却有反应，
+ * 而且以后要在舞台上加滑动手势/长按别的功能时，这种全屏命中会全部抢走。
+ * 现在：点一下必须落在宠物身上（外扩 14 px 容错），长按仍然整块舞台可用（见下）。 */
+#define PET_HIT_PAD 14
+static lv_area_t s_pet_hit = {0, 0, 0, 0}; /**< 屏幕坐标（含舞台 y 偏移） */
+
+/** 触摸点是否落在宠物身上（没有 indev / 还没布局时一律返回 false）。 */
+static bool touch_on_pet(void)
+{
+    lv_indev_t *indev = lv_indev_active();
+    if (indev == NULL) {
+        return false;
+    }
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+    return p.x >= s_pet_hit.x1 && p.x <= s_pet_hit.x2 && p.y >= s_pet_hit.y1 && p.y <= s_pet_hit.y2;
+}
 static void (*s_on_pet_tap)(void *user);
 static void *s_user;
 
@@ -259,6 +291,10 @@ static void snd_chip_long_pressed_cb(lv_event_t *e)
 static void pet_hit_pressed_cb(lv_event_t *e)
 {
     (void)e;
+    /* 只认落在宠物身上的按下：点空白处不响、不缩放。 */
+    if (!touch_on_pet()) {
+        return;
+    }
     /* 按下立刻"嘎"一声 —— 触摸反馈的第一层是听觉，越早越好（不等 LVGL 重绘）。 */
     dsh_hal_audio_play(DSH_HAL_SOUND_PRESS);
     pet_set_scale(240, 70);
@@ -267,19 +303,26 @@ static void pet_hit_pressed_cb(lv_event_t *e)
 static void pet_hit_released_cb(lv_event_t *e)
 {
     (void)e;
+    if (!touch_on_pet()) {
+        /* 按下在宠物身上、松手时手指滑出去了：仍给收尾音并把缩放恢复 1.0，
+         * 否则宠物会一直停在按下的缩小状态（比"没响"更难受）。 */
+        dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE);
+        pet_set_scale(256, 90);
+        return;
+    }
     /* 松手给"收尾"音：按下/松手两个听觉事件分开，手感比单声"啪"更实。 */
     dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE);
-    (void)e;
     pet_set_scale(256, 90);
 }
 
-/**
- * 长按宠物身体 = 静音/取消静音。
+/** 长按宠物身体 = 静音/取消静音。
  *
  * 为什么除胶囊外还要这一手：宠物本体是屏幕上最大的触摸目标，电容屏边缘/
  * 角落的坐标误差很容易让 20px 的小胶囊点不中；而"按住宠物让它闭嘴"本身
  * 也是最直觉的拟物交互（像按住一个活物）。
- */
+ *
+ * 注意：**长按作用于整个舞台**（大目标，好按），而"点一下"只认宠物身上
+ * （见 touch_on_pet）：点空白处不该被当成"戳到了宠物"。 */
 static void pet_hit_long_pressed_cb(lv_event_t *e)
 {
     (void)e;
@@ -294,6 +337,10 @@ static void pet_hit_clicked_cb(lv_event_t *e)
      * 否则"想静音"变成"又跳一下"，手感很怪。 */
     if (s_pet_long_fired) {
         s_pet_long_fired = false;
+        return;
+    }
+    /* 点空白处不是"戳到宠物"：不做回弹、不通知上层（否则会满屏乱触发）。 */
+    if (!touch_on_pet()) {
         return;
     }
     /* 被戳一下的快速回弹 */
@@ -430,6 +477,96 @@ static lv_obj_t *create_snd_chip(lv_obj_t *parent)
     return chip;
 }
 
+/*────────────────────────────────────────────────────────────────────────────
+ * M5 确认闸：底部两个大按钮（派活 / 算了）
+ *──────────────────────────────────────────────────────────────────────────*/
+
+static void (*s_confirm_cb)(bool approve, void *user);
+static void *s_confirm_user;
+
+static void confirm_btn_cb(lv_event_t *e)
+{
+    const bool approve = (lv_event_get_user_data(e) != NULL);
+    ui_stage_hide_confirm();
+    if (s_confirm_cb != NULL) {
+        s_confirm_cb(approve, s_confirm_user);
+    }
+}
+
+/** 建一个确认按钮（共用样式，只是配色/文案不同）。 */
+static lv_obj_t *create_confirm_btn(lv_obj_t *parent, int32_t x, const char *text, lv_color_t bg, lv_color_t ink,
+                                   bool approve)
+{
+    lv_obj_t *btn = lv_obj_create(parent);
+    lv_obj_remove_style_all(btn);
+    lv_obj_set_pos(btn, x, CONFIRM_Y);
+    lv_obj_set_size(btn, CONFIRM_W, CONFIRM_H);
+    lv_obj_set_style_radius(btn, 8, 0);
+    lv_obj_set_style_bg_color(btn, bg, 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(btn, 0, 0);
+    lv_obj_set_style_shadow_width(btn, 6, 0);
+    lv_obj_set_style_shadow_opa(btn, LV_OPA_30, 0);
+    lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(btn, confirm_btn_cb, LV_EVENT_CLICKED, (void *)approve);
+
+    lv_obj_t *lab = lv_label_create(btn);
+    lv_obj_remove_style_all(lab);
+    lv_obj_set_style_text_font(lab, ui_fonts.body, 0);
+    lv_obj_set_style_text_color(lab, ink, 0);
+    lv_label_set_text(lab, text);
+    lv_obj_center(lab);
+    return btn;
+}
+
+static void create_confirm_bar(lv_obj_t *parent)
+{
+    /* 用一个透明容器承载，隐藏/显示只操作容器。 */
+    s_confirm_bar = lv_obj_create(parent);
+    lv_obj_remove_style_all(s_confirm_bar);
+    lv_obj_set_pos(s_confirm_bar, 0, 0);
+    lv_obj_set_size(s_confirm_bar, HAL_DISPLAY_WIDTH, UI_STAGE_H);
+    lv_obj_set_style_bg_opa(s_confirm_bar, 0, 0);
+    lv_obj_set_style_border_width(s_confirm_bar, 0, 0);
+    lv_obj_set_style_pad_all(s_confirm_bar, 0, 0);
+    lv_obj_remove_flag(s_confirm_bar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+    create_confirm_btn(s_confirm_bar, CONFIRM_X, "派活", lv_color_hex(UI_COLOR_ACCENT), lv_color_hex(UI_COLOR_BG),
+                       true);
+    create_confirm_btn(s_confirm_bar, CONFIRM_X + CONFIRM_W + CONFIRM_GAP, "算了", lv_color_hex(UI_COLOR_PANEL_HI),
+                       lv_color_hex(UI_COLOR_INK), false);
+    lv_obj_add_flag(s_confirm_bar, LV_OBJ_FLAG_HIDDEN);
+}
+
+void ui_stage_set_confirm_cb(void (*cb)(bool approve, void *user), void *user)
+{
+    s_confirm_cb = cb;
+    s_confirm_user = user;
+}
+
+void ui_stage_show_confirm(const char *text)
+{
+    (void)text;
+    if (s_confirm_bar == NULL) {
+        return;
+    }
+    lv_obj_remove_flag(s_confirm_bar, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_confirm_bar);
+}
+
+void ui_stage_hide_confirm(void)
+{
+    if (s_confirm_bar != NULL) {
+        lv_obj_add_flag(s_confirm_bar, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+bool ui_stage_confirm_visible(void)
+{
+    return s_confirm_bar != NULL && !lv_obj_has_flag(s_confirm_bar, LV_OBJ_FLAG_HIDDEN);
+}
+
 void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *user)
 {
     if (s_stage != NULL || parent == NULL) {
@@ -469,6 +606,11 @@ void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *use
     lv_obj_remove_flag(s_pet_img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
     s_pet = create_pet(s_stage);
+    /* 占位阶段的默认可点区域（真帧到达后由 ui_stage_set_pet_frame 接管）。 */
+    s_pet_hit.x1 = PET_X - PET_HIT_PAD;
+    s_pet_hit.y1 = UI_STAGE_Y + PET_Y - PET_HIT_PAD;
+    s_pet_hit.x2 = PET_X + PET_W + PET_HIT_PAD;
+    s_pet_hit.y2 = UI_STAGE_Y + PET_Y + PET_H + PET_HIT_PAD;
 
     s_mood_dot = lv_obj_create(s_stage);
     lv_obj_remove_style_all(s_mood_dot);
@@ -508,6 +650,8 @@ void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *use
     /* 声音胶囊放在命中层之后 → z 序最高，戳它不会被宠物抢走事件。 */
     s_snd_chip = create_snd_chip(s_stage);
     snd_chip_refresh();
+    /* 确认条最后建：确认时它必须在最上层（连宠物都不该抢走"派活"的点击）。 */
+    create_confirm_bar(s_stage);
 
     ui_stage_set_mood(UI_MOOD_IDLE);
 }
@@ -577,6 +721,13 @@ void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc, int16_t anchor_x, int16_t
 
     lv_image_set_src(s_pet_img, dsc);
     lv_obj_set_pos(s_pet_img, x, y);
+    /* 更新"可点区域"：精灵矩形 + 外扩，并换算到屏幕坐标（舞台整体下移 UI_STAGE_Y）。
+     * 每帧都更新：不同动画的精灵尺寸差很多（96x118 ~ 248x168），矩形跟着走才不会
+     * 出现"看着点在宠物身上、实际点在空白处"的错位。 */
+    s_pet_hit.x1 = x - PET_HIT_PAD;
+    s_pet_hit.y1 = UI_STAGE_Y + y - PET_HIT_PAD;
+    s_pet_hit.x2 = x + w + PET_HIT_PAD;
+    s_pet_hit.y2 = UI_STAGE_Y + y + (int32_t)dsc->header.h + PET_HIT_PAD;
     /* 防御：触摸反馈的缩放动画万一被打断，宠物会永远停在缩小状态。
      * 这里在动画帧到达时兜底恢复 1.0（快速滑动时肉眼看不出来）。 */
     if (lv_image_get_scale(s_pet_img) != 256 && !s_scale_busy) {

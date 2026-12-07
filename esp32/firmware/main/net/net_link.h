@@ -90,6 +90,64 @@ bool net_link_take_say(char *buf, size_t len);
 /** @brief 状态枚举 → 短名（"idle"/"wifi"/"ws"/"ready"），给日志与 UI 用。 */
 const char *net_link_state_name(net_link_state_t state);
 
+/*────────────────────────────────────────────────────────────────────────────
+ * M5：语音入口（按住说话 → 上行 PCM → ASR → 确认闸 → 派活）
+ *
+ * 线程约定和 `net_link_send_cmd` 一样：**所有 esp_transport 写入只在 net_task 里发生**。
+ * LVGL 任务/录音任务只往队列里放东西，绝不直接写 socket（写会和心跳打架）。
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/** 语音相关事件（net_task 产出，LVGL 任务消费后更新气泡/确认条）。 */
+typedef enum net_voice_event_type {
+    NET_VOICE_ASR_TEXT = 0, /**< 识别出文字：该弹确认条了 */
+    NET_VOICE_ASR_FAIL,     /**< 识别失败（没听清/网络错误） */
+    NET_VOICE_TASK,         /**< 派活进度：phase 见下 */
+} net_voice_event_type_t;
+
+/** 派活进度（对应 bridge 的 `task{phase}`）。 */
+typedef enum net_task_phase {
+    NET_TASK_NEED_CONFIRM = 0, /**< bridge 要求确认（我们打包时已带 confirm，正常不会出现） */
+    NET_TASK_STARTED,
+    NET_TASK_WORKING,
+    NET_TASK_DONE,
+    NET_TASK_ERROR,
+} net_task_phase_t;
+
+typedef struct net_voice_event {
+    net_voice_event_type_t type;
+    net_task_phase_t phase; /**< 仅 NET_VOICE_TASK 有意义 */
+    char text[112];         /**< 识别文本 / 进度文案 / 失败原因 */
+} net_voice_event_t;
+
+/**
+ * @brief 取一条语音事件（LVGL 任务调用）。
+ * @return false 表示队列空。
+ */
+bool net_link_take_voice_event(net_voice_event_t *out);
+
+/**
+ * @brief 把一段录音 PCM（16 kHz / 单声道 / int16）塞进上行环。
+ *
+ * 录音任务每 20 ms 调一次（320 采样）。环满时**丢最旧的**并返回 false：
+ * 宁可让用户看到"网络跟不上"，也不要让录音任务阻塞在网络上。
+ */
+bool net_link_audio_push(const int16_t *samples, size_t count);
+
+/**
+ * @brief 结束录音：net_task 把环里剩余数据发完后，再发一条 `asr_commit`。
+ * @param dur_ms 录音时长（bridge 用它做日志/对齐，可给 0）
+ */
+bool net_link_audio_commit(uint32_t dur_ms);
+
+/** @brief 环里还没发出去的采样数（诊断/背压用）。 */
+size_t net_link_audio_pending(void);
+
+/**
+ * @brief 派活给 DSH。
+ * @param confirm false 时 bridge 只回 `task{phase:"need_confirm"}`（协议 §4 的确认闸）
+ */
+bool net_link_send_dispatch(const char *task, bool confirm);
+
 #ifdef __cplusplus
 }
 #endif

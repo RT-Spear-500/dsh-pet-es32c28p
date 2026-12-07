@@ -152,16 +152,140 @@ bool net_link_take_say(char *buf, size_t len) {
     return had;
 }
 
+static char s_last_say[96]; /**< 上一次推给 UI 的台词（去重用） */
+
 static void push_say(const char *text) {
     if (text == NULL || text[0] == '\0') {
         return;
     }
+    /* **去重**：bridge 的 /state 长轮询每次都会把 pet.say 一起带下来，
+     * 不去重的话同一句话每 2 s 被"重新说一遍"—— 表现是气泡里的打字机
+     * 动画反复从头播、界面像卡住一直在刷新。*/
+    if (strcmp(s_last_say, text) == 0 && s_say_pending == false) {
+        return;
+    }
+    snprintf(s_last_say, sizeof(s_last_say), "%s", text);
     taskENTER_CRITICAL(&s_say_lock);
     strncpy(s_say_buf, text, sizeof(s_say_buf) - 1);
     s_say_buf[sizeof(s_say_buf) - 1] = '\0';
     s_say_pending = true;
     taskEXIT_CRITICAL(&s_say_lock);
     strncpy(s_status.last_msg, "say", sizeof(s_status.last_msg) - 1);
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * M5：语音事件队列 / 上行录音环 / 派活请求
+ *
+ * 三类东西都是"生产者 ≠ 消费者"的跨任务通信：
+ *   语音事件：net_task → LVGL 任务（UI 只能由 LVGL 任务碰）
+ *   上行录音：录音任务 → net_task（socket 只能由 net_task 碰）
+ *   派活请求：LVGL 任务 → net_task
+ * 全部用临界区保护的小队列/小缓冲，不引入额外任务和信号量。
+ *──────────────────────────────────────────────────────────────────────────*/
+
+#define VOICE_EVT_QUEUE 6
+static portMUX_TYPE s_voice_lock = portMUX_INITIALIZER_UNLOCKED;
+static net_voice_event_t s_voice_q[VOICE_EVT_QUEUE];
+static int s_voice_head;
+static int s_voice_count;
+
+/** 语音事件入队（net_task 调用）。满了丢最旧的：UI 要的是"最新状态"。 */
+static void push_voice_event(net_voice_event_type_t type, net_task_phase_t phase, const char *text) {
+    taskENTER_CRITICAL(&s_voice_lock);
+    if (s_voice_count == VOICE_EVT_QUEUE) {
+        s_voice_head = (s_voice_head + 1) % VOICE_EVT_QUEUE;
+        s_voice_count--;
+    }
+    const int slot = (s_voice_head + s_voice_count) % VOICE_EVT_QUEUE;
+    s_voice_q[slot].type = type;
+    s_voice_q[slot].phase = phase;
+    strncpy(s_voice_q[slot].text, text != NULL ? text : "", sizeof(s_voice_q[slot].text) - 1);
+    s_voice_q[slot].text[sizeof(s_voice_q[slot].text) - 1] = '\0';
+    s_voice_count++;
+    taskEXIT_CRITICAL(&s_voice_lock);
+}
+
+bool net_link_take_voice_event(net_voice_event_t *out) {
+    if (out == NULL) {
+        return false;
+    }
+    bool had = false;
+    taskENTER_CRITICAL(&s_voice_lock);
+    if (s_voice_count > 0) {
+        *out = s_voice_q[s_voice_head];
+        s_voice_head = (s_voice_head + 1) % VOICE_EVT_QUEUE;
+        s_voice_count--;
+        had = true;
+    }
+    taskEXIT_CRITICAL(&s_voice_lock);
+    return had;
+}
+
+/* 上行录音环：16 kHz / mono / int16 = 32 KB/s。8 KB ≈ 256 ms 缓冲，
+ * 足够吸收一次 WiFi 抖动，又不至于让"松开后还要等一秒才发完"。 */
+#define AUDIO_TX_RING_BYTES (8 * 1024)
+static int16_t s_tx_ring[AUDIO_TX_RING_BYTES / sizeof(int16_t)];
+static portMUX_TYPE s_tx_lock = portMUX_INITIALIZER_UNLOCKED;
+static size_t s_tx_head;   /**< 读位置（采样） */
+static size_t s_tx_count;  /**< 已有采样数 */
+static bool s_tx_commit_pending;
+static uint32_t s_tx_dur_ms;
+static volatile bool s_tx_dropped; /**< 曾经丢过采样（诊断用） */
+
+bool net_link_audio_push(const int16_t *samples, size_t count) {
+    if (samples == NULL || count == 0) {
+        return false;
+    }
+    const size_t cap = AUDIO_TX_RING_BYTES / sizeof(int16_t);
+    bool ok = true;
+    taskENTER_CRITICAL(&s_tx_lock);
+    for (size_t i = 0; i < count; i++) {
+        if (s_tx_count == cap) {
+            /* 环满：丢最旧的采样（保证"最新的声音"能进去，ASR 更关心近处）。 */
+            s_tx_head = (s_tx_head + 1) % cap;
+            s_tx_count--;
+            s_tx_dropped = true;
+            ok = false;
+        }
+        s_tx_ring[(s_tx_head + s_tx_count) % cap] = samples[i];
+        s_tx_count++;
+    }
+    taskEXIT_CRITICAL(&s_tx_lock);
+    return ok;
+}
+
+size_t net_link_audio_pending(void) {
+    taskENTER_CRITICAL(&s_tx_lock);
+    const size_t n = s_tx_count;
+    taskEXIT_CRITICAL(&s_tx_lock);
+    return n;
+}
+
+bool net_link_audio_commit(uint32_t dur_ms) {
+    taskENTER_CRITICAL(&s_tx_lock);
+    s_tx_commit_pending = true;
+    s_tx_dur_ms = dur_ms;
+    taskEXIT_CRITICAL(&s_tx_lock);
+    return s_status.ws_connected;
+}
+
+/* 派活请求：只留最新一条（连点两次派活没有意义）。 */
+static portMUX_TYPE s_dispatch_lock = portMUX_INITIALIZER_UNLOCKED;
+static char s_dispatch_task[128];
+static bool s_dispatch_pending;
+static bool s_dispatch_confirm;
+
+bool net_link_send_dispatch(const char *task, bool confirm) {
+    if (task == NULL || task[0] == '\0' || !s_status.ws_connected) {
+        return false;
+    }
+    taskENTER_CRITICAL(&s_dispatch_lock);
+    strncpy(s_dispatch_task, task, sizeof(s_dispatch_task) - 1);
+    s_dispatch_task[sizeof(s_dispatch_task) - 1] = '\0';
+    s_dispatch_confirm = confirm;
+    s_dispatch_pending = true;
+    taskEXIT_CRITICAL(&s_dispatch_lock);
+    return true;
 }
 
 /*────────────────────────────────────────────────────────────────────────────
@@ -515,6 +639,141 @@ static bool ws_send_json(cJSON *root) {
     return sent == len;
 }
 
+/** 发一条**二进制**消息（WS 层 send_raw 同样不补 FIN，必须自己带上）。 */
+static bool ws_send_binary(const uint8_t *data, int len) {
+    if (s_ws == NULL || data == NULL || len <= 0) {
+        return false;
+    }
+    const int sent = esp_transport_ws_send_raw(s_ws,
+                                               WS_TRANSPORT_OPCODES_BINARY | WS_TRANSPORT_OPCODES_FIN,
+                                               (const char *)data, len, 1000);
+    if (sent != len) {
+        ESP_LOGW(TAG, "二进制发送失败（%d/%d）：%s", sent, len,
+                 esp_err_to_name(esp_transport_get_errno(s_ws)));
+    }
+    return sent == len;
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * M5 上行：录音分片 / asr_commit / dispatch
+ *
+ * 三个 flush 都只能在 net_task 里调（socket 写入不可并发）。
+ * 顺序很关键：**必须先把环里的录音全部发完，才发 asr_commit** ——
+ * 否则 bridge 会在收到最后几片之前就 commit，ASR 拿到的是截断的音频，
+ * 现象是"最后半句话总是识别不出来"。
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/** 每次最多发 1024 B（512 采样 = 32 ms 音频）：单帧小，心跳和下行帧不会被排在后面。 */
+#define AUDIO_TX_CHUNK_SAMPLES 512
+
+/** 每次 flush 最多发几片：实现要跟上 32 KB/s，同时别把一次循环卡太久（心跳会等）。 */
+#define AUDIO_TX_CHUNKS_PER_FLUSH 4
+
+/** 把环里的录音发出去（含 kind=0x03 首字节），返回本次发了几片。 */
+static int flush_pending_audio(void) {
+    if (s_ws == NULL) {
+        return 0;
+    }
+    int sent_chunks = 0;
+    static uint8_t frame[1 + AUDIO_TX_CHUNK_SAMPLES * 2];
+    while (sent_chunks < AUDIO_TX_CHUNKS_PER_FLUSH) {
+        size_t take;
+        taskENTER_CRITICAL(&s_tx_lock);
+        take = s_tx_count < AUDIO_TX_CHUNK_SAMPLES ? s_tx_count : AUDIO_TX_CHUNK_SAMPLES;
+        if (take > 0) {
+            const size_t cap = AUDIO_TX_RING_BYTES / sizeof(int16_t);
+            for (size_t i = 0; i < take; i++) {
+                const int16_t s = s_tx_ring[(s_tx_head + i) % cap];
+                frame[1 + i * 2] = (uint8_t)(s & 0xFF);
+                frame[2 + i * 2] = (uint8_t)((s >> 8) & 0xFF);
+            }
+            s_tx_head = (s_tx_head + take) % cap;
+            s_tx_count -= take;
+        }
+        taskEXIT_CRITICAL(&s_tx_lock);
+        if (take == 0) {
+            break;
+        }
+        frame[0] = 0x03; /* 上行录音分片（协议 §3） */
+        if (!ws_send_binary(frame, (int)(1 + take * 2))) {
+            /* 发失败：把这段塞回环头（不丢数据），下轮再试。 */
+            taskENTER_CRITICAL(&s_tx_lock);
+            const size_t cap = AUDIO_TX_RING_BYTES / sizeof(int16_t);
+            const size_t free_cnt = cap - s_tx_count;
+            const size_t back = take < free_cnt ? take : free_cnt;
+            if (back > 0) {
+                s_tx_head = (s_tx_head + cap - back) % cap;
+                for (size_t i = 0; i < back; i++) {
+                    const size_t idx = (s_tx_head + i) % cap;
+                    s_tx_ring[idx] = (int16_t)((uint16_t)frame[1 + i * 2] | ((uint16_t)frame[2 + i * 2] << 8));
+                }
+                s_tx_count += back;
+            }
+            taskEXIT_CRITICAL(&s_tx_lock);
+            break;
+        }
+        sent_chunks++;
+    }
+    return sent_chunks;
+}
+
+/** 录音发完后发 asr_commit（bridge 拼 WAV → /voice/hear → asr_text）。 */
+static void flush_pending_commit(void) {
+    bool pending;
+    uint32_t dur_ms;
+    taskENTER_CRITICAL(&s_tx_lock);
+    pending = s_tx_commit_pending && s_tx_count == 0;
+    dur_ms = s_tx_dur_ms;
+    if (pending) {
+        s_tx_commit_pending = false;
+    }
+    taskEXIT_CRITICAL(&s_tx_lock);
+    if (!pending) {
+        return;
+    }
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return;
+    }
+    cJSON_AddStringToObject(root, "t", "asr_commit");
+    cJSON_AddNumberToObject(root, "dur_ms", (double)dur_ms);
+    ESP_LOGI(TAG, "上行 asr_commit：dur=%" PRIu32 " ms", dur_ms);
+    ws_send_json(root);
+    cJSON_Delete(root);
+    if (s_tx_dropped) {
+        s_tx_dropped = false;
+        ESP_LOGW(TAG, "注意：本次录音有采样被丢弃（上行跟不上，识别质量会下降）");
+    }
+}
+
+/** 把派活请求发出去。 */
+static void flush_pending_dispatch(void) {
+    char task[sizeof(s_dispatch_task)];
+    bool confirm;
+    taskENTER_CRITICAL(&s_dispatch_lock);
+    const bool pending = s_dispatch_pending;
+    if (pending) {
+        strncpy(task, s_dispatch_task, sizeof(task) - 1);
+        task[sizeof(task) - 1] = '\0';
+        confirm = s_dispatch_confirm;
+        s_dispatch_pending = false;
+    }
+    taskEXIT_CRITICAL(&s_dispatch_lock);
+    if (!pending) {
+        return;
+    }
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return;
+    }
+    cJSON_AddStringToObject(root, "t", "dispatch");
+    cJSON_AddStringToObject(root, "task", task);
+    cJSON_AddBoolToObject(root, "confirm", confirm);
+    ESP_LOGI(TAG, "上行 dispatch：confirm=%d task=%s", (int)confirm, task);
+    ws_send_json(root);
+    cJSON_Delete(root);
+}
+
 static void send_hello(void) {
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
@@ -699,14 +958,48 @@ static void handle_text(const char *json, int len) {
                      cJSON_IsString(source) ? source->valuestring : "?");
         }
         snprintf(s_status.last_msg, sizeof(s_status.last_msg), "anim %s", anim_name[0] ? anim_name : "?");
+    } else if (strcmp(type, "asr_text") == 0) {
+        /* 识别结果：本机**不自动派活**，先上屏让用户确认（协议 §4 的确认闸）。
+         * 语音识别错一个字的代价可能是"把杯子洗了"变成"把杯子扔了"，
+         * 所以"识别 → 确认 → 派活"三拍不能省。 */
+        const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "text");
+        const char *t = cJSON_IsString(text) ? text->valuestring : "";
+        ESP_LOGI(TAG, "asr_text：%s", t);
+        push_voice_event(NET_VOICE_ASR_TEXT, NET_TASK_NEED_CONFIRM, t);
+        snprintf(s_status.last_msg, sizeof(s_status.last_msg), "asr_text(%d 字)", (int)strlen(t));
+    } else if (strcmp(type, "task") == 0) {
+        const cJSON *phase = cJSON_GetObjectItemCaseSensitive(root, "phase");
+        const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "text");
+        const char *ph = cJSON_IsString(phase) ? phase->valuestring : "";
+        const char *tx = cJSON_IsString(text) ? text->valuestring : "";
+        net_task_phase_t p = NET_TASK_ERROR;
+        if (strcmp(ph, "need_confirm") == 0) {
+            p = NET_TASK_NEED_CONFIRM;
+        } else if (strcmp(ph, "started") == 0) {
+            p = NET_TASK_STARTED;
+        } else if (strcmp(ph, "working") == 0) {
+            p = NET_TASK_WORKING;
+        } else if (strcmp(ph, "done") == 0) {
+            p = NET_TASK_DONE;
+        }
+        ESP_LOGI(TAG, "task：%s（%s）", ph, tx);
+        push_voice_event(NET_VOICE_TASK, p, tx);
+        snprintf(s_status.last_msg, sizeof(s_status.last_msg), "task %s", ph);
     } else if (strcmp(type, "pong") == 0) {
         /* 只用于刷新 s_last_rx_us，不用打印 */
     } else if (strcmp(type, "error") == 0) {
         const cJSON *code = cJSON_GetObjectItemCaseSensitive(root, "code");
         const cJSON *msg = cJSON_GetObjectItemCaseSensitive(root, "msg");
-        ESP_LOGE(TAG, "bridge 报错：%s/%s",
-                 cJSON_IsString(code) ? code->valuestring : "?",
-                 cJSON_IsString(msg) ? msg->valuestring : "?");
+        const char *cd = cJSON_IsString(code) ? code->valuestring : "?";
+        const char *mg = cJSON_IsString(msg) ? msg->valuestring : "?";
+        ESP_LOGE(TAG, "bridge 报错：%s/%s", cd, mg);
+        /* 语音链路的失败要立刻反映到 UI（用户刚松手，正等着看识别结果）。 */
+        if (strncmp(cd, "asr_", 4) == 0 || strcmp(cd, "recording_full") == 0) {
+            push_voice_event(NET_VOICE_ASR_FAIL, NET_TASK_ERROR, mg);
+        } else if (strcmp(cd, "dsh_busy") == 0 || strcmp(cd, "dispatch_failed") == 0 ||
+                   strcmp(cd, "dry_run") == 0) {
+            push_voice_event(NET_VOICE_TASK, NET_TASK_ERROR, mg);
+        }
     } else {
         ESP_LOGD(TAG, "忽略未知消息类型：%s", type);
     }
@@ -761,6 +1054,11 @@ static void ws_session_once(void) {
 
         /* 把 LVGL 任务排队的上行命令发出去（必须在 net_task 上下文里写） */
         flush_pending_cmd();
+        /* M5 上行：录音分片 → （环空后）asr_commit → dispatch。
+         * 每轮最多发几片，保证下行（帧/心跳）始终有机会被读到。 */
+        flush_pending_audio();
+        flush_pending_commit();
+        flush_pending_dispatch();
 
         /* 半开连接：15s 没有任何下行就主动断（契约 §2） */
         if (now_us - s_last_rx_us > WS_DEAD_TIMEOUT_MS * 1000) {
@@ -768,7 +1066,17 @@ static void ws_session_once(void) {
             break;
         }
 
-        const int n = esp_transport_read(s_ws, buf, sizeof(buf), WS_READ_TIMEOUT_MS);
+        /* 有录音要上行时用短超时：上行是 32 KB/s 的连续流，250 ms 一轮根本发不完
+         * （实测 2.8 s 的话就塞满 8 KB 环并丢采样）。短超时只在录音/待提交时生效，
+         * 空闲时仍是 250 ms，不额外费 CPU。 */
+        size_t tx_pending;
+        bool tx_commit;
+        taskENTER_CRITICAL(&s_tx_lock);
+        tx_pending = s_tx_count;
+        tx_commit = s_tx_commit_pending;
+        taskEXIT_CRITICAL(&s_tx_lock);
+        const int read_timeout_ms = (tx_pending > 0 || tx_commit) ? 20 : WS_READ_TIMEOUT_MS;
+        const int n = esp_transport_read(s_ws, buf, sizeof(buf), read_timeout_ms);
         if (n < 0) {
             ESP_LOGW(TAG, "读取失败：%s", esp_err_to_name(esp_transport_get_errno(s_ws)));
             break;

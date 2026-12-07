@@ -59,6 +59,33 @@ void ui_stage_refresh_audio(void);
  */
 void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc, int16_t anchor_x, int16_t anchor_y);
 
+/*────────────────────────────────────────────────────────────────────────────
+ * M5：确认闸（「识别出来的这句话，要不要派给 DSH？」）
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/**
+ * 确认回调：用户点了「派活」(approve=true) 或「算了」(approve=false)。
+ * @note 在 LVGL 任务上下文回调。
+ */
+void ui_stage_set_confirm_cb(void (*cb)(bool approve, void *user), void *user);
+
+/**
+ * 显示确认条（舞台底部两个大按钮：派活 / 算了）。
+ *
+ * 为什么要显式按钮而不是"点宠物=同意"：语音识别错一个字的代价可能很大
+ * （"把杯子洗了" vs "把杯子扔了"），确认必须是**明确的两个动作**，
+ * 且按钮要大到戴手套/盲按也能点中。
+ *
+ * @param text 待确认的文本（只用于日志/气泡，按钮文案是固定的）
+ */
+void ui_stage_show_confirm(const char *text);
+
+/** 隐藏确认条（派活/取消/超时后调用）。 */
+void ui_stage_hide_confirm(void);
+
+/** @return 确认条当前是否可见。 */
+bool ui_stage_confirm_visible(void);
+
 #ifdef __cplusplus
 }
 #endif

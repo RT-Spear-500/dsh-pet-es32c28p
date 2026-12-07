@@ -73,14 +73,54 @@ static bool boot_key_held(void) {
  * 共享 UI → 应用层回调（M1 只是打日志；M2 换成真正的业务）
  *──────────────────────────────────────────────────────────────────────────*/
 
+#define VOICE_CHUNK_SAMPLES 320 /**< 20 ms @ 16 kHz */
+#define VOICE_MAX_MS 10000      /**< 一句话最长 10 s，防止误按占满录音缓冲 */
+
+static volatile bool s_rec_active; /**< 录音进行中（LVGL 任务读，用来画进度） */
+static volatile bool s_rec_stop;   /**< 松开：录音任务看到就收尾 */
+static volatile int s_rec_level;   /**< 0..1000 峰值，给状态环 */
+static volatile uint32_t s_rec_ms;
+static TaskHandle_t s_voice_task;
+static char s_pending_asr[112]; /**< 已识别、等待确认的文本 */
 static void on_ptt_press(void *user) {
     (void)user;
-    ESP_LOGI(TAG, "[ptt] 按下 —— M2：这里开始录音");
+    /* M5：按住说话。前置条件在**LVGL 上下文**里检查（这里能直接更新 UI），
+     * 录音本身交给 voice_task —— 它要 20 ms 一拍地读 I2S，不能占着 LVGL 任务。 */
+    net_link_status_t st = {0};
+    net_link_get_status(&st);
+    if (st.state != NET_LINK_READY) {
+        ui_set_bubble_text("还没连上电脑，先等等");
+        return;
+    }
+    if (!audio_in_ready()) {
+        ui_set_bubble_text("麦克风不可用");
+        return;
+    }
+    if (s_rec_active) {
+        return;
+    }
+    /* 正在等确认时又按住说话 = 放弃这次确认，重新说一句。 */
+    if (ui_stage_confirm_visible()) {
+        ui_stage_hide_confirm();
+    }
+    s_rec_stop = false;
+    s_rec_level = 0;
+    s_rec_ms = 0;
+    s_rec_active = true;
+    ui_set_bubble_text("我在听…松开结束");
+    ui_set_mood(UI_MOOD_THINKING);
+    ui_set_status_ring(0);
+    xTaskNotifyGive(s_voice_task);
 }
 
 static void on_ptt_release(void *user) {
     (void)user;
-    ESP_LOGI(TAG, "[ptt] 松开 —— M2：这里结束录音并上送 ASR");
+    if (!s_rec_active) {
+        return;
+    }
+    s_rec_stop = true;
+    ui_set_bubble_text("识别中…");
+    ui_set_status_ring(1000);
 }
 
 static void on_menu_tap(void *user) {
@@ -91,6 +131,143 @@ static void on_menu_tap(void *user) {
 static void on_dock_item(int index, void *user) {
     (void)user;
     ESP_LOGI(TAG, "[dock] 第 %d 项被点击 —— M2：映射到 cmd.op", index);
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * M5：语音入口 —— 录音任务 + 识别结果 + 确认闸
+ *
+ * 三拍：
+ *   1) 按住「HOLD」→ voice_task 从 ES8311 ADC 读 16 kHz PCM，随手丢进
+ *      net_link 的上行环（net_task 分片发给 bridge）；
+ *   2) 松开 → asr_commit → bridge 调 ASR，回 `asr_text`；
+ *   3) 文字上屏 + 底部「派活 / 算了」两个大按钮 —— **识别结果必须经人确认**
+ *      才发给 DSH（错一个字的代价可能很大）。
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/** 录音任务：等通知 → 开 RX → 读 20 ms 一块 → 松手收尾 → asr_commit。 */
+static void voice_task(void *arg) {
+    (void)arg;
+    static int16_t chunk[VOICE_CHUNK_SAMPLES];
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (!audio_in_start()) {
+            ESP_LOGE(TAG, "[voice] 启动录音失败");
+            s_rec_active = false;
+            continue;
+        }
+        s_rec_ms = 0;
+        s_rec_stop = false;
+        ESP_LOGI(TAG, "[voice] 开始录音");
+        int timeouts = 0;
+        while (!s_rec_stop && s_rec_ms < VOICE_MAX_MS) {
+            const int got = audio_in_read(chunk, VOICE_CHUNK_SAMPLES);
+            if (got <= 0) {
+                if (++timeouts > 100) { /* 2 s 读不到数据 → 放弃（别卡死在这） */
+                    ESP_LOGW(TAG, "[voice] 录音读超时，提前收尾");
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+            timeouts = 0;
+            int peak = 0;
+            for (int i = 0; i < got; i++) {
+                const int v = chunk[i] < 0 ? -chunk[i] : chunk[i];
+                if (v > peak) {
+                    peak = v;
+                }
+            }
+            s_rec_level = (peak * 1000) / 32768;
+            if (s_rec_level > 1000) {
+                s_rec_level = 1000;
+            }
+            /* 上行环满时返回 false：不阻塞录音，只记日志（net_task 会追上）。 */
+            if (!net_link_audio_push(chunk, (size_t)got)) {
+                static bool warned;
+                if (!warned) {
+                    warned = true;
+                    ESP_LOGW(TAG, "[voice] 上行环满，采样被丢弃（网络跟不上）");
+                }
+            }
+            s_rec_ms += (uint32_t)((got * 1000) / 16000);
+        }
+        audio_in_stop();
+        s_rec_active = false;
+        s_rec_level = 0;
+        ESP_LOGI(TAG, "[voice] 录音结束：%u ms，上送 %.1f KB", (unsigned)s_rec_ms,
+                 (double)(s_rec_ms * 32) / 1000.0);
+        net_link_audio_commit(s_rec_ms);
+    }
+}
+
+/** 处理一条语音事件（LVGL 上下文）。 */
+static void handle_voice_event(const net_voice_event_t *ev) {
+    if (ev->type == NET_VOICE_ASR_TEXT) {
+        strncpy(s_pending_asr, ev->text, sizeof(s_pending_asr) - 1);
+        s_pending_asr[sizeof(s_pending_asr) - 1] = '\0';
+        /* 直接把识别文本原样上屏：**不要加「」括号** —— 字库只覆盖 GB2312
+         * 一级汉字 + ASCII + 常用全角标点，而「」不在里面，会渲染成方框。
+         * 确认与否交给底部两个按钮表达，气泡不需要再加装饰。 */
+        ui_set_bubble_text(s_pending_asr);
+        ui_set_mood(UI_MOOD_THINKING);
+        ui_set_status_ring(0);
+        ui_stage_show_confirm(s_pending_asr);
+        ESP_LOGI(TAG, "[voice] 识别结果：%s（等待确认）", s_pending_asr);
+    } else if (ev->type == NET_VOICE_ASR_FAIL) {
+        char line[128];
+        snprintf(line, sizeof(line), "没听清：%s", ev->text[0] ? ev->text : "再说一次？");
+        ui_set_bubble_text(line);
+        ui_set_mood(UI_MOOD_IDLE);
+        ui_set_status_ring(720);
+        ESP_LOGW(TAG, "[voice] 识别失败：%s", ev->text);
+    } else if (ev->type == NET_VOICE_TASK) {
+        switch (ev->phase) {
+            case NET_TASK_STARTED:
+                ui_set_mood(UI_MOOD_WORKING);
+                ui_set_bubble_text("派活了，我盯着");
+                break;
+            case NET_TASK_WORKING:
+                ui_set_mood(UI_MOOD_WORKING);
+                ui_set_bubble_text("干活中…");
+                break;
+            case NET_TASK_DONE:
+                ui_set_mood(UI_MOOD_HAPPY);
+                ui_set_bubble_text(ev->text[0] ? ev->text : "做完了");
+                ui_set_status_ring(1000);
+                dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE);
+                break;
+            case NET_TASK_NEED_CONFIRM:
+                /* 理论上不会走到（我们带 confirm=true 发起），保险起见提示一下 */
+                ui_set_bubble_text("bridge 要求确认（协议异常）");
+                break;
+            case NET_TASK_ERROR:
+            default:
+                ui_set_mood(UI_MOOD_IDLE);
+                ui_set_bubble_text(ev->text[0] ? ev->text : "派活失败");
+                ESP_LOGW(TAG, "[voice] 派活失败：%s", ev->text);
+                break;
+        }
+    }
+}
+
+/** 确认闸回调（LVGL 上下文）：approve=true 才真正发给 DSH。 */
+static void on_confirm(bool approve, void *user) {
+    (void)user;
+    if (approve) {
+        if (net_link_send_dispatch(s_pending_asr, true)) {
+            char line[128];
+            snprintf(line, sizeof(line), "已派活：%s", s_pending_asr);
+            ui_set_bubble_text(line);
+            ui_set_mood(UI_MOOD_WORKING);
+            ESP_LOGI(TAG, "[voice] 用户确认，已派活：%s", s_pending_asr);
+        } else {
+            ui_set_bubble_text("派活失败：网络断开");
+        }
+    } else {
+        ui_set_bubble_text("好，那就不派了");
+        ui_set_mood(UI_MOOD_IDLE);
+        ESP_LOGI(TAG, "[voice] 用户取消派活");
+    }
 }
 
 /* 从本地资源包里挑一个"点击回应"动画（名字前缀匹配），随机化避免每次一样。
@@ -260,6 +437,26 @@ static void lvgl_task(void *arg) {
             last_state = st.state;
         }
 
+        /* M5：语音事件（识别结果 / 派活进度）由网络任务入队，这里在 LVGL 上下文消费。
+         * 每拍都查：用户刚松手就等着看结果，慢一拍都会被感知成"卡"。 */
+        {
+            net_voice_event_t ev;
+            while (net_link_take_voice_event(&ev)) {
+                handle_voice_event(&ev);
+            }
+        }
+
+        /* 录音中：状态环当电平表用，气泡显示已录时长（每 15 拍≈450 ms 刷一次文字）。 */
+        if (s_rec_active) {
+            ui_set_status_ring(s_rec_level * 1000 / 1000 > 0 ? s_rec_level : 0);
+            if ((ticks % 15) == 0) {
+                char line[64];
+                snprintf(line, sizeof(line), "我在听…%u.%us", (unsigned)(s_rec_ms / 1000),
+                         (unsigned)((s_rec_ms % 1000) / 100));
+                ui_set_bubble_text(line);
+            }
+        }
+
         ticks++;
         /* 每 30 秒报一次心跳：上板时用它确认"任务没死、帧还在跑" */
         if ((ticks % 1000) == 0) {
@@ -367,6 +564,8 @@ void app_main(void) {
     ESP_LOGI(TAG, "时间%s（M2 接 SNTP / bridge 校时后才会显示时钟）",
              dsh_hal_esp32_time_valid() ? "已校准" : "未校准");
 
+
+
     /* 网络链路（Core0）。没有凭据文件时只打警告，屏幕照常工作。 */
     /* 帧解码器先起：网络一到就能解，不用等第一帧 */
     const esp_err_t dec_err = frame_decode_init();
@@ -409,6 +608,18 @@ void app_main(void) {
         ESP_LOGI(TAG, "音频状态：%s，音量 %d", as.muted ? "静音" : "有声", as.volume);
         /* UI 已经创建好了，把胶囊上的默认值刷成 NVS 里的真实值。 */
         ui_stage_refresh_audio();
+    }
+    /* M5 确认闸：识别结果要先过用户这一关才派活。 */
+    ui_stage_set_confirm_cb(on_confirm, NULL);
+
+    /* M5 录音任务：等 PTT 通知，读到 PCM 就塞上行环（Core0，和网络同核）。 */
+    if (audio_in_ready()) {
+        if (xTaskCreatePinnedToCore(voice_task, "voice", 4096, NULL, 4, &s_voice_task, 0) != pdPASS) {
+            ESP_LOGW(TAG, "录音任务创建失败（语音入口不可用）");
+            s_voice_task = NULL;
+        }
+    } else {
+        ESP_LOGW(TAG, "麦克风不可用，语音入口关闭");
     }
 
     const esp_err_t net_err = net_link_start();
