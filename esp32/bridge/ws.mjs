@@ -22,6 +22,8 @@ import { createServer } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { buildPcmChunk, splitPcmChunks } from './audio.mjs';
 import { FPS_TIERS } from './frames.mjs';
+import { summarizeTaskText, TASK_RESULT_SUMMARY_MAX_CP } from './dispatch.mjs';
+import { renderPanelHtml } from './panel.mjs';
 
 /** bridge 的协议实现版本（welcome.srv）。 */
 export const SRV_VERSION = '0.1.0';
@@ -96,6 +98,7 @@ export function isLoopAnimation(name) {
  * @param {object} opts.audio - 音频服务（audio.mjs）。
  * @param {object} opts.frames - 帧服务（frames.mjs）。
  * @param {object} opts.dispatcher - 派活器（dispatch.mjs）。
+ * @param {object} [opts.history] - 派活历史（history.mjs）；缺省 = 不记录（单测/嵌入场景）。
  * @param {() => {state: object, meta: object}} opts.getProjection - 取当前投影（永不为 null）。
  * @param {() => string} opts.getPetId - 当前宠物 id。
  * @param {() => object|null} [opts.getConfig] - 取缓存的合并配置（cmd 的 pet/todo/display 用）。
@@ -107,6 +110,7 @@ export function createBridgeWsServer(opts) {
   const log = logger.child('ws');
   const getProjection = opts.getProjection;
   const getConfig = opts.getConfig ?? (() => null);
+  const history = opts.history ?? null;
 
   /** 已连接会话。 */
   const sessions = new Set();
@@ -116,6 +120,8 @@ export function createBridgeWsServer(opts) {
   let shuttingDown = false;
   let heartbeatTimer = null;
   let failedAuthCount = 0;
+  /** 面板（普通 HTTP）鉴权失败计数：与 WS 分开记，日志里能区分攻击面。 */
+  let failedPanelAuthCount = 0;
 
   // ─────────────────────────────── 会话 ───────────────────────────────
 
@@ -280,11 +286,18 @@ export function createBridgeWsServer(opts) {
 
   /** 发 welcome（`state` 是完整快照，protocol.md §2）。 */
   function sendWelcome(session, projection = getProjection()) {
+    const ui = config.ui ?? {};
     session.sendJson({
       t: 'welcome',
       srv: SRV_VERSION,
       tick: TICK_MS,
       maxfps: session.maxFps(),
+      // 设备端 UI 节奏：字段名是**固件契约**（固件同事正在解析这两个字段，改名先对齐）。
+      // 值已在 config.mjs 里钳制：pageHoldMs [1500,60000]、pageHoldPerCharMs [0,2000]。
+      ui: {
+        pageHoldMs: ui.pageHoldMs ?? 10_000,
+        pageHoldPerCharMs: ui.pageHoldPerCharMs ?? 500,
+      },
       state: projection.state,
     });
     // welcome 之后立刻再推一条同内容的 `state`：设备可以把「首帧」与「后续更新」走同一条代码路径，
@@ -403,6 +416,109 @@ export function createBridgeWsServer(opts) {
     }
   }
 
+  /**
+   * 把一轮派活结论落进历史（写盘失败绝不影响派活结论）。
+   *
+   * @param {object} result - `dispatcher.run()` 的返回值。
+   * @param {{task: string, startedAt: string, finishedAt: string}} meta
+   */
+  function recordDispatchResult(result, meta) {
+    if (!history) return;
+    try {
+      const rawText = typeof result.text === 'string' ? result.text : '';
+      const fallback = result.ok ? '做完了' : '执行失败';
+      history.append({
+        startedAt: meta.startedAt,
+        finishedAt: meta.finishedAt,
+        task: meta.task,
+        ok: result.ok === true,
+        code:
+          typeof result.code === 'string' && result.code !== ''
+            ? result.code
+            : result.ok
+              ? 'completed'
+              : 'unknown',
+        durationMs: result.durationMs,
+        toolCalls: result.toolCalls,
+        textChars: Array.from(rawText).length,
+        // 面板看全文：这里刻意**不截断**
+        resultText: rawText,
+        summary: summarizeTaskText(rawText || fallback, TASK_RESULT_SUMMARY_MAX_CP),
+      });
+    } catch (error) {
+      log.warn('派活记录写入失败（已忽略，不影响派活结论）', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /**
+   * 发 task 的最终结论（done/error）。
+   *
+   * `text` 用 `summarizeTaskText` 压成 320×240 小屏可读的摘要（不再是半句硬截断）；
+   * 另带 3 个扩展字段（设备端会忽略，面板/日志/排障用）：
+   * `fullChars` 原始字数、`durationMs` 耗时、`steps` 工具步数。
+   *
+   * @param {object} session
+   * @param {object} result
+   * @param {string} fallbackText - result.text 为空时的兜底文案。
+   * @returns {string} 发出去的摘要（TTS 复用同一段文字）。
+   */
+  function sendTaskOutcome(session, result, fallbackText) {
+    const rawText = typeof result.text === 'string' && result.text !== '' ? result.text : fallbackText;
+    const summary = summarizeTaskText(rawText, TASK_RESULT_SUMMARY_MAX_CP);
+    session.sendJson({
+      t: 'task',
+      phase: result.ok ? 'done' : 'error',
+      text: summary,
+      fullChars: Array.from(String(result.text ?? '')).length,
+      durationMs: Number.isFinite(result.durationMs) ? Math.round(result.durationMs) : 0,
+      steps: Number.isInteger(result.toolCalls) ? result.toolCalls : 0,
+    });
+    return summary;
+  }
+
+  /**
+   * 派活结束后把摘要念一遍（设备在别处，光看文字不够）。
+   *
+   * 刻意复用自动朗读那套：`audio.speakToPcm()` + `streamPcm()` + `session.ttsFailures` 计数
+   * （连续 3 次失败置 `ttsDisabled`），**不另写一套重试/去重**。
+   *
+   * 顺序保证：调用方已经先 `sendJson(task{done|error})`，这里只 `void` 异步起语音 ——
+   * 语音慢、失败都绝不改变 task 消息顺序，也绝不把派活判成失败。
+   *
+   * @param {object} session
+   * @param {string} text - summarizeTaskText 的摘要。
+   */
+  function speakTaskSummary(session, text) {
+    if (!audio.enabled || config.audio.autoSpeak !== true) return;
+    if (session.ttsDisabled) return;
+    const say = typeof text === 'string' ? text.trim() : '';
+    if (say === '') return;
+    void (async () => {
+      try {
+        const { pcm, durationMs } = await audio.speakToPcm(say);
+        if (session.ws.readyState !== WebSocket.OPEN) return;
+        const outcome = await streamPcm(session, pcm);
+        log.info('朗读完成', { session: session.id, durationMs, outcome, source: 'dispatch' });
+        session.ttsFailures = 0;
+      } catch (error) {
+        session.ttsFailures += 1;
+        log.warn('朗读失败', {
+          session: session.id,
+          failures: session.ttsFailures,
+          error: error instanceof Error ? error.message : String(error),
+          source: 'dispatch',
+        });
+        if (session.ttsFailures === 1) session.fail('tts_failed', audio.summarizeError(error));
+        if (session.ttsFailures >= 3) {
+          session.ttsDisabled = true;
+          log.warn('本会话关闭自动朗读（连续失败 3 次）', { session: session.id });
+        }
+      }
+    })();
+  }
+
   /** 处理 dispatch：确认闸 → 子进程 → task{phase}。 */
   async function handleDispatch(session, msg) {
     const task = typeof msg.task === 'string' ? msg.task.trim() : '';
@@ -426,29 +542,34 @@ export function createBridgeWsServer(opts) {
     }
     // 先把 started 推下去：设备立刻看到"已开始"，不用等子进程第一行输出
     session.sendJson({ t: 'task', phase: 'started', text: clip(task, 80) });
+    const startedAt = new Date().toISOString();
     const result = await dispatcher.run({
       task,
       confirm: true,
       onProgress: (progress) => {
         if (progress.phase === 'working') {
-          session.sendJson({ t: 'task', phase: 'working', text: '干活中…' });
+          // text 已由 dispatch.mjs 按「距上次发送 >= 2s 或阶段变化」节流：
+          // 刚启动「干活中…」；运行中「干活中… 12s」；有工具调用「干活中… 12s·3步」。
+          session.sendJson({ t: 'task', phase: 'working', text: progress.text ?? '干活中…' });
         }
       },
     });
+    const finishedAt = new Date().toISOString();
+    // 先落历史（含失败/dry-run），面板才有完整记录；再发设备结论。
+    recordDispatchResult(result, { task, startedAt, finishedAt });
     if (result.code === 'dsh_busy') session.fail('dsh_busy', result.text);
     if (result.code === 'dry_run') {
-      // 安全默认：不真的执行，把"为什么没执行"如实告诉用户（不当成成功）
+      // 安全默认：不真的执行，把"为什么没执行"如实告诉用户（不当成成功）。
+      // 不念 TTS：dry-run 没真的干活，念一句"演练模式"只会打扰。
       session.fail('dry_run', 'dry-run：未真正执行（安全默认）');
       session.sendJson({ t: 'task', phase: 'error', text: 'dry-run：未真正执行' });
       log.warn('设备请求派活，但 bridge 处于 dry-run', { session: session.id });
       return;
     }
-    if (result.ok) {
-      session.sendJson({ t: 'task', phase: 'done', text: clip(result.text || '做完了', 160) });
-    } else {
-      session.sendJson({ t: 'task', phase: 'error', text: clip(result.text || '执行失败', 160) });
-      if (result.code === 'dispatch_failed') session.fail('dispatch_failed', '任务执行失败');
-    }
+    const summary = sendTaskOutcome(session, result, result.ok ? '做完了' : '执行失败');
+    // task{done|error} 已经同步入队（sendJson），这里再异步起语音：设备先看到结论，再听到声音。
+    speakTaskSummary(session, summary);
+    if (!result.ok && result.code === 'dispatch_failed') session.fail('dispatch_failed', '任务执行失败');
   }
 
   /**
@@ -954,6 +1075,142 @@ export function createBridgeWsServer(opts) {
     }
   }
 
+  // ───────────────────── 派活面板（普通 HTTP，token 鉴权） ─────────────────────
+
+  /**
+   * 面板顶部要显示的 bridge 状态快照（也是 `/panel.json` 的 `bridge` 字段）。
+   *
+   * @returns {object}
+   */
+  function buildPanelBridgeStatus() {
+    let state = {};
+    try {
+      state = getProjection()?.state ?? {};
+    } catch {
+      state = {};
+    }
+    const net = state.net && typeof state.net === 'object' ? state.net : {};
+    const pet = state.pet && typeof state.pet === 'object' ? state.pet : {};
+    const dispatchConfig = config.dispatch && typeof config.dispatch === 'object' ? config.dispatch : {};
+    return {
+      version: SRV_VERSION,
+      dshOk: net.ok === true,
+      rttMs: Number.isFinite(net.rtt) ? net.rtt : null,
+      devices: sessions.size,
+      pet: typeof pet.name === 'string' ? pet.name : '',
+      say: typeof pet.say === 'string' && pet.say !== '' ? pet.say : null,
+      dispatch: {
+        running: typeof dispatcher.isRunning === 'function' ? dispatcher.isRunning() === true : false,
+        dryRun: dispatchConfig.dryRun !== false,
+        permissionMode: typeof dispatchConfig.permissionMode === 'string' ? dispatchConfig.permissionMode : '',
+      },
+      listen:
+        listenAddr && typeof listenAddr === 'object'
+          ? { address: listenAddr.address, port: listenAddr.port }
+          : null,
+    };
+  }
+
+  /** 写一个普通 HTTP 纯文本响应（与 upgrade 前直接写 socket 的路径分开）。 */
+  function writePlainHttp(res, status, body = '') {
+    try {
+      res.writeHead(status, {
+        'content-type': 'text/plain; charset=utf-8',
+        'content-length': Buffer.byteLength(body),
+      });
+      res.end(body);
+    } catch {
+      /* 连接已断 */
+    }
+  }
+
+  /** 写一个 JSON 响应（面板数据，永不被缓存）。 */
+  function writeJsonHttp(res, status, payload) {
+    const body = JSON.stringify(payload);
+    try {
+      res.writeHead(status, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'content-length': Buffer.byteLength(body),
+      });
+      res.end(body);
+    } catch {
+      /* 连接已断 */
+    }
+  }
+
+  /**
+   * 普通 HTTP GET 路由（与 WebSocket upgrade 完全分流）。
+   *
+   * - `GET /panel?t=<token>` → 自包含 HTML 面板（内联 CSS/JS，不引外网资源）；
+   * - `GET /panel.json?t=<token>` → `{ok, now, rev, bridge, dispatches}`；
+   * - token 不对 → **401 纯文本**（复用 `tokenMatches`，与 WS 同一套恒定时间比较）；
+   * - 其余路径 → 404（绝不把 DSH 的无鉴权路由转发出去）；不做 POST。
+   */
+  function handleHttpRequest(req, res) {
+    let url;
+    try {
+      url = new URL(req.url ?? '/', 'http://bridge.invalid');
+    } catch {
+      writePlainHttp(res, 400, 'Bad Request');
+      return;
+    }
+    const pathname = url.pathname;
+    const method = String(req.method ?? 'GET').toUpperCase();
+    const isPanel = pathname === '/panel' || pathname === '/panel/' || pathname === '/panel.json';
+    if (!isPanel) {
+      // 只记 pathname：req.url 的 query 里可能带 token，日志不能泄露凭据
+      log.debug('拒绝普通 HTTP 请求', { method, path: pathname });
+      writeJsonHttp(res, 404, { ok: false, reason: 'not-found' });
+      return;
+    }
+    if (method !== 'GET') {
+      // 面板是只读的：不做 POST/PUT/DELETE
+      writePlainHttp(res, 405, 'Method Not Allowed');
+      return;
+    }
+    const supplied = url.searchParams.get('t');
+    if (!tokenMatches(config.token, supplied ?? '')) {
+      failedPanelAuthCount += 1;
+      if (failedPanelAuthCount === 1 || failedPanelAuthCount % 20 === 0) {
+        log.warn('拒绝未鉴权的面板请求', {
+          count: failedPanelAuthCount,
+          remote: req.socket.remoteAddress ?? '',
+          hadToken: supplied !== null,
+          path: pathname, // 同样不记 query
+        });
+      }
+      writePlainHttp(res, 401, 'Unauthorized');
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const dispatches = history ? history.list() : [];
+    const bridge = buildPanelBridgeStatus();
+    if (pathname === '/panel.json') {
+      writeJsonHttp(res, 200, {
+        ok: true,
+        now,
+        rev: history ? history.revision() : 0,
+        bridge,
+        dispatches,
+      });
+      return;
+    }
+    const html = renderPanelHtml({ token: String(supplied ?? ''), dispatches, bridge, now });
+    try {
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        'content-length': Buffer.byteLength(html),
+      });
+      res.end(html);
+    } catch {
+      /* 连接已断 */
+    }
+  }
+
   const server = {
     /**
      * 启动服务（只绑配置里那一块网卡的 IPv4）。
@@ -962,10 +1219,20 @@ export function createBridgeWsServer(opts) {
      */
     async start() {
       httpServer = createServer((req, res) => {
-        // HTTP 表面故意只有一个 404：绝不把 DSH 的无鉴权路由转发出去
-        log.debug('拒绝普通 HTTP 请求', { method: req.method ?? '', url: req.url ?? '' });
-        res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, reason: 'not-found' }));
+        // HTTP 表面：404（其余路径）+ /panel 与 /panel.json 两个 **token 保护** 的只读路由。
+        // WebSocket upgrade 走 httpServer 的 'upgrade' 事件，这里绝不碰。
+        try {
+          handleHttpRequest(req, res);
+        } catch (error) {
+          log.warn('处理普通 HTTP 请求抛错', {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          try {
+            res.destroy();
+          } catch {
+            /* ignore */
+          }
+        }
       });
       httpServer.headersTimeout = 10_000;
       httpServer.requestTimeout = 10_000;

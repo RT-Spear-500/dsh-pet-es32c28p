@@ -17,6 +17,7 @@
 #include "hal/hal.h"
 #include "sim_display.h"
 #include "ui/ui_app.h"
+#include "ui/ui_bubble.h" /* --page-hold / --page-per-char：分页停留时长自检 */
 #include "ui/fonts/dsh_pet_fonts.h"
 #include "ui/ui_stage.h" /* M5：--confirm 预览确认条 */
 #include "ui/ui_theme.h" /* 字库自检：extern 字体符号 */
@@ -42,6 +43,8 @@ typedef struct sim_options {
     ui_mood_t mood;        /**< --mood */
     int32_t ring;          /**< --ring：0..1000 */
     const char *bubble;    /**< --bubble：初始台词 */
+    uint32_t page_hold_ms;     /**< --page-hold：单页固定值/上限（默认 10000） */
+    uint32_t page_per_char_ms; /**< --page-per-char：每字毫秒，0 = 不按字数（默认 500） */
     bool font_check;       /**< --font-check：只做中文字库自检然后退出 */
 } sim_options_t;
 
@@ -100,7 +103,13 @@ static void print_usage(const char *argv0)
            "                       (zh = 40 chars -> two 14px lines; long = 164 chars -> 5 pages)\n"
            "  --mood <name>        idle|happy|thinking|working|sleeping\n"
            "  --ring <0..1000>     status ring permille (default 720)\n"
-"  --font-check         verify CJK font coverage (cmap lookup) and exit\n"
+           "  --font-check         verify CJK font coverage (cmap lookup) and exit\n"
+           "\n"
+           "Bubble paging timing (both modes; same policy bridge sends in welcome.ui):\n"
+           "  --page-hold <ms>     fixed hold per page, or the upper bound when\n"
+           "                       --page-per-char > 0 (default 10000, range 1500..60000)\n"
+           "  --page-per-char <ms> hold = this page's char count * ms, capped by --page-hold\n"
+           "                       (default 500; 0 = fixed hold; range 0..2000)\n"
            "\n"
            "Input / interaction helpers:\n"
            "  --tap x,y            inject one click at panel coordinates (e.g. 281,78 hits\n"
@@ -213,6 +222,20 @@ static int parse_args(int argc, char **argv, sim_options_t *opt)
                 return -1;
             }
             opt->ring = (int32_t)v;
+        } else if (strcmp(arg, "--page-hold") == 0 && i + 1 < argc) {
+            const long v = strtol(argv[++i], NULL, 10);
+            if (v < 1500 || v > 60000) {
+                fprintf(stderr, "[sim] --page-hold out of range (1500..60000)\n");
+                return -1;
+            }
+            opt->page_hold_ms = (uint32_t)v;
+        } else if (strcmp(arg, "--page-per-char") == 0 && i + 1 < argc) {
+            const long v = strtol(argv[++i], NULL, 10);
+            if (v < 0 || v > 2000) {
+                fprintf(stderr, "[sim] --page-per-char out of range (0..2000)\n");
+                return -1;
+            }
+            opt->page_per_char_ms = (uint32_t)v;
         } else {
             fprintf(stderr, "[sim] unknown or incomplete argument: %s\n", arg);
             print_usage(argv[0]);
@@ -552,6 +575,8 @@ int main(int argc, char **argv)
         .mood = UI_MOOD_IDLE,
         .ring = 720,
         .bubble = "Hi! I'm your desk pet.",
+        .page_hold_ms = 10000,     /* 与固件默认值一致 */
+        .page_per_char_ms = 500,   /* 与固件默认值一致 */
     };
 
     const int parsed = parse_args(argc, argv, &opt);
@@ -590,6 +615,10 @@ int main(int argc, char **argv)
         sim_display_shutdown();
         return 1;
     }
+
+    /* 分页停留时长：命令行优先，缺省与固件一致（10 s/页、500 ms/字）。
+     * 必须在第一次 ui_set_bubble_text() 之前设好 —— page_begin() 里就按它算本页时长。 */
+    ui_bubble_set_page_timing(opt.page_hold_ms, opt.page_per_char_ms);
 
     s_demo_mood = opt.mood;
     ui_set_mood(opt.mood);

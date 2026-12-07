@@ -98,6 +98,7 @@ PC 模拟器与烘焙管线见各自的 README。
 | M4.5 | 稳定性（长时间运行） | ✅ 中断看门狗（全双工 I2S RX 常开未消费）已定位并修复，coredump 已开、压测可复现（第 6 批 §6.7） |
 | M5 | 一句话任务（按住说话 → ASR → 派活）+ 确认闸 | ✅ **已上板验证（含真派活）**：按住 HOLD 录音（16 kHz 上行）→ bridge `/voice/hear` → 识别文本上屏 → 底部「派活/算了」确认闸 → `dispatch` 真跑 `dsh headless` 并回 progress（第 7 批；dry-run 已关，启动用 `bridge/start-bridge.ps1`） |
 | M5.5 | 语音播报（TTS 下行）+ 长文本气泡 | ✅ **已上板验证**：bridge 合成 13.6 s 长句 → `kind=0x02` 分片 → 设备 32 KB 环流式播放 + 逐片 `audio_ack`（`outcome:"ok"`）；气泡三档排版（16px 单行 / 14px 两行 / 超长分页 + 进度条）（第 8~9 批） |
+| M5.6 | 派活回馈 + 记录面板 | ✅ **已上板/端到端验证**：working 每 2 s 带秒数与工具步数（`干活中… 12s·3步`）、结果按句读摘要（≤100 码点，不再半句硬截断）、完成后 TTS 念摘要；bridge 新增 `/panel?t=<token>` 网页面板 + `/panel.json`，最近 50 条派活落盘 `dispatch-history.jsonl`；分页停留 1.2 s → 默认 10 s（`ui.pageHoldMs` / `ui.pageHoldPerCharMs` 可配）（第 10 批） |
 
 **待硬件确认（不影响软件进度）**
 

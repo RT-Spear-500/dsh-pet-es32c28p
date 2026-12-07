@@ -7,6 +7,7 @@
 #define DSH_PET_SHARED_UI_BUBBLE_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "lvgl.h"
 
@@ -16,6 +17,15 @@ extern "C" {
 
 /** 创建气泡（含小尾巴与左侧头像点）。parent 是根屏幕。 */
 void ui_bubble_create(lv_obj_t *parent);
+
+/**
+ * 分页停留时长策略：per_char_ms>0 时按"本页字符数*per_char_ms"算，fixed_ms 作为上下限兜底。
+ *
+ * 默认 10000 ms/页 + 500 ms/字；入参会被钳制到安全区间（fixed 1500..60000，
+ * per_char 0..2000），fixed_ms==0 视为"未配置"回到默认 10000，并且每页至少停 1500 ms。
+ * 改动从**下一场台词**的下一页开始生效，不会打断已经打出来的当前页。
+ */
+void ui_bubble_set_page_timing(uint32_t fixed_ms, uint32_t per_char_ms);
 
 /**
  * 设置台词并启动打字机效果（UTF-8 安全，不会截断多字节字符）。

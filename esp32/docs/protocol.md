@@ -16,6 +16,8 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
 - `token` 是 32 位十六进制随机串，写在 `bridge/config.local.json`（不入库），设备首次配网时由用户输入或由配网接口下发。
 - token 不匹配：服务端在 upgrade 前直接回 401 并断开，**不进入 WebSocket**，也不返回任何版本/能力信息（不泄露服务指纹）。
 - 设备侧 TLS：v1 不做（同一局域网、token 鉴权、DSH 那侧始终 loopback）。若以后要跨网，再上 `wss://` + 自签证书 + 证书指纹固定。
+- 同一个端口另有 **给人在手机/电脑上看的只读 HTTP 面板**（`GET /panel?t=<token>`、`GET /panel.json?t=<token>`，
+  复用同一把 token、非 GET 一律拒绝）；它不属于设备协议，设备不必实现，WebSocket upgrade 与普通 HTTP 完全分流。
 
 ---
 
@@ -25,7 +27,8 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
 设备                                          bridge
  │── TCP/WS 连接（带 token）──────────────────▶│
  │── {"t":"hello","fw":"0.1.0","w":320,"h":240,"caps":["frame","pcm","asr"]} ▶│
- │◀──────────── {"t":"welcome","srv":"0.1.0","tick":30,"maxfps":15,"state":{…}} │
+ │◀──────────── {"t":"welcome","srv":"0.1.0","tick":30,"maxfps":15,
+ │              "ui":{"pageHoldMs":10000,"pageHoldPerCharMs":500},"state":{…}} │
  │◀──────────── {"t":"state", …}   （之后每次 DSH 状态变化推一条）              │
  │── {"t":"ping","ts":123} ──────────────────▶│
  │◀──────────── {"t":"pong","ts":123}                                          │
@@ -34,6 +37,11 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
 - `hello` 必须在连接建立后 **2 秒内**发出，否则 bridge 关闭连接。
 - `welcome` 里的 `state` 是**当前完整状态快照**，设备拿它做冷启动渲染，不必再拉一次。
 - `maxfps` 由 bridge 下发（依据实测 WLAN 质量），设备不得自行超发 `frame_ack`。
+- `welcome.ui` 下发设备端文字/页面的显示节奏（bridge 侧由 `config.ui` 钳制后下发，设备按此渲染即可）：
+  - `pageHoldMs`：一屏文字的**保底停留时间**（毫秒），bridge 钳制到 `[1500, 60000]`，缺省 `10000`；
+  - `pageHoldPerCharMs`：**每多一个字符**追加的停留时间（毫秒/字），bridge 钳制到 `[0, 2000]`，缺省 `500`；
+  - 设备可用 `pageHoldMs + pageHoldPerCharMs × 字数` 估算一页应停留多久；两个字段名是跨端契约，不要改名；
+  - 旧固件忽略该对象即可（§3 的前向兼容）。
 - 心跳：设备每 **5 秒**发 `ping`；bridge 连续 **15 秒**收不到任何消息即判死并关闭。设备侧同样在 15 秒无下行时主动重连（用于发现半开连接）。
 
 ---
@@ -70,19 +78,45 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
 
 | t | 字段 | 说明 |
 |---|---|---|
-| `welcome` | `srv`, `tick`, `maxfps`, `state` | §2 |
+| `welcome` | `srv`, `tick`, `maxfps`, `ui`, `state` | §2。`ui: {pageHoldMs, pageHoldPerCharMs}` 是设备端 UI 节奏（钳制后的值，见 §2） |
 | `pong` | `ts` | 心跳回应 |
 | `state` | `state` | 完整状态快照（结构见 §7）。**变化即推，不限频率**，设备自行丢弃过期的 |
 | `anim` | `name`, `fps`, `loop`(bool), `source` | 指示设备播某个动画。`source:"local"` = 本地已有帧，直接从 TF 卡播；`source:"stream"` = bridge 随后会推帧 |
 | `say` | `text`, `ttl_ms` | 气泡文字（可带打字机效果） |
 | `toast` | `text`, `level` | 一闪而过的提示（如"已派活"、"网络抖了"） |
-| `task` | `phase`, `text` | 派活进度。`phase` ∈ `need_confirm`/`started`/`working`/`done`/`error` |
+| `task` | `phase`, `text`, 以及 done/error 上的扩展字段 | 派活进度。`phase` ∈ `need_confirm`/`started`/`working`/`done`/`error`。见下方 §5.1 |
 | `asr_text` | `text`, `final`(bool) | 语音识别结果；`final:false` 是中间结果（v1 只有 final） |
 | `error` | `code`, `msg` | 协议级错误，设备应显示并记录 |
 
 bridge → 设备的**二进制**消息：
 - `kind = 0x01` 帧（布局见 `docs/frame-format.md` §4）
 - `kind = 0x02` PCM 播放分片：`[u8 kind][u32 seq][u16 rate][u8 ch][u8 bits][u32 len][int16 pcm…]`
+
+### 5.1 `task` 的进度与结果（派活回馈契约）
+
+设备屏小，bridge 对派活回馈做了两层收敛（**字段名是跨端契约**）：
+
+| phase | `text` 语义 |
+|---|---|
+| `need_confirm` | 待确认的任务摘要（≤60 码点） |
+| `started` | 任务摘要（≤80 码点） |
+| `working` | **真实进度，最多每 2 秒一条**：刚启动 `干活中…`；运行中 `干活中… 12s`；有工具调用 `干活中… 12s·3步`（步数 = 已发生的工具调用数）。节流规则：距上次发送 ≥2000ms 或粗粒度阶段变化，事件再多也不会刷屏 |
+| `done` | 结果摘要：清洗 markdown、压缩空白、第一段优先、按码点截断到 **100**（含 `…`），尽量断在句号/逗号后，**不再出现半句话** |
+| `error` | 错误摘要（同上规则，错误信息也清 markdown） |
+
+`done` / `error` 消息可额外带三个**设备可忽略**的扩展字段（面板与排障用）：
+
+```jsonc
+{ "t":"task", "phase":"done", "text":"…摘要…", "fullChars":887, "durationMs":20400, "steps":5 }
+```
+
+- `fullChars`：原始结果字数（码点，未截断）；
+- `durationMs`：本次派活耗时；
+- `steps`：工具调用步数。
+
+设备按 §3 忽略不认识的字段即可；**不要**用 `text` 做"完整答案"假设 —— 全文在 bridge 的 HTTP 面板
+（`GET /panel?t=<token>`，非设备协议）与 `dispatch-history.jsonl` 里。派活成功时 bridge 还可能把这段摘要
+念一遍（TTS，取决于 `audio.autoSpeak` 配置），设备无需额外处理。
 
 ---
 
@@ -168,6 +202,9 @@ dsh-pet 的 `say` 叶子**不会自己过期**：它只记"最近说过什么"�
 | 6 | 不单独下发 `say`，气泡文本只走 `state.pet.say` | 两个来源会闪两次 | 以 `state` 为唯一气泡真源；`say` 类型保留但不用 |
 | 7 | `pet`/`home` 命令为近似实现 | dsh-pet 的点击回应/回家是渲染端本地行为，**没有 HTTP 路由** | `pet` → 随机点播 `animations.clicks`；`home` → 走 `position` 回角落 |
 | 8 | 派活任务文本经 **stdin** 传入（`dsh headless ... -`），不走命令行参数 | Windows 上 `dsh` 是 `.cmd` 垫片：Node 24 用 `shell:false` 直接 spawn 会 `EINVAL`；而经 `cmd.exe` 传任务文本时，`& | % "` 都是注入面 | 定论：**任务文本永不上命令行**；`taskDelivery:"argv"` 模式在 `.cmd` 垫片下主动拒绝 |
+| 9 | `welcome` 新增 `ui: {pageHoldMs, pageHoldPerCharMs}` | 设备端文字页需要按字数估算停留时间，原协议没有下发渠道 | 定论：随 `welcome` 下发（bridge 侧 `config.ui` 钳制），字段名是跨端契约；旧固件忽略即可 |
+| 10 | `task{working}` 有真实进度（≤2s 一条、带秒数/步数）；`task{done\|error}` 的 `text` 是 100 码点摘要，另带 `fullChars`/`durationMs`/`steps` 扩展字段 | 原实现只有一句"干活中…" + 160 字硬截断，设备干等且看不到全文 | 定论：进度节流 + 摘要化；扩展字段设备可忽略，全文走 bridge 面板/JSONL |
+| 11 | 同端口新增 `GET /panel`、`GET /panel.json`（token 保护、只读） | 设备屏太小，派活全文没地方看 | 定论：非设备协议；复用同一把 token，WS upgrade 与普通 HTTP 分流，不新增端口 |
 
 ### 两条实现层面的经验（值得写进契约）
 

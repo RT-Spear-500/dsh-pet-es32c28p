@@ -1038,11 +1038,29 @@ static void handle_text(const char *json, int len) {
     if (strcmp(type, "welcome") == 0) {
         const cJSON *srv = cJSON_GetObjectItemCaseSensitive(root, "srv");
         const cJSON *maxfps = cJSON_GetObjectItemCaseSensitive(root, "maxfps");
+        /* welcome.ui：气泡分页停留策略（bridge 契约：pageHoldMs / pageHoldPerCharMs）。
+         * 只解析、不钳制 —— 钳制/兜底在 ui_bubble_set_page_timing() 里做，
+         * 设备侧 0 表示"bridge 没配这个字段"，由 main 决定是否覆盖默认值。 */
+        const cJSON *ui = cJSON_GetObjectItemCaseSensitive(root, "ui");
+        const cJSON *hold = (ui != NULL) ? cJSON_GetObjectItemCaseSensitive(ui, "pageHoldMs") : NULL;
+        const cJSON *per_char =
+            (ui != NULL) ? cJSON_GetObjectItemCaseSensitive(ui, "pageHoldPerCharMs") : NULL;
         s_status.state = NET_LINK_READY;
         s_status.ws_connected = true;
         ESP_LOGI(TAG, "welcome：srv=%s maxfps=%d —— 协议会话建立",
                  cJSON_IsString(srv) ? srv->valuestring : "?",
                  cJSON_IsNumber(maxfps) ? maxfps->valueint : -1);
+        if (ui != NULL) {
+            /* 负数/非数字一律当"没配"：0 = 不按字数（固定时长），是有效配置。 */
+            if (cJSON_IsNumber(hold) && hold->valuedouble > 0) {
+                s_status.page_hold_ms = (uint32_t)hold->valuedouble;
+            }
+            if (cJSON_IsNumber(per_char) && per_char->valuedouble >= 0) {
+                s_status.page_hold_per_char_ms = (uint32_t)per_char->valuedouble;
+            }
+            ESP_LOGI(TAG, "welcome.ui：分页停留 pageHoldMs=%" PRIu32 " pageHoldPerCharMs=%" PRIu32,
+                     s_status.page_hold_ms, s_status.page_hold_per_char_ms);
+        }
         snprintf(s_status.last_msg, sizeof(s_status.last_msg), "welcome srv=%s",
                  cJSON_IsString(srv) ? srv->valuestring : "?");
         /* 新协议会话 = 新的推流：bridge 的 seq 从 1 重新计数，必须清掉旧会话的

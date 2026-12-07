@@ -57,6 +57,124 @@ const STDERR_TAIL_CHARS = 8 * 1024;
 /** 事件流单行上限（与 headless 的 32 KiB/行对齐，再留余量）。 */
 const EVENT_LINE_MAX_CHARS = 64 * 1024;
 
+/** 派活结果摘要上限（码点）：320×240 小屏上两行读得下。 */
+export const TASK_RESULT_SUMMARY_MAX_CP = 100;
+/** working 进度的最小发送间隔（ms）：设备小屏刷太快没有意义。 */
+export const WORKING_PROGRESS_INTERVAL_MS = 2000;
+
+/** 按码点数（不是 UTF-16 长度）数字符，emoji 不会被算成 2。 */
+export function countCodePoints(text) {
+  return Array.from(String(text ?? '')).length;
+}
+
+/** 压缩空白：段落内的换行与连续空白 → 单个空格。 */
+function collapseWhitespace(text) {
+  return String(text ?? '').replace(/\s+/gu, ' ').trim();
+}
+
+/**
+ * 去掉一段 markdown 的**装饰**（保留文字本身）。
+ *
+ * 只处理会出现在"模型最终答复"里的常见形态：标题井号、引用、列表符号、分隔线、
+ * 加粗/斜体/删除线、行内代码、链接/图片。代码内容保留（模型经常把结论写进代码块）。
+ */
+function stripMarkdownDecorations(segment) {
+  return String(segment)
+    // 代码围栏行（``` / ~~~，可带语言名）：只删围栏本身，代码内容保留
+    .replace(/^[ \t]*(?:```|~~~).*$/gm, '')
+    // 标题井号 / 引用 / 无序列表 / 有序列表
+    .replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, '')
+    .replace(/^[ \t]*>[ \t]?/gm, '')
+    .replace(/^[ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+/gm, '')
+    // 分隔线（--- / *** / ___）
+    .replace(/^[ \t]*(?:[-*_][ \t]*){3,}$/gm, '')
+    // 加粗 / 删除线 / 行内代码
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/__(.+?)__/g, '$1')
+    .replace(/~~(.+?)~~/g, '$1')
+    .replace(/`([^`]*)`/g, '$1')
+    // 斜体 *x* / _x_（两侧符号必须紧贴非空白，避免误删乘号/下划线标识符）
+    .replace(/(^|\s)\*(?!\s)([^*\n]+?)\*(?=\s|$)/g, '$1$2')
+    .replace(/(^|\s)_(?!\s)([^_\n]+?)_(?=\s|$)/g, '$1$2')
+    // 图片 / 链接 → 只留文字
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    // 行尾硬换行空格
+    .replace(/[ \t]+$/gm, '');
+}
+
+/** 段里是否有"实际内容"（字母/数字；纯标点或纯装饰不算）。 */
+function hasReadableContent(text) {
+  return /[\p{L}\p{N}]/u.test(text);
+}
+
+/** 一段是否只是 markdown 标题行（`# 标题`，可多行）；纯标题不算"内容段落"。 */
+function isHeadingOnly(segment) {
+  const lines = String(segment ?? '')
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== '');
+  return lines.length > 0 && lines.every((line) => /^[ \t]{0,3}#{1,6}[ \t]+\S/.test(line));
+}
+
+/** 码点截断 + 尽量断在句子/分句边界之后（返回总长 ≤ maxCp，含省略号）。 */
+function truncateAtBoundary(text, maxCp) {
+  const points = Array.from(String(text ?? ''));
+  if (points.length <= maxCp) return points.join('');
+  if (maxCp <= 1) return points.slice(0, Math.max(0, maxCp)).join('');
+  // 给省略号留 1 个码点，保证总长不超过 maxCp
+  const budget = maxCp - 1;
+  const head = points.slice(0, budget);
+  const boundary = /[\s。！？；，,.;!?]/u;
+  // 从后往前找边界，但至少保留一半内容，避免"切到只剩一个字 + …"
+  const minKeep = Math.ceil(head.length / 2);
+  let keep = -1;
+  for (let i = head.length - 1; i >= minKeep; i -= 1) {
+    if (boundary.test(head[i])) {
+      keep = i + 1;
+      break;
+    }
+  }
+  const body = keep > 0 ? head.slice(0, keep) : head;
+  return `${body.join('').replace(/[ \t]+$/u, '')}…`;
+}
+
+/**
+ * 把 DSH 的最终文本压成**适合 320×240 小屏**的摘要（纯函数，便于单测）。
+ *
+ * 规则：
+ * 1. 多个连续空白/换行压成单个空格；去掉 markdown 的 `#`、`**`、`` ` ``、行首 `- ` 等装饰（保留文字）；
+ * 2. **第一段优先**（第一个空行前）——小屏最该先看到结论；纯标题行（`## 总结`）不算内容段落会跳过；
+ *    若第一段太长、或清洗后没有实际内容（纯符号/分隔线），退回整段；
+ * 3. 按**码点**截断到 maxCp，截断补 `…`，尽量切在 `。！？；，,.;!? ` 之后，找不到再硬切。
+ *
+ * @param {string} text - DSH 的原始最终文本（可含 markdown）。
+ * @param {number} [maxCp=100] - 摘要上限（码点，含省略号）。
+ * @returns {string} 可直接发给设备的短句。
+ */
+export function summarizeTaskText(text, maxCp = TASK_RESULT_SUMMARY_MAX_CP) {
+  const raw = String(text ?? '');
+  const cap = Number.isFinite(maxCp) ? Math.max(0, Math.floor(maxCp)) : TASK_RESULT_SUMMARY_MAX_CP;
+  if (raw.trim() === '' || cap === 0) return '';
+
+  // 1) 先按空行分段（段内换行留给空白压缩）
+  const paragraphs = raw
+    .split(/\r?\n[ \t]*\r?\n/)
+    .filter((p) => p.trim() !== '')
+    .map((p) => ({ text: collapseWhitespace(stripMarkdownDecorations(p)), headingOnly: isHeadingOnly(p) }))
+    .filter((p) => p.text !== '');
+  if (paragraphs.length === 0) return '';
+
+  // 2) 第一段优先；纯标题行（`## 总结` 之类）不是内容段落，跳过它取第一段正文。
+  //    第一段正文太长 / 没有实际内容时，退回整段。
+  const firstBody = paragraphs.find((p) => !p.headingOnly && hasReadableContent(p.text));
+  const first = firstBody ?? paragraphs[0];
+  const firstUsable = hasReadableContent(first.text) && countCodePoints(first.text) <= cap;
+  const picked = firstUsable ? first.text : collapseWhitespace(paragraphs.map((p) => p.text).join(' '));
+
+  // 3) 智能断句截断
+  return truncateAtBoundary(picked, cap);
+}
+
 /** 派活参数不合法（配置/环境问题，不是任务本身失败）。 */
 export class DispatchConfigError extends Error {
   constructor(message) {
@@ -449,7 +567,11 @@ export function createDispatcher(opts) {
       let lineBuffer = '';
       let stderrTail = '';
       let sawEvent = false;
-      let progressPhase = '';
+      /** 最近一次 working 进度发送时间（0 = 还没发过）。 */
+      let lastProgressAt = 0;
+      /** 粗粒度进度阶段：'' → 'run' → 'tool'；阶段变化允许立即补发一条。 */
+      let progressStage = '';
+      let progressTimer = null;
 
       // 任务只从 stdin 送进来（默认 taskDelivery="stdin"）：子进程不再读命令行上的用户输入。
       // 文档口径：`-` 位置参数 = 从 stdin 读任务，管道内容逐字（含换行）作为任务文本。
@@ -473,27 +595,58 @@ export function createDispatcher(opts) {
       }, dispatchConfig.timeoutMs ?? 300_000);
       // 故意不 unref：超时计时器必须在"除了它没有别的 handle"时也能把进程叫醒去杀子进程
 
-      const emitProgress = (phase, text) => {
-        if (phase === progressPhase) return;
-        progressPhase = phase;
+      /** 当前 working 进度文案（刚启动 → 带秒数 → 有工具调用再带步数）。 */
+      const buildWorkingProgress = () => {
+        const snapshot = collector ? collector.snapshot() : { toolCalls: 0 };
+        const elapsedMs = Math.max(0, Date.now() - startedAt);
+        const elapsedSec = Math.floor(elapsedMs / 1000);
+        const steps = Number(snapshot.toolCalls ?? 0) || 0;
+        const base = elapsedSec > 0 ? `干活中… ${elapsedSec}s` : '干活中…';
+        return {
+          text: steps > 0 ? `${base}·${steps}步` : base,
+          elapsedMs,
+          steps,
+          stage: steps > 0 ? 'tool' : 'run',
+        };
+      };
+
+      /**
+       * 给设备补发 working 进度（设备小屏，不许刷屏）。
+       *
+       * 节流规则：距上次发送 >= 2s，**或**粗粒度阶段变化（'run' → 'tool'，一次任务最多多一条）
+       * 才真的发；因此任意两条 working 至少相隔 2s 是常态，最长每 2s 一条。
+       * 收尾（done/error）不走这里，仍由 settle 发最后一条。
+       */
+      const postWorking = ({ force = false } = {}) => {
+        if (settled) return;
+        const progress = buildWorkingProgress();
+        const now = Date.now();
+        const stageChanged = progress.stage !== progressStage;
+        if (!force && !stageChanged && now - lastProgressAt < WORKING_PROGRESS_INTERVAL_MS) return;
+        lastProgressAt = now;
+        progressStage = progress.stage;
         try {
-          o.onProgress?.({ phase, ...(text === undefined ? {} : { text }) });
+          o.onProgress?.({ phase: 'working', text: progress.text, elapsedMs: progress.elapsedMs, steps: progress.steps });
         } catch (error) {
           logger.warn('进度回调抛错（已忽略）', { error: error instanceof Error ? error.message : String(error) });
         }
       };
 
-      const collector = createNdjsonCollector({
+      let collector = null;
+      collector = createNdjsonCollector({
         onEvent: (event) => {
           sawEvent = true;
-          if (event.type === 'session' || event.type === 'status' || event.type === 'text' || event.type === 'tool_call') {
-            emitProgress('working');
-          }
+          // 事件只用来"催促"进度，真正的节流在 postWorking 里：事件再多也不会刷屏。
+          postWorking();
           if (event.type === 'tool_call' && typeof event.tool === 'string') {
             logger.debug('派活工具调用', { tool: event.tool });
           }
         },
       });
+
+      // 兜底节拍：事件稀疏（模型长时间思考）时也保证每 2 秒左右有一条进度，
+      // 别让设备盯着"干活中…"干等 20 秒。
+      progressTimer = setInterval(() => postWorking(), 1000);
 
       const handleLine = (line) => {
         const event = parseNdjsonLine(line);
@@ -508,6 +661,8 @@ export function createDispatcher(opts) {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (progressTimer) clearInterval(progressTimer);
+        progressTimer = null;
         current = null;
         const durationMs = Date.now() - startedAt;
         const result = { sessionId: '', ...resultPatch, durationMs };
@@ -538,6 +693,9 @@ export function createDispatcher(opts) {
         },
         child,
       };
+
+      // 子进程起来了就先给一条"干活中…"（刚启动文案），别让设备等第一行事件。
+      postWorking({ force: true });
 
       child.stdout?.on('data', (chunk) => {
         lineBuffer += decoder.write(chunk);

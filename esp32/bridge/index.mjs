@@ -23,6 +23,7 @@ import { createLogger, maskToken, sleep } from './log.mjs';
 import { createDshPetClient, DshTimeoutError, DshUnreachableError, PetApiError } from './dsh-pet.mjs';
 import { choosePetId, createStateProjector, listPetInstances, projectState } from './state-projector.mjs';
 import { createDispatcher } from './dispatch.mjs';
+import { createDispatchHistory } from './history.mjs';
 import { createAudioService } from './audio.mjs';
 import { createFrameService } from './frames.mjs';
 import { createBridgeWsServer } from './ws.mjs';
@@ -306,6 +307,10 @@ async function main() {
     log.warn('派活命令不可用（届时设备派活会直接报错）', { error: planned.error });
   }
 
+  // 派活历史：内存最近 50 条 + 追加写 dispatch-history.jsonl（已 gitignore），面板与排障用。
+  const history = createDispatchHistory({ logger: logger.child('history') });
+  history.load();
+
   const projector = createStateProjector({ getPet: () => ({ id: pet.id, name: pet.name }) });
 
   // ────────────── 与 DSH 的运行态 ──────────────
@@ -425,6 +430,7 @@ async function main() {
     audio,
     frames,
     dispatcher,
+    history,
     getProjection: () => projection,
     getPetId: () => pet.id,
     getConfig: () => cachedConfig,
@@ -439,6 +445,11 @@ async function main() {
   }
   // 这一行是验收/排障用的固定格式，别改格式（测试脚本与 README 都按它 grep）
   log.info(`listening ${listen.url.replace('/?t=<token>', '')} (bindIp=${listen.address}, port=${listen.port}, wildcard=false)`);
+  // 面板地址给用户抄（同一端口/同一 token；不打印 token 明文）
+  log.info(
+    `派活面板 http://${listen.address}:${listen.port}/panel?t=<token>（token 见 config.local.json；` +
+      '手机/另一台电脑连同一 Wi-Fi 用浏览器打开）',
+  );
 
   log.info('bridge 已就绪', {
     version: '0.1.0',

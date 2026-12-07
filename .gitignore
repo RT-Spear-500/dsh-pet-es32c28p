@@ -72,6 +72,8 @@ esp32/assets-out/*/*
 # bridge 的 Node 依赖与本地凭据
 esp32/bridge/node_modules/
 esp32/bridge/config.local.json
+# 派活记录（任务原文/结果全文属于本地数据，面板读它；不入库）
+esp32/bridge/dispatch-history.jsonl
 
 # ── IDE / 编辑器 ──
 .idea/

@@ -56,6 +56,10 @@ typedef struct net_link_status {
     char pet_anim[24];        /**< 当前动画名，如 "待机呼吸休闲" */
     int8_t work;              /**< 工作状态档位（0=闲，越大越忙；-1 未知） */
     bool sleeping;            /**< 是否进入睡眠 */
+
+    /* ── bridge 在 welcome.ui 里下发的气泡分页停留策略（0 = 没配，设备用默认值）── */
+    uint32_t page_hold_ms;          /**< 每页固定停留 / 按字数时的上限（毫秒） */
+    uint32_t page_hold_per_char_ms; /**< 每字毫秒；0 = 不按字数，用固定值 */
 } net_link_status_t;
 
 /**

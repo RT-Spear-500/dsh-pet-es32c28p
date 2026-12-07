@@ -38,8 +38,22 @@
 #define TYPEWRITER_PERIOD_MS 28
 /** 分页时整段要翻好几页，仍按 28ms/字打字要等十几秒；加快到 14ms。 */
 #define TYPEWRITER_PERIOD_PAGED_MS 14
-/** 每页打完停留多久再翻页：够看清两行，又不至于等到不耐烦。 */
-#define PAGE_HOLD_MS 1200
+
+/**
+ * 分页停留时长的**默认值**；真正的值可由 ui_bubble_set_page_timing() 配置。
+ *
+ * 【为什么可配】用户反馈 1.2 s 翻一页太快，长句还没读完就跳走了；而"多久算够"
+ * 同时取决于这一页有多少字、以及用户自己的阅读节奏 —— 编译期常量满足不了。
+ * 于是策略交给 bridge 在 welcome.ui 里下发：per_char_ms>0 时按"本页字数×每字毫秒"
+ * 随页长缩放，fixed_ms 当固定值或上限；拿不到配置时用下面这组默认值
+ * （10 s/页 + 500 ms/字），保证长句默认就能读完。
+ */
+#define PAGE_HOLD_DEFAULT_MS 10000
+#define PAGE_HOLD_PER_CHAR_DEFAULT_MS 500
+/** 兜底钳制区间：bridge 配错也不会把气泡卡死（太长）或闪成幻灯片（太短）。 */
+#define PAGE_HOLD_MIN_MS 1500
+#define PAGE_HOLD_MAX_MS 60000
+#define PAGE_HOLD_PER_CHAR_MAX_MS 2000
 
 /**
  * 气泡里最多排几行（两行 small 共 34px，46px 的气泡放得下）。
@@ -86,6 +100,12 @@ static size_t s_page_no;    /**< 当前是第几页（从 1 开始，收尾时�
 static fit_budget_t s_fit;  /**< 当前台词生效的排版预算 */
 static bool s_paged;        /**< 当前台词是否分页 */
 static bool s_done;         /**< 当前台词是否已全部展示完 */
+
+/* 分页停留策略（ui_bubble_set_page_timing 写入，page_begin 读取）：
+ * fixed 是"固定值 / 上限"，per_char 是"每字毫秒"（0 = 不按字数）。
+ * 只在 page_begin() 里读，所以配置中途变化不影响当前页，只作用于下一页。 */
+static uint32_t s_page_hold_ms = PAGE_HOLD_DEFAULT_MS;
+static uint32_t s_page_per_char_ms = PAGE_HOLD_PER_CHAR_DEFAULT_MS;
 
 /** 返回 UTF-8 码点占用的字节数（只看首字节，足够安全）。 */
 static size_t utf8_seq_len(unsigned char lead)
@@ -239,6 +259,37 @@ static void label_show_prefix(void)
     progress_update();
 }
 
+/**
+ * 按当前策略算"这一页该停多久"（毫秒）。
+ *
+ * 规则（bridge 契约）：per_char_ms>0 → hold = clamp(本页码点数 × per_char_ms, 1500, fixed_ms)；
+ * per_char_ms==0 → hold = clamp(fixed_ms, 1500, 60000)。下限 1.5 s 是"再快也得看清"
+ * 的兜底，上限 60 s 防止配置把气泡卡成永久不动。
+ */
+static uint32_t page_hold_for(size_t page_cp)
+{
+    uint32_t hold;
+    if (s_page_per_char_ms > 0) {
+        /* 按字数放大后再用 fixed 封顶：长页多停、短页少停，但都不会超过上限。 */
+        hold = (uint32_t)page_cp * s_page_per_char_ms;
+        if (hold < PAGE_HOLD_MIN_MS) {
+            hold = PAGE_HOLD_MIN_MS;
+        }
+        if (hold > s_page_hold_ms) {
+            hold = s_page_hold_ms;
+        }
+    } else {
+        hold = s_page_hold_ms;
+    }
+    if (hold < PAGE_HOLD_MIN_MS) {
+        hold = PAGE_HOLD_MIN_MS;
+    }
+    if (hold > PAGE_HOLD_MAX_MS) {
+        hold = PAGE_HOLD_MAX_MS;
+    }
+    return hold;
+}
+
 /** 从 start 开始一页：切页尾、按该页真实高度排版、清空打字进度。 */
 static void page_begin(size_t start)
 {
@@ -248,17 +299,25 @@ static void page_begin(size_t start)
     s_cp_shown = 0;
     s_page_no++;
 
+    /* 本页码点数 × 每字毫秒 = 停留时长（分成两行的一页最多三十几个汉字，量一次在微秒级）。
+     * flip 是**单次**定时器，每页都要重设 period；否则会沿用上一页（或初始默认）的时长。 */
+    const size_t page_cp = count_codepoints(s_page_end) - count_codepoints(s_page_start);
+    const uint32_t hold_ms = page_hold_for(page_cp);
+    lv_timer_set_period(s_flip, hold_ms);
+
     lv_point_t size;
     measure_span(s_page_start, s_page_end, s_fit.font, &size);
     /* 按"整页"的高度排版而不是按"已打出的字"排版：两行页写到一半时不会上下跳。 */
     layout_label(size.y, s_fit.font);
     label_show_prefix();
 
-    /* 分页边界留一行 INFO：上板时看串口就能确认"长台词到底翻没翻页"、某一页多了/少了字。
+    /* 分页边界留一行 INFO：上板时看串口就能确认"长台词到底翻没翻页"、某一页多了/少了字，
+     * 以及**这一页实际会停多久**（核对 bridge 下发的分页策略有没有生效）。
      * 只在分页档才打（每页一行），普通两行档不刷。 */
     if (s_paged) {
-        dsh_hal_log(DSH_HAL_LOG_INFO, "ui.bubble", "page %u bytes %u..%u of %u", (unsigned)s_page_no,
-                    (unsigned)s_page_start, (unsigned)s_page_end, (unsigned)s_len);
+        dsh_hal_log(DSH_HAL_LOG_INFO, "ui.bubble", "page %u bytes %u..%u of %u hold %ums",
+                    (unsigned)s_page_no, (unsigned)s_page_start, (unsigned)s_page_end,
+                    (unsigned)s_len, (unsigned)hold_ms);
     }
 }
 
@@ -378,12 +437,36 @@ void ui_bubble_create(lv_obj_t *parent)
     lv_timer_pause(s_typer);
 
     /* 翻页计时器只跑一次就自停：auto_delete 必须关掉，否则 LVGL 会把 repeat_count
-     * 用完的计时器直接 delete，后面就没得复用了。 */
-    s_flip = lv_timer_create(flip_cb, PAGE_HOLD_MS, NULL);
+     * 用完的计时器直接 delete，后面就没得复用了。period 只是初值，page_begin()
+     * 会按当前分页策略（每页字数/固定值）重新设。 */
+    s_flip = lv_timer_create(flip_cb, PAGE_HOLD_DEFAULT_MS, NULL);
     lv_timer_set_auto_delete(s_flip, false);
     lv_timer_pause(s_flip);
 
     s_done = true;
+}
+
+void ui_bubble_set_page_timing(uint32_t fixed_ms, uint32_t per_char_ms)
+{
+    /* 钳制集中放在 API 这层：bridge 下发什么值都进不来"0 秒闪页"或"5 分钟卡一页"。
+     * fixed_ms==0 视为"没配置"，回默认值（而不是被下限钳成 1.5 s）。 */
+    if (fixed_ms == 0) {
+        fixed_ms = PAGE_HOLD_DEFAULT_MS;
+    }
+    if (fixed_ms < PAGE_HOLD_MIN_MS) {
+        fixed_ms = PAGE_HOLD_MIN_MS;
+    } else if (fixed_ms > PAGE_HOLD_MAX_MS) {
+        fixed_ms = PAGE_HOLD_MAX_MS;
+    }
+    if (per_char_ms > PAGE_HOLD_PER_CHAR_MAX_MS) {
+        per_char_ms = PAGE_HOLD_PER_CHAR_MAX_MS;
+    }
+    s_page_hold_ms = fixed_ms;
+    s_page_per_char_ms = per_char_ms;
+
+    /* 一行 INFO：上板时能直接确认"bridge 下发的配置到底生效没有"，省得和 bridge 互相猜。 */
+    dsh_hal_log(DSH_HAL_LOG_INFO, "ui.bubble", "page timing: fixed %ums, per-char %ums (0 = off)",
+                (unsigned)fixed_ms, (unsigned)per_char_ms);
 }
 
 /**

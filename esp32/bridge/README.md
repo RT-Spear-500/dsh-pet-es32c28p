@@ -19,7 +19,11 @@
 
 **为什么不让设备直连 DSH**：DSH 的 dsh-pet 路由是**本机回环、无鉴权**的（61 条路由，谁连上谁就能操作
 桌宠、读配置、发聊天）。设备在局域网里，网线另一头可能是任何一台机器。bridge 是把"无鉴权的本机服务"
-与"有鉴权的局域网设备"隔开的唯一一道墙：它只绑一块网卡、只要一个 32 位 hex token、HTTP 面只有一个 404。
+与"有鉴权的局域网设备"隔开的唯一一道墙：它只绑一块网卡、只要一个 32 位 hex token、HTTP 面只有 404
+与两个 **token 保护的只读面板路由**（`/panel`、`/panel.json`，见 §7.5）。
+
+> 派活回馈：设备屏小，`task{done}` 只显示 100 字摘要；**全文与历史**在 HTTP 面板
+> `http://<电脑 IP>:8790/panel?t=<token>` 里看（同一端口、同一把 token，不新增端口）。
 
 ---
 
@@ -34,9 +38,11 @@
 | `state-projector.mjs` | 把 dsh-pet 的完整 `PollState` 压成 `protocol.md §7` 的 14 个字段 |
 | `frames.mjs` | 扫描 `assets-out/`、组 `kind=0x01` 帧、最新覆盖式推流泵、fps 自适应 |
 | `audio.mjs` | TTS：mp3/wav → ffmpeg → 16k mono PCM16（磁盘缓存）；ASR：上行 PCM → WAV |
-| `dispatch.mjs` | 确认闸 + `dsh headless --json` 子进程 + NDJSON 事件 → `task{phase}` |
-| `ws.mjs` | WS 服务端：upgrade 前鉴权、hello/welcome、心跳、限流、各 `t` 的分发 |
-| `test/` | 五个自测脚本（见 §11）；`config.test.json` 是公开假凭据夹具 |
+| `dispatch.mjs` | 确认闸 + `dsh headless --json` 子进程 + NDJSON 事件 → `task{phase}`；含进度节流与结果摘要 `summarizeTaskText` |
+| `history.mjs` | 派活历史：内存最近 50 条 + `dispatch-history.jsonl` 追加写（启动回填，写盘失败不影响派活） |
+| `panel.mjs` | 派活面板：自包含 HTML（内联 CSS/JS，无外网资源）+ 表格渲染纯函数 |
+| `ws.mjs` | WS 服务端：upgrade 前鉴权、hello/welcome、心跳、限流、各 `t` 的分发、`/panel` HTTP 路由 |
+| `test/` | 六个自测脚本（见 §11）；`config.test.json` 是公开假凭据夹具 |
 
 依赖只有 [`ws`](https://github.com/websockets/ws) 一个；运行需要 **Node ≥ 20**（实测 24.21.0），
 不需要构建步骤。
@@ -112,12 +118,15 @@ INFO [bridge] bindIp=auto → 本次绑定 10.193.3.106（仍然只绑一块网�
 INFO [bridge/main] DSH 可达 {"baseUrl":"http://127.0.0.1:58428/dsh-pet-7340","counter":179645…,"rttMs":28}
 INFO [bridge/main] 目标宠物 {"reason":"startup","id":"main","name":"蓝毛小女仆","display":"none",…}
 INFO [bridge/main] 初始状态已就绪 {"counter":179645…,"pet":"蓝毛小女仆","say":null,"anim":null,"work":"working"}
+INFO [bridge/history] 派活历史已加载 {"filePath":"…\\esp32\\bridge\\dispatch-history.jsonl","lines":0,"kept":0,"max":50,"created":true}
 INFO [bridge/main] listening ws://192.168.1.23:8790 (bindIp=192.168.1.23, port=8790, wildcard=false)
+INFO [bridge/main] 派活面板 http://192.168.1.23:8790/panel?t=<token>（token 见 config.local.json；…）
 INFO [bridge/ws]   设备连接 {"session":"7fa4d9cd","remote":"192.168.1.50","total":1}
 INFO [bridge/ws]   设备已握手 {"fw":"0.1.0","screen":"320x240","caps":["frame","pcm","asr"],"localAnims":12}
 ```
 
 `listening …` 这一行是固定格式（验收脚本/排障都 grep 它），`wildcard=false` 是第二道自检的结果。
+`派活面板 …` 一行给出面板地址（token 是占位符，不会打印明文）。
 
 DSH 没开也能启动：日志会写 `DSH 不可达`，设备连上来看到 `net.ok=false`，bridge 每秒重探，连上后自动补配置与状态。
 
@@ -135,6 +144,8 @@ DSH 没开也能启动：日志会写 `DSH 不可达`，设备连上来看到 `n
 | `port` | `8790` | `0` = 系统分配端口，只建议配合 `bindIp=127.0.0.1` 自测 |
 | `dshBase` | `http://127.0.0.1:58428/dsh-pet-7340` | dsh-pet 的基址，**必须回环**（防把无鉴权路由挂到外网） |
 | `maxfps` | `15` | 推流 fps 上限；实际档位在 15/12/8 里按 `frame_ack.decode_ms` 自适应 |
+| `ui.pageHoldMs` | `10000` | 设备端文字页的**保底停留时间**（ms）。随 `welcome.ui` 下发，钳制 `[1500,60000]`；字段名是固件契约 |
+| `ui.pageHoldPerCharMs` | `500` | 设备端**每字追加**停留时间（ms/字）。随 `welcome.ui` 下发，钳制 `[0,2000]`；字段名是固件契约 |
 | `petId` | `""`（自动） | 想固定显示哪只宠物就填它的 id；空 = `main` → 配置里第一只 |
 | `assetsDir` | `esp32/assets-out` | 烘焙产物目录（相对 `esp32/bridge/`） |
 | `ffmpeg` | 本机绝对路径 | TTS 转码用；不存在时音频功能自动关闭且启动时 WARN |
@@ -170,7 +181,8 @@ node index.mjs --config <path> --bindIp <ipv4> --port <n> --assets <dir> --dsh-b
 | 监听面过大 | `assertBindIp` 只接受本机网卡上的具体 IPv4；`0.0.0.0`/`::`/`*`/空串全部拒绝启动；`listen()` 之后再断言一次实际地址，不一致就退出 |
 | 无鉴权访问 | WS 在 **upgrade 之前**校验 `?t=`：sha256 后 `timingSafeEqual`（长度不泄漏、不短路）；不匹配回裸 `HTTP/1.1 401` 并断开，**不进入 WebSocket、不回任何版本/能力信息** |
 | 日志泄露凭据 | 启动横幅只打 `token: abcd…ef01`；401 日志只记"有没有带 token"（`hadToken`），不记 token 本身 |
-| DSH 路由外泄 | HTTP 面**只有 404**。不反代、不转发、没有静态目录、没有 `/state` 透传 |
+| DSH 路由外泄 | HTTP 面只有 404 + 两个 **token 保护的只读面板路由**（`/panel`、`/panel.json`，见 §7.5）。不反代、不转发、没有静态目录、没有 `/state` 透传 |
+| 面板泄露任务内容 | 面板复用同一把 `config.token`（`tokenMatches`：sha256 + `timingSafeEqual`，长度不泄漏）；token 错回 **401 纯文本**；只读（非 GET 直接 405/404，不做事）；面板 HTML 自包含、不引外网资源 |
 | 任务注入 | 派活的任务文本只走 **stdin**，命令行上只有白名单校验过的固定参数（见 §7.2） |
 | 误派活 | 设备不带 `confirm:true` 时 bridge 只回 `task{phase:"need_confirm"}`，不 spawn；首次真跑还要显式关 `dryRun` |
 | 强杀 | 超时/取消用 `taskkill /T /F` 杀整棵进程树，避免 dsh 拉起的工具进程变孤儿 |
@@ -369,27 +381,83 @@ dsh --profile headless --json --permission-mode workspace-write --approval-polic
 - `dispatch.taskDelivery: "argv"` 只为逐字复现文档示例/测试而留：**只允许在 bin 解析到真 `.exe`、不经
   cmd 垫片时使用**，否则直接报错（宁可不支持，也不给注入留口）。
 
-### 7.3 事件流 → 设备进度
+### 7.3 事件流 → 设备进度（working 有真实进度，结果不再硬截断）
 
 `--json` 把 stdout 换成 NDJSON，事件类型：`session` / `status` / `text` / `thinking` / `tool_call` /
 `tool_result` / `final`，外加回合外失败的 `error`（这种流没有 `final`）。bridge 的映射：
 
-| 事件 | 动作 |
+| 时机 | 发给设备的 `task` |
 |---|---|
-| 第一行任意已知事件 | 推 `task{phase:"working"}` |
-| `final` 且 `reason.kind === "completed"` 且进程 exit 0 | 推 `task{phase:"done", text: final.text}` |
-| `final` 且 `reason.kind === "error"` | 推 `task{phase:"error", text: reason.error.message}` |
-| 只有 `error` 事件（无 `final`）、或非 0 退出、或空输出 | 推 `task{phase:"error", text: <stderr 最后一行/退出码>}` |
-| 超时 / 取消 | 杀进程树，推 `task{phase:"error"}` |
+| 子进程起来后 | 立刻 `phase:"working", text:"干活中…"`（不等到第一行事件） |
+| 运行期间（有事件时 / 1s 兜底节拍） | **最多每 2 秒**一条 `working`：`干活中… 12s`；有工具调用时 `干活中… 12s·3步`（步数取 collector 的 `toolCalls`）。节流规则 = **距上次发送 ≥ 2000ms 或粗粒度阶段变化**（`run`→`tool`，最多多一条），事件再多也不刷屏 |
+| `final` 且 `reason.kind === "completed"` 且进程 exit 0 | `phase:"done"`，`text = summarizeTaskText(final.text, 100)` |
+| `final` 且 `reason.kind === "error"`、只有 `error` 事件、非 0 退出、空输出 | `phase:"error"`，`text` 同样先过 `summarizeTaskText`（错误信息也清 markdown） |
+| 超时 / 取消 | 杀进程树 → `phase:"error"` |
+| 派活真正结束（done 或 error 分支） | 若 `audio.autoSpeak`：把**摘要**交 TTS 念一遍（`void` 异步、不 await；失败只 WARN，不影响 `task` 消息顺序与派活结论；dry-run 不念） |
+
+**结果消息的扩展字段**（设备端按协议忽略，面板/日志/排障用）：
+
+```jsonc
+{ "t":"task", "phase":"done", "text":"…摘要…", "fullChars":887, "durationMs":20400, "steps":5 }
+```
+
+**摘要规则（`summarizeTaskText(text, maxCp=100)`，纯函数、有单测）**：
+
+1. 连续空白/换行压成单个空格；去掉 markdown 装饰（`#` 标题、`**`/`__` 粗体、`` ` `` 行内代码、
+   行首 `- ` 列表、`>` 引用、分隔线、链接只留文字）——**保留文字**；
+2. **第一段优先**（第一个空行前；纯标题行 `## 总结` 会跳过取第一段正文）；第一段太长或没有实际内容时退回整段；
+3. 按**码点**截断到 `maxCp`（含 `…`，emoji 不会被切成半个），尽量切在 `。！？；，,.;!? ` 之后，
+   找不到再硬切 —— 不再出现"半句话"。
 
 **成功判定严格按文档**：`exit 0` **且** `final.reason.kind === 'completed'` 才算成功；只有 `text` 事件
-不算（模型可能中途失败/被截断）。`stderr` 只留尾部 8KB，其余写 WARN 日志。
+不算（模型可能中途失败/被截断）。`stderr` 只留尾部 8KB，其余写 WARN 日志。完整结果（不截断）见 §7.5 面板。
 
 ### 7.4 失败码
 
 `confirm_required`（未确认）、`dry_run`（安全默认）、`dsh_busy`（已有任务在跑）、`dispatch_timeout`、
 `spawn_failed`、`dispatch_config`（PATH 找不到 dsh / 参数非法）、`dispatch_failed`（模型/runner 失败）、
 `cancelled`。设备侧统一按 `task{phase:"error"}` 展示。
+
+### 7.5 看派活记录：HTTP 面板 + `dispatch-history.jsonl`（**看全文就靠它**）
+
+设备只有 320×240，派活结果只能显示 100 字摘要。**完整历史与全文（不截断）** 在 bridge 的 HTTP 面板里看：
+
+```
+http://<电脑的局域网 IP>:8790/panel?t=<token>
+```
+
+**怎么找 IP / token：**
+
+- **局域网 IP**：在电脑上跑 `ipconfig`，看「无线局域网适配器 WLAN」下的 **IPv4 地址**（如 `192.168.1.23`）；
+  或者直接看 bridge 启动日志的 `listening ws://192.168.1.23:8790 …` 一行 —— `ws://` 与 `:8790` 之间就是。
+  也可以由 `config.local.json` 的 `"bindIp": "auto"` 自动选，日志会打出实际绑定的地址。
+- **token**：`esp32/bridge/config.local.json` 里的 `token`（32 位 hex）—— 就是设备配对用的那一把，别外传。
+- **怎么看**：手机（或另一台电脑）连**同一个 Wi-Fi**，浏览器打开上面的地址即可。端口和 WS 一样是 8790，
+  **不新增端口**；面板每 3 秒自动刷新，320px 宽的手机屏也能看（统计项自动换行、表格横向滚动）。
+
+**面板内容：**
+
+- 顶部：bridge 版本 / DSH 是否可达 / 已连接设备数 / 当前 `say` / 派活是否在跑 / 刷新时间；
+- 表格：时间、任务（截断到 40 字，`title` 里有全文）、结果 ✅/❌（失败带错误码）、耗时、工具步数、字数；
+  每行的「全文」可以展开看 `resultText` **原始全文**（`<details>`）；
+- `GET /panel.json?t=<token>`：给脚本/curl 用，返回
+  `{ok, now, rev, bridge:{version,dshOk,devices,say,dispatch,…}, dispatches:[{id,startedAt,finishedAt,task,ok,code,durationMs,toolCalls,textChars,resultText,summary}]}`；
+- **鉴权**：与 WS 共用 `config.token`（`tokenMatches` 恒定时间比较），token 不对直接 **401 纯文本**；
+  只读（不做 POST）；除这两个路由外仍是 404，WebSocket upgrade 路径不受影响。
+
+**也可以直接看文件**（面板打不开 / 想 grep 原始数据时）：
+
+```powershell
+# 最新一条记录（每行一条 JSON，追加写）
+Get-Content esp32\bridge\dispatch-history.jsonl | Select-Object -Last 1
+```
+
+- 路径：`esp32/bridge/dispatch-history.jsonl`（**已加进仓库根 `.gitignore`**：任务原文与结果属于本地数据，不入库）；
+- 启动时读**最后 50 条**回填内存（面板只显示这 50 条），文件本身是**追加写、保留全部历史**；
+- 字段：`id` / `startedAt` / `finishedAt`（ISO）/ `task` / `ok` / `code` / `durationMs` / `toolCalls` /
+  `textChars` / `resultText`（全文，不截断）/ `summary`（发给设备的摘要）；
+- 想清空历史：停 bridge 后删掉这个文件即可（下次启动自动重建空文件）。dry-run、失败、超时也会记一行，
+  方便事后排查"上次派活到底怎么了"。
 
 ---
 
@@ -408,6 +476,8 @@ pet.say 变化 / bridge 自己的提示
 - 缓存：`<sha256(text|voice|rate)>.pcm` 落在 `%LOCALAPPDATA%\dsh-pet-bridge\tts-cache`（仓库外），
   原子写（先 `.tmp` 再 rename），同文本并发只合成一次；
 - 同一时刻只播一段（新语音到达时上一段没播完则丢弃新段，日志 debug）；
+- **派活结束也会念摘要**：`task{done|error}` 发完之后，若 `audio.autoSpeak` 开着，把摘要走同一条 TTS 路径念
+  一遍（`void` 异步、不 await；dry-run 不念；失败只 WARN 且失败计数与自动朗读共用，连续 3 次失败关闭本会话朗读）；
 - 连续失败 3 次 → 本会话关闭自动朗读，避免每拍都报错；
 - 设备 ack 超时 5s 视为播不出来，中止本段。
 
@@ -459,7 +529,7 @@ bridge 用最接近的公开路由做到"PC 端有同样反应"，而不是假�
 
 ## 11. 自测与验收
 
-五个脚本互相独立，全部**不需要真实硬件**；只有 `fake-device` 会起一个真 bridge 进程并连真 DSH
+六个脚本互相独立，全部**不需要真实硬件**；只有 `fake-device` 会起一个真 bridge 进程并连真 DSH
 （DSH 没开也能过：welcome 里 `net.ok=false`）。`audio-selfcheck` 会调本机 ffmpeg（不出声、不碰 DSH）。
 
 ```bash
@@ -467,11 +537,12 @@ cd esp32/bridge
 npm install
 
 node test/dispatch-dry-run.mjs   # 派活：命令拼装/确认闸/dryRun/NDJSON/超时/并发（假 spawn，不真跑 dsh）
+node test/dispatch-feedback.mjs  # 派活回馈：结果摘要/派活历史/面板 HTML 转义/config.ui 钳制（纯函数）
 node test/frames-selfcheck.mjs   # 帧：临时目录造动画，校验 manifest 与逐字节布局、丢帧、循环、缺帧
 node test/audio-selfcheck.mjs    # 音频：WAV 头/分片布局/录音封包/真 ffmpeg 转码 + 磁盘缓存命中
 node test/security-check.mjs     # 安全：通配绑定拒绝、401、HTTP 404、日志脱敏
 node test/fake-device.mjs        # 端到端：拉起 bridge，走 hello→welcome→state→ping→pong
-npm test                         # 五连跑
+npm test                         # 六连跑
 ```
 
 `test/config.test.json` 是夹具：token 是公开假值、`bindIp: "127.0.0.1"`、`port: 0`（系统分配）、
@@ -501,6 +572,14 @@ npm test                         # 五连跑
    （重复会让气泡闪两次）。`say` 消息保留给以后桥侧一次性提示用。
 7. **`pet` / `home` 的近似实现**（见 §9）：文档要求"调 dsh-pet 的菜单动作"，但这两个在 dsh-pet 里
    没有 HTTP 路由，只能按公开路由做等价反应。
+8. **`welcome.ui` 下发设备端 UI 节奏**：`docs/protocol.md §2` 原本没有该字段；固件需要
+   `pageHoldMs` / `pageHoldPerCharMs` 两个值（字段名是**固件契约**），bridge 从 `config.ui` 钳制后放进
+   `welcome.ui`。属于 v1 的向后兼容扩展（设备旧固件忽略未知字段即可）。
+9. **派活进度与结果摘要**：`working` 从"只有一句干活中…"改成**最多每 2 秒**带秒数/步数；`done`/`error`
+   的 `text` 从 160 字硬截断改成 `summarizeTaskText(..., 100)` 的摘要，并带
+   `fullChars`/`durationMs`/`steps` 三个扩展字段（设备端按 §3 忽略未知字段）。
+10. **HTTP 面板**：新增 `GET /panel`、`GET /panel.json`（token 保护、只读）。§4 安全模型里"HTTP 面只有
+    404"据此更新；WS upgrade 走 `'upgrade'` 事件，与普通 HTTP 完全分流。
 
 ---
 
@@ -517,6 +596,8 @@ npm test                         # 五连跑
 | 派活回 `dry_run` | 预期行为：加 `--allow-live-dispatch` 或改 `dispatch.dryRun:false` |
 | 派活回 `dispatch_config` | PATH 里找不到 `dsh`；日志里有解析出的命令与报错 |
 | 派活回 `dsh_busy` | 上一个任务还在跑；等它结束，或别在设备上连点 |
+| 面板打不开 / 401 | token 是不是 `config.local.json` 里那把（URL 里要有 `?t=`）；手机是否同一 Wi-Fi；防火墙放行 8790/TCP。`/panel.json?t=` 可先用电脑本机 `curl http://127.0.0.1:8790/panel.json?t=<token>` 验证 |
+| 面板没有记录 / 看不到全文 | 设备派活后才有记录（dry-run/失败也记）；文件 `esp32/bridge/dispatch-history.jsonl` 是否有新行；面板只显示最近 50 条，更早的看文件 |
 | 没有声音 | 日志 `音频功能关闭`（ffmpeg 路径/`audio.enabled`）；DSH 侧语音服务未配置会回 `provider-missing` |
 | 声音卡顿 | 看 `朗读完成 {"outcome":"timeout"}`：设备 ack 慢，考虑降 `maxfps`、检查 WLAN 信号 |
 
@@ -529,6 +610,8 @@ npm test                         # 五连跑
 - 只支持一块网卡的一个 IPv4；多网卡/双栈场景请用配置值显式指定，bridge 不会替你猜；
 - 不做配置热加载（改完重启）；不做多设备状态隔离（多台设备看到同一只宠物，这是产品选择）；
 - TTS 缓存只增不减（按 `text|voice|rate` 哈希，条目很小；需要时手动清 `audio.cacheDir`）；
+- 派活记录文件 `dispatch-history.jsonl` **只增不减**（内存只留 50 条，文件保留全部历史；需要时手动删）；
+- 面板一次最多显示最近 50 条；更早的记录只能直接看 JSONL 文件；
 - `anim` 的 `url` 形态（webm 网络素材）不支持（设备解不了 VP9，bridge 不代理外网素材）；
 - 派活的 `permissionMode` 由配置写死，不随任务变化（避免设备侧能提权）；
 - 设备 `frame_ack` 长时间不来只丢帧、不重连（重连由设备侧 15s 无下行逻辑负责）。

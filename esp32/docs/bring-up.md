@@ -888,7 +888,7 @@ M5 之前气泡是"一行、192 B、超长省略"。而 bridge 的 `say` 上限�
 |---|---|---|
 | 短 | body(16px) 一行放得下 | 单行、垂直居中（与旧版视觉一致） |
 | 中 | 一行放不下 | 自动切 `small`(14px)，换行成两行（17×2=34 < 46） |
-| 超长 | 14px 两行仍放不下 | **分页**：每页两行，打完停 1.2 s 自动翻页，气泡内左下角 88×2 px 细进度条 |
+| 超长 | 14px 两行仍放不下 | **分页**：每页两行，打完停**可配时长**（默认 10 s/页）自动翻页，气泡内左下角 88×2 px 细进度条 |
 
 配套：`TEXT_CAP` 192→512 B（160 汉字全放得下）；超 508 B 在 **UTF-8 码点边界**截断补 `…`；
 分页切点用 `lv_text_get_size` 逐码点度量（英文退到词边界，汉字任意断）。
@@ -949,8 +949,106 @@ I (79630) app: [bubble] 收起               ← 5 s 的 duration 到点，bridg
 ```
 
 > 顺带把分页翻页日志从 DEBUG 提到 INFO（每页一行）：上板时看串口就知道"到底翻没翻"，
-> 不用猜。普通两行档不打。
-## 第 10 批 · 电池
+> 不用猜。普通两行档不打。（§9.5 之后这行末尾会多出 `hold <ms>`，见下。）
+
+### 9.5 分页停留时长可配置
+
+用户反馈 1.2 s/页翻得太快，长句还没读完就跳走了。现在停留时长由 bridge 在 `welcome` 里下发：
+
+```jsonc
+{ "t": "welcome", ..., "ui": { "pageHoldMs": 10000, "pageHoldPerCharMs": 500 } }
+```
+
+- `pageHoldMs`：固定停留（`pageHoldPerCharMs<=0` 时）或每页上限，默认 10000，钳制 1500..60000；
+- `pageHoldPerCharMs`：每字毫秒，0 = 不按字数，默认 500，钳制 0..2000；
+- 设备算法：`per_char>0` 时 `hold = clamp(本页码点数 × per_char, 1500, pageHoldMs)`，
+  否则 `hold = clamp(pageHoldMs, 1500, 60000)`。bridge 没下发时设备就用默认 10 s/页、500 ms/字。
+
+模拟器可以现场改（不需要 bridge 配合），三种模式对比：
+
+```powershell
+.\build\dsh_pet_pcsim.exe --frames 900 --bubble-preset long --shot build\hold-default.png   # 默认 10 s/页
+.\build\dsh_pet_pcsim.exe --frames 900 --bubble-preset long --page-hold 3000 --shot build\hold-3s.png
+.\build\dsh_pet_pcsim.exe --frames 900 --bubble-preset long --page-per-char 500 --page-hold 6000 --shot build\hold-6s.png
+```
+
+每页的 `ui.bubble` INFO 会带上实际算出来的时长（`page 2 bytes 102..202 of 478 hold 10000ms`）。
+上板时看这行就能核对 bridge 下发的策略是否生效：`hold` 等于固定值 / 被上限截住 / 被 1.5 s 下限兜住。
+
+## 第 10 批 · 派活回馈与记录面板
+
+**状态：✅ 已上板（分页时长/气泡）+ bridge 端到端验证（进度/摘要/朗读/面板）**
+
+到这一步"一句话派活"能跑通了，但**过程不透明**：设备上只有一句"干活中…"干等到结束，
+最后拿到的是 160 字硬截断的半句话；干完就没了，事后想看"刚才那句到底干了啥"没有任何地方。
+这一批专门解决"回馈"和"记录"。
+
+### 10.1 派活过程的回馈（bridge → 设备）
+
+| 时刻 | 设备气泡 | 说明 |
+|---|---|---|
+| 设备发 `dispatch` | `已派活：<原话>` | 本地提示，15 s 后自动收起 |
+| 子进程起来 | `派活了，我盯着` → `干活中…` | 这是原有行为 |
+| 运行中（每 ≥2 s） | `干活中… 12s` / `干活中… 12s·3步` | **新增**：秒数 + 工具步数，心跳式进度 |
+| 成功 | `<摘要>`（≤100 码点）+ 本地音效 + TTS 念摘要 | **新增**：不再硬截断 |
+| 失败 | `<错误摘要>` | 同样清理 markdown、按句读边界截断 |
+
+摘要函数 `summarizeTaskText()`（`bridge/dispatch.mjs`）做了这些事：压空白 → 去 markdown
+装饰（`#`、`**`、反引号、列表符号、引用、链接）→ 优先取第一段 → 按码点截断到 100，
+截断点尽量落在 `。！？；，` 之后（不会出现"只剩一个字 + …"）。
+
+> 实测一次 13.4 s / 3 步的任务，设备侧依次收到：
+> `干活中…` → `2s` → `4s` → `6s` → `6s·1步` → `9s·1步` → `11s·2步` → `13s·3步` → `done`。
+
+**为什么节流到 2 s**：设备 320×240 的气泡一次只显示一行进度，刷太快等于没信息；
+而 2 s 的节奏刚好让人"知道还活着"，又不至于频繁重绘打字机动画。
+
+### 10.2 记录与面板（在电脑上看）
+
+bridge 现在是"同端口双表面"：WS 给设备，普通 HTTP 给人和脚本。
+
+```
+http://<电脑局域网IP>:8790/panel?t=<token>      # 人看：自包含 HTML，3 s 自动刷新
+http://<电脑局域网IP>:8790/panel.json?t=<token> # 脚本看：JSON
+```
+
+- **token 在哪**：`esp32/bridge/config.local.json` 的 `token` 字段（和设备用的是同一把）。
+- **局域网 IP 在哪**：启动日志里 `listening ws://10.x.x.x:8790` 那一行，或 `ipconfig` 的 WLAN IPv4。
+- 面板内容：bridge 状态（DSH 可达 / RTT / 在线设备数 / 当前 say）+ 最近 **50 条**派活记录
+  （时间、任务、成败、耗时、工具步数、字数，点「全文」能展开完整结果文本）。
+- **落盘**：同时追加到 `esp32/bridge/dispatch-history.jsonl`（已 gitignore，一行一条 JSON），
+  bridge 重启会回填最近 50 条 —— 所以"昨天派的那句话干了什么"也查得到。
+- 鉴权复用现有 token（错 token → 401），面板只读、不提供任何写操作。
+
+实测（真派活一条）：
+
+```jsonc
+{ "ok": true, "rev": 2, "bridge": { "dshOk": true, "devices": 1, "dispatch": { "dryRun": false } },
+  "dispatches": [ { "ok": true, "task": "看一下 esp32/docs/roadmap.md 里的 P0 还剩哪几项…",
+                    "durationMs": 13453, "toolCalls": 3, "textChars": 102,
+                    "summary": "P0 只剩 1 项：第 4 项“说话时做表情”…" } ] }
+```
+
+### 10.3 分页停留时长：1.2 s → 默认 10 s（可配）
+
+用户反馈 1.2 s/页翻得太快。现在默认 **10 s/页**，并且支持**按字数**：
+
+```jsonc
+// esp32/bridge/config.local.json
+"ui": { "pageHoldMs": 10000, "pageHoldPerCharMs": 500 }
+```
+
+- `pageHoldPerCharMs = 0` → 固定 `pageHoldMs`（钳制 1.5~60 s）；
+- `pageHoldPerCharMs > 0` → 每页停留 `本页字数 × 该值`，并用 `pageHoldMs` 当**上限**（下限 1.5 s）。
+
+配置随 `welcome.ui` 下发（`pageHoldMs` / `pageHoldPerCharMs`），设备在下一帧生效，
+串口会打 `welcome.ui：分页停留 pageHoldMs=... pageHoldPerCharMs=...` 和每页的 `hold 10000ms`。
+模拟器可用 `--page-hold` / `--page-per-char` 直接预览。
+
+> 为什么是"按本页字数"而不是"按整句字数"：一页只显示 34 个汉字，读者需要的时间只和
+> **这一页**有关；按整句算会让只有两页的短句也等很久。
+
+## 第 11 批 · 电池
 
 **状态：⏸ 阻塞 —— 用户尚未购买电池**
 

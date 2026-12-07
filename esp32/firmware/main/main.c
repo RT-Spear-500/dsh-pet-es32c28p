@@ -107,6 +107,11 @@ static bubble_src_t s_bubble_src;
 static bool s_bubble_clear_pending; /**< 网络说了"收"，但这一句还没播完 */
 static uint32_t s_bubble_until_ms;  /**< 本地提示到期时刻（0 = 不收） */
 
+/* bridge 最近一次下发的分页停留策略（0 = 还没收到有效值，气泡保持默认 10 s/页 + 500 ms/字）。
+ * 用它做"值没变就不重复调 API"的去重，避免每 15 拍都刷一行日志。 */
+static uint32_t s_page_hold_ms;
+static uint32_t s_page_per_char_ms;
+
 static uint32_t app_now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
 /** 上屏一条气泡，并记下来源与寿命。 */
@@ -474,6 +479,19 @@ static void lvgl_task(void *arg) {
             net_link_status_t st = {0};
             net_link_get_status(&st);
 
+            /* bridge 的 welcome.ui 下发了分页停留策略（page_hold_ms>0 才算有效）就切过去。
+             * 只在"有效值且和上次不同"时调：0 是"bridge 没配"的哨兵，覆盖会把默认值冲掉；
+             * 每 450 ms 重复调一次也没意义，所以带上去重。放在台词处理**前面**，保证
+             * 同一拍到达的新台词第一页就用上新时长。 */
+            if (st.page_hold_ms > 0 &&
+                (st.page_hold_ms != s_page_hold_ms || st.page_hold_per_char_ms != s_page_per_char_ms)) {
+                ui_bubble_set_page_timing(st.page_hold_ms, st.page_hold_per_char_ms);
+                s_page_hold_ms = st.page_hold_ms;
+                s_page_per_char_ms = st.page_hold_per_char_ms;
+                ESP_LOGI(TAG, "[bubble] bridge 下发分页时长：%u ms/页，%u ms/字（0=不按字数）",
+                         (unsigned)st.page_hold_ms, (unsigned)st.page_hold_per_char_ms);
+            }
+
             /* 台词缓冲必须够大：bridge 侧上限 120 码点（≈360 B）。用 96 B 的话
              * 长句会被截成 ~30 个汉字，永远进不了"分页"档（用户看到的就是
              * "能分行但不会翻页"）。这里跟 net_link.h 的 NET_SAY_MAX 对齐。 */
@@ -649,6 +667,10 @@ void app_main(void) {
         ESP_LOGE(TAG, "共享 UI 初始化失败");
         return;
     }
+
+    /* 气泡分页停留时长：先按默认值（10 s/页、500 ms/字）定下来，bridge 的 welcome.ui
+     * 稍后会下发真正的配置（在下面每 15 拍的状态投影里应用）；没下发就一直用默认值。 */
+    ui_bubble_set_page_timing(10000, 500);
 
     /* bring-up 期间把触摸光标打开：屏幕上直接看到"手指按下 → UI 认为点在 (x,y)"。 */
     if (s_bringup_touch) {

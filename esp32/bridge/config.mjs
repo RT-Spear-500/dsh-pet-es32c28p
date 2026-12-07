@@ -66,6 +66,11 @@ export function buildTemplate() {
     bindIp: '',
     port: 8790,
     maxfps: 15,
+    // 设备端 UI 节奏（welcome.ui 下发给固件，字段名是固件契约，改名前先对齐固件同事）
+    ui: {
+      pageHoldMs: 10000,
+      pageHoldPerCharMs: 500,
+    },
     ffmpeg: DEFAULT_FFMPEG,
     petId: '',
     assetsDir: '',
@@ -293,6 +298,16 @@ export function normalizeConfig(raw, meta = {}) {
   const maxfps = intIn(raw.maxfps, 15, 1, 24);
   if (maxfps > 15) warn('warn', `maxfps=${maxfps} 超过 15：WLAN 与设备解码可能扛不住，推流会自动丢帧。`);
 
+  // 设备端 UI 节奏：通过 welcome.ui 下发（字段名是**固件契约**，改名前先和固件对齐）。
+  // 越界钳制而不是报错：这俩是"好看/好读"参数，配错了不该让 bridge 起不来。
+  const uiRaw = raw.ui && typeof raw.ui === 'object' ? raw.ui : {};
+  const ui = Object.freeze({
+    /** 一屏文字的保底停留时间（毫秒）。 */
+    pageHoldMs: intIn(uiRaw.pageHoldMs, 10_000, 1_500, 60_000),
+    /** 每多一个字符追加的停留时间（毫秒/字）。 */
+    pageHoldPerCharMs: intIn(uiRaw.pageHoldPerCharMs, 500, 0, 2_000),
+  });
+
   const petId = str(raw.petId, '').trim();
 
   const assetsRaw = str(raw.assetsDir, '').trim();
@@ -362,6 +377,7 @@ export function normalizeConfig(raw, meta = {}) {
     bindIpAuto,
     port,
     maxfps,
+    ui,
     petId,
     assetsDir,
     ffmpeg,
