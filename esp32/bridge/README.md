@@ -420,6 +420,9 @@ dsh --profile headless --json --permission-mode workspace-write --approval-polic
 
 ### 7.5 看派活记录：HTTP 面板 + `dispatch-history.jsonl`（**看全文就靠它**）
 
+![派活面板](../docs/panel.png)
+
+
 设备只有 320×240，派活结果只能显示 100 字摘要。**完整历史与全文（不截断）** 在 bridge 的 HTTP 面板里看：
 
 ```

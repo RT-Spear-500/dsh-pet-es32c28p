@@ -1014,6 +1014,8 @@ http://<电脑局域网IP>:8790/panel.json?t=<token> # 脚本看：JSON
 
 - **token 在哪**：`esp32/bridge/config.local.json` 的 `token` 字段（和设备用的是同一把）。
 - **局域网 IP 在哪**：启动日志里 `listening ws://10.x.x.x:8790` 那一行，或 `ipconfig` 的 WLAN IPv4。
+![派活面板](panel.png)
+
 - 面板内容：bridge 状态（DSH 可达 / RTT / 在线设备数 / 当前 say）+ 最近 **50 条**派活记录
   （时间、任务、成败、耗时、工具步数、字数，点「全文」能展开完整结果文本）。
 - **落盘**：同时追加到 `esp32/bridge/dispatch-history.jsonl`（已 gitignore，一行一条 JSON），
