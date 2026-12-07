@@ -348,7 +348,7 @@ static void alpha_resample(const uint8_t *src, int sw, int sh, uint8_t *dst, int
  * @param seq 仅用于日志/统计
  * @return true 成功
  */
-static bool render_pair(const uint8_t *color, size_t color_len, const uint8_t *mask, size_t mask_len, uint32_t seq)
+static bool render_pair(const uint8_t *color, size_t color_len, const uint8_t *mask, size_t mask_len, uint32_t seq, const void *owner)
 {
     /* 两个生产者必须排队：这条路径同时被 24fps 本地播放和 15fps 网络推流调用，
      * 一旦交错就是"半帧旧、半帧新"的撕裂（也正是点击时那一帧的由来）。 */
@@ -400,7 +400,9 @@ static bool render_pair(const uint8_t *color, size_t color_len, const uint8_t *m
     slot->dsc.header.reserved_2 = 0;
     slot->dsc.data_size = (uint32_t)((size_t)ow * oh * 3);
     slot->dsc.data = slot->buf;
-    slot->dsc.reserved = NULL;
+    /* reserved 不是 LVGL 的字段：借它把"这帧属于哪个本地动画"带给 UI，
+     * 摆放时用帧自己的锚点，而不是"当前正在播的动画"（见 frame_decode_render_owned）。 */
+    slot->dsc.reserved = (void *)owner;
     slot->dsc.reserved_2 = NULL;
 
     const uint32_t cost_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
@@ -475,7 +477,7 @@ static void decode_job(int job)
 
     const uint8_t *color = data + FRAME_HEADER_LEN;
     const uint8_t *mask = color + hdr.color_len;
-    render_pair(color, hdr.color_len, mask, hdr.mask_len, hdr.seq);
+    render_pair(color, hdr.color_len, mask, hdr.mask_len, hdr.seq, NULL);
 }
 
 static void decode_task(void *arg)
@@ -612,11 +614,17 @@ const lv_image_dsc_t *frame_decode_take(void)
 
 bool frame_decode_render(const uint8_t *color, size_t color_len, const uint8_t *mask, size_t mask_len)
 {
+    return frame_decode_render_owned(color, color_len, mask, mask_len, NULL);
+}
+
+bool frame_decode_render_owned(const uint8_t *color, size_t color_len, const uint8_t *mask,
+                               size_t mask_len, const void *owner)
+{
     if (!s_ready || color == NULL || mask == NULL || color_len == 0 || mask_len == 0) {
         return false;
     }
     s_local_seq++;
-    return render_pair(color, color_len, mask, mask_len, s_local_seq);
+    return render_pair(color, color_len, mask, mask_len, s_local_seq, owner);
 }
 
 void frame_decode_reset(void)

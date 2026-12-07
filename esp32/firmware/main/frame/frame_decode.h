@@ -112,6 +112,18 @@ const lv_image_dsc_t *frame_decode_take(void);
  */
 bool frame_decode_render(const uint8_t *color, size_t color_len, const uint8_t *mask, size_t mask_len);
 
+/**
+ * 同 {@link frame_decode_render}，但把"这帧属于哪个本地动画"记进描述符的 `reserved`。
+ *
+ * 为什么需要：UI 摆放本地帧要用动画的锚点，而锚点原来是"取当前正在播的动画"算的 ——
+ * 切换动画那一两帧里，当前命令已经是新动画、解码槽里还是旧动画的帧，两者锚点常常差
+ * 1 px（宽高相同，尺寸校验拦不住），于是偶发"一帧右移"。把动画指针**跟着帧走**就没有这个窗口。
+ *
+ * @param owner `const local_anim_t *`（只读，生命周期由资源包持有，长于帧）。
+ */
+bool frame_decode_render_owned(const uint8_t *color, size_t color_len, const uint8_t *mask,
+                               size_t mask_len, const void *owner);
+
 void frame_decode_reset(void);
 
 /**

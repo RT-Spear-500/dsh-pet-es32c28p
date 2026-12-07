@@ -44,11 +44,11 @@
 #define RING_ARC_WIDTH 4
 
 /* 右上角"声音"胶囊：点击 = 静音开关，长按 = 音量档位轮换。
- * 为什么要给个可见控件（而不是只做长按宠物）：静音是**用户在被吵到的时候
- * 第一反应要找的东西**，藏起来等于没有。24px 高在 320x240 上够点。 */
-/* 右上角"声音"胶囊：点击 = 静音开关，长按 = 音量档位轮换。 */
+ * **静音的唯一入口**就是它：静音是"被吵到时的第一反应"，必须可见；
+ * 曾经也做成"长按宠物"的第二入口，但那和点击的按下/松开音效语义打架（详见 bring-up §7.4），
+ * 已取消。24px 高在 320x240 上够点，且比 20px 更好按。 */
 #define SND_CHIP_W 62
-#define SND_CHIP_H 20
+#define SND_CHIP_H 24
 #define SND_CHIP_X (HAL_DISPLAY_WIDTH - SND_CHIP_W - 8) /* 250 */
 #define SND_CHIP_Y 6
 
@@ -74,7 +74,7 @@ static lv_obj_t *s_snd_chip;  /**< 右上角声音胶囊（点击静音 / 长按
 static lv_obj_t *s_confirm_bar; /**< M5 确认条（派活/算了），默认隐藏 */
 static lv_obj_t *s_snd_label; /**< 胶囊里的文字："♪80" / "静音" */
 static bool s_snd_long_fired; /**< 声音胶囊长按已触发：抑制随后的 CLICKED，避免"调音量又静音" */
-static bool s_pet_long_fired; /**< 宠物长按已触发（= 静音）：抑制随后的 CLICKED，避免"静音又跳一下" */
+
 static bool s_press_on_pet;   /**< 本次按下的起点是否在宠物身上（空白处按下/松手必须完全静默） */
 
 /* 宠物"可点区域"：真实精灵的矩形 + 一圈外扩。
@@ -85,6 +85,8 @@ static bool s_press_on_pet;   /**< 本次按下的起点是否在宠物身上（
 #define PET_HIT_PAD 14
 static lv_area_t s_pet_hit = {0, 0, 0, 0}; /**< 屏幕坐标（含舞台 y 偏移） */
 static lv_obj_t *s_hit_debug;            /**< 调试：把可点区画成虚线框（只有模拟器会开） */
+static lv_area_t s_last_pet_area;        /**< 上一帧精灵的屏幕矩形（换动画时要把旧区域也失效） */
+static bool s_have_pet_area;
 
 /** 触摸点是否落在宠物身上（没有 indev / 还没布局时一律返回 false）。 */
 static bool touch_on_pet(void)
@@ -184,10 +186,13 @@ const char *ui_mood_name(ui_mood_t mood)
  * 视觉完全透明。z 序在 dock 之下（dock 后创建），所以不会抢菜单/按钮的点击。
  *
  * 【手感】网络往返要 100~500 ms，等 DSH 回来再动就"没反应"。所以：
- *   - 按下立刻把宠物缩小一点（240/256），抬起弹回 —— 手指有即时反馈；
- *   - 单击再叠一个快速回弹（256→214→256，约 180 ms），像被戳了一下；
+ *   - 按下立刻下坠 4 px（translate_y），抬起弹回 —— 手指有即时反馈；
+ *   - 单击再叠一个 6 px 弹跳（约 230 ms），像被戳了一下；
  *   - 同时本地立刻播一个"点击回应"动画（不等待网络），DSH 的正式回应随后覆盖。
  * 这三层是"手感"的关键：**任何操作都必须在一帧内给出可见反馈**。
+ *
+ * 【为什么是位移而不是缩放】缩放（`lv_image_set_scale`）对 RGB565A8 真帧走的是 LVGL
+ * 图像变换重采样，实测点击瞬间会有一帧撕裂/变形；位移只改 style translate，不碰像素。
  * ─────────────────────────────────────────────────────────────────────────── */
 
 /** 只移动真帧图层（占位块不参与：它有自己的呼吸动画）。 */
@@ -300,7 +305,7 @@ void ui_stage_set_notice_cb(void (*cb)(const char *text, void *user), void *user
     s_notice_user = user;
 }
 
-/** 切换静音（声音胶囊点击、宠物长按共用一套逻辑）。 */
+/** 切换静音（唯一入口：右上角声音胶囊；长按宠物不再兼职，见 §7.4 触控地图）。 */
 static void audio_toggle_muted(void)
 {
     dsh_hal_audio_state_t st = {.muted = false, .volume = 80};
@@ -310,7 +315,7 @@ static void audio_toggle_muted(void)
     dsh_hal_audio_set_muted(to_muted);
     snd_chip_refresh();
     if (to_muted) {
-        stage_notice("已静音（长按宠物可恢复）");
+        stage_notice("已静音（点右上角喇叭恢复）");
     } else {
         stage_notice("声音已开");
     }
@@ -393,35 +398,11 @@ static void pet_hit_released_cb(lv_event_t *e)
     pet_nudge(0, 90);  /* 松手弹回 */
 }
 
-/** 长按宠物身体 = 静音/取消静音。
- *
- * 为什么除胶囊外还要这一手：宠物本体是屏幕上最大的触摸目标，电容屏边缘/
- * 角落的坐标误差很容易让 20px 的小胶囊点不中；而"按住宠物让它闭嘴"本身
- * 也是最直觉的拟物交互（像按住一个活物）。
- *
- * 注意：**长按和点击都只认宠物身上**（见 touch_on_pet）。空白处按下/长按一律静默 ——
- * 之前长按做成"整块舞台都生效"是为了大目标好按，结果和"点空白没反应"自相矛盾，
- * 用户会以为整个背景都是宠物触控区；现在统一成"宠物身体才是热区"，
- * 静音另有右上角声音胶囊（点击静音 / 长按调音量）兜底。 */
-static void pet_hit_long_pressed_cb(lv_event_t *e)
-{
-    (void)e;
-    if (!s_press_on_pet) {
-        return;
-    }
-    s_pet_long_fired = true;
-    audio_toggle_muted();
-}
 
 static void pet_hit_clicked_cb(lv_event_t *e)
 {
     (void)e;
-    /* 长按（= 静音）已经消费了这次触摸 → 不要再播点击回弹/通知上层，
-     * 否则"想静音"变成"又跳一下"，手感很怪。 */
-    if (s_pet_long_fired) {
-        s_pet_long_fired = false;
-        return;
-    }
+
     /* 点空白处不是"戳到宠物"：不做回弹、不通知上层（否则会满屏乱触发）。 */
     if (!touch_on_pet()) {
         return;
@@ -712,11 +693,8 @@ void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *use
     lv_obj_add_event_cb(s_hit, pet_hit_released_cb, LV_EVENT_RELEASED, NULL);
     lv_obj_add_event_cb(s_hit, pet_hit_released_cb, LV_EVENT_PRESS_LOST, NULL);
     lv_obj_add_event_cb(s_hit, pet_hit_clicked_cb, LV_EVENT_CLICKED, NULL);
-    /* **长按宠物身体 = 静音/取消静音**。
-     * 为什么除胶囊外还要这一手：宠物本体是屏幕上最大的触摸目标，
-     * 电容屏边缘/角落的坐标误差很容易让 20px 的小胶囊点不中；
-     * "按住宠物让它闭嘴"也是最直觉的拟物交互（像按住一个活物）。 */
-    lv_obj_add_event_cb(s_hit, pet_hit_long_pressed_cb, LV_EVENT_LONG_PRESSED, NULL);
+    /* 长按不再兼职静音（见 bring-up §7.4）：按住再松手等同于点一下。 */
+
 
     /* 声音胶囊放在命中层之后 → z 序最高，戳它不会被宠物抢走事件。 */
     s_snd_chip = create_snd_chip(s_stage);
@@ -790,6 +768,10 @@ void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc, int16_t anchor_x, int16_t
         }
     }
 
+    lv_area_t old_area = {0, 0, 0, 0};
+    if (s_have_pet_area) {
+        old_area = s_last_pet_area;
+    }
     lv_image_set_src(s_pet_img, dsc);
     lv_obj_set_pos(s_pet_img, x, y);
     /* 更新"可点区域"：精灵矩形 + 外扩，并换算到屏幕坐标（舞台整体下移 UI_STAGE_Y）。
@@ -804,6 +786,26 @@ void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc, int16_t anchor_x, int16_t
      * 换帧时如果没有动画在跑，就把位移归零（正常有动画时不动它）。 */
     if (lv_obj_get_style_translate_y(s_pet_img, 0) != 0 && !s_nudge_busy) {
         lv_obj_set_style_translate_y(s_pet_img, 0, 0);
+    }
+
+    /* 换动画时精灵矩形会变（点击回应 vs 待机；不同动画画布尺寸/锚点都不同）。
+     * LVGL 只会失效"对象当前区域"，旧区域若没被完全覆盖，边缘会残留上一帧的像素 ——
+     * 表现就是偶发"一帧右移/多一条边"。这里在区域真的变化时，把旧 ∪ 新一起失效。
+     * 只在换尺寸时做（同动画换帧区域不变），不会影响帧率。 */
+    lv_area_t new_area;
+    lv_obj_get_coords(s_pet_img, &new_area);
+    if (!s_have_pet_area) {
+        s_last_pet_area = new_area;
+        s_have_pet_area = true;
+    } else if (old_area.x1 != new_area.x1 || old_area.y1 != new_area.y1 || old_area.x2 != new_area.x2 ||
+               old_area.y2 != new_area.y2) {
+        lv_area_t u;
+        u.x1 = LV_MIN(old_area.x1, new_area.x1);
+        u.y1 = LV_MIN(old_area.y1, new_area.y1);
+        u.x2 = LV_MAX(old_area.x2, new_area.x2);
+        u.y2 = LV_MAX(old_area.y2, new_area.y2);
+        lv_obj_invalidate_area(lv_screen_active(), &u);
+        s_last_pet_area = new_area;
     }
 
     if (lv_obj_has_flag(s_pet_img, LV_OBJ_FLAG_HIDDEN)) {

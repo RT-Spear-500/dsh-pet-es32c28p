@@ -146,7 +146,7 @@ static void play_task(void *arg)
                     if (s_errors <= 3) {
                         ESP_LOGE(TAG, "读帧失败（%s 帧 %d）", anim->name, frame);
                     }
-                } else if (!frame_decode_render(s_col_buf[cur], col_len[cur], s_mask_buf[cur], mask_len[cur])) {
+                } else if (!frame_decode_render_owned(s_col_buf[cur], col_len[cur], s_mask_buf[cur], mask_len[cur], anim)) {
                     s_errors++;
                 } else {
                     decoded++;

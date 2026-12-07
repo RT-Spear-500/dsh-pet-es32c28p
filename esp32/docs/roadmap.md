@@ -105,4 +105,6 @@ WakeNet/dark_wakeword）加在 Core0 上，检测到"嘿，小蓝"再进录音�
 | 气泡占用 | 已修：bridge 按 duration 收敛 `say`（置 null）+ 设备侧气泡归属/到期收起；后续若要"点一下手动收起"再加 |
 | 帧缓冲双生产者 | 已修：`render_pair()` 加 `s_prod` 互斥 + `s_writing_seq` 写作槽保护；本地一次性动作期间推流让位（详见 bring-up §12） |
 | 点击反馈 | 已改：缩放（`lv_image_set_scale`，走变换渲染）→ 位移（`translate_y`），避免点击那一帧的变换渲染 |
+| 帧锚点 | 已修：锚点跟着帧走（`dsc.reserved` 携带生成者动画），切动画时不再偶发一帧偏移（bring-up §12.5） |
+| 静音提示 | 已修：stage notice 统一走 `bubble_show(LOCAL)`，15 s 自动收起（此前绕过气泡寿命，永不过期） |
 | TTS 与录音同向冲突 | 说话（上行录音）时若同时在播 TTS，喇叭声会被麦克风采到；AEC 之前建议"播报时不录音、录音时不播报" |

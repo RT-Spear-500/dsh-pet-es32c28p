@@ -167,6 +167,15 @@ static void bubble_tick(void) {
     }
 }
 
+/** 舞台提示（静音/音量切换等）转发到统一气泡：走 bubble_show 才有寿命/归属。
+ *
+ * 不注册这个回调时，`ui_app.c` 的默认实现直接调 `ui_set_bubble_text()` —— 绕过了
+ * main 的气泡所有权，于是"已静音（…）"这类提示会一直挂在屏幕上不消失（用户反馈的 bug）。 */
+static void on_stage_notice(const char *text, void *user) {
+    (void)user;
+    bubble_show(text, BUBBLE_SRC_LOCAL);
+}
+
 static void on_ptt_press(void *user) {
     (void)user;
     /* M5：按住说话。前置条件在**LVGL 上下文**里检查（这里能直接更新 UI），
@@ -463,10 +472,12 @@ static void lvgl_task(void *arg) {
             const lv_image_dsc_t *dsc = frame_decode_take();
             if (dsc != NULL) {
                 /* 本地动画用**锚点**摆放（角色位置恒定）；推流帧走旧的中心/贴底逻辑。
-                 * 尺寸对不上说明这一帧不是这个本地动画画的，别套锚点。 */
-                const local_anim_t *playing = local_play_current_anim();
-                if (playing != NULL && dsc->header.w == playing->width && dsc->header.h == playing->height) {
-                    ui_set_pet_frame_ex(dsc, playing->anchor_x, playing->anchor_y);
+                 * 锚点必须取自**这一帧的生成者**（渲染时写进 dsc.reserved），不能取
+                 * "当前正在播的命令"：切动画那一两帧里，命令已是新动画、槽里还是旧帧，
+                 * 锚点常差 1 px（宽高相同，尺寸校验拦不住）→ 偶发"一帧右移"。 */
+                const local_anim_t *owner = (const local_anim_t *)dsc->reserved;
+                if (owner != NULL) {
+                    ui_set_pet_frame_ex(dsc, owner->anchor_x, owner->anchor_y);
                 } else {
                     ui_set_pet_frame(dsc);
                 }
@@ -728,6 +739,8 @@ void app_main(void) {
     }
     /* M5 确认闸：识别结果要先过用户这一关才派活。 */
     ui_stage_set_confirm_cb(on_confirm, NULL);
+    /* 覆盖 ui_app_init 里注册的默认提示回调：默认实现直接改气泡，绕过了气泡寿命管理。 */
+    ui_stage_set_notice_cb(on_stage_notice, NULL);
 
     /* M5 录音任务：等 PTT 通知，读到 PCM 就塞上行环（Core0，和网络同核）。 */
     if (audio_in_ready()) {
