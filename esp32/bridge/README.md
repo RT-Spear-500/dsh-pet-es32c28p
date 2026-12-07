@@ -144,7 +144,7 @@ DSH 没开也能启动：日志会写 `DSH 不可达`，设备连上来看到 `n
 | `dispatch.approvalPolicy` | `"never"` | `ask` 或 `never`（无人值守场景必须 `never`，否则子进程会挂起等审批） |
 | `dispatch.timeoutMs` | `300000` | 单次派活超时；到点杀**整棵进程树** |
 | `dispatch.taskDelivery` | `"stdin"` | 任务投递方式：`stdin`（默认，安全）或 `argv`（见 §7.2） |
-| `dispatch.dryRun` | `true` | **安全默认**：只打印将要执行的命令，不真跑。见 §7.1 |
+| `dispatch.dryRun` | `false` | **本机已关**（真派活已验证）。默认模板仍是 `true`：只打印将要执行的命令，不真跑。见 §7.1 |
 | `audio.enabled` | `true` | ffmpeg 缺失时会被强制关掉（`config.audio.enabled` 实际值看日志） |
 | `audio.autoSpeak` | `true` | 状态里 `pet.say` 变化时自动 TTS 念出来 |
 | `audio.voice` / `audio.rate` | `""` / `"+0%"` | 透传给 dsh-pet `/voice/speak` 的音色/语速 |
@@ -349,7 +349,7 @@ esp32/assets-out/<动画名>/manifest.json
 第一次真跑（确认本机 dsh 版本/预设没问题之后）：
 
 ```bash
-node index.mjs --allow-live-dispatch          # 本次进程生效；或把 dispatch.dryRun 改成 false
+.\start-bridge.ps1 -Kill                      # 推荐：自动注入 DEEPSEEK_API_KEY 并重启（本机已关 dryRun）
 ```
 
 然后在设备上派一个小任务验证。要做"命令长什么样"的 dry-run，看启动日志的

@@ -17,6 +17,7 @@ esp32/
 │  ├─ architecture.md   # 系统架构与双核划分
 │  ├─ frame-format.md   # 动画帧格式契约（bake/bridge/firmware/sim 四方共用）
 │  ├─ protocol.md       # 设备 ⇄ bridge 的 WebSocket 协议
+│  ├─ roadmap.md        # 下一步计划（P0/P1/P2 + 技术债）
 │  ├─ verify.md         # 验证梯队：什么能仿真、什么必须上板
 │  └─ bring-up.md       # 上板检查清单
 ├─ firmware/        # ESP-IDF 工程（真机固件）
@@ -95,7 +96,8 @@ PC 模拟器与烘焙管线见各自的 README。
 | M3.5 | 本地播放（flash 资源包）+ 压缩调优 | ✅ **已上板验证**：24 fps、零网络流量；15 个热点动画 10.80 MiB（第 4~5 批） |
 | M4 | 全量动画 + TF 卡 + 触摸音效 | ✅ **已上板验证**：TF 卡 115 个动画 149.06 MiB 本地播放、**24.0 fps**、按下/松手两段小黄鸭音效、角色位置大小恒定、**静音/音量（掉电保持）**（第 6 批） |
 | M4.5 | 稳定性（长时间运行） | ✅ 中断看门狗（全双工 I2S RX 常开未消费）已定位并修复，coredump 已开、压测可复现（第 6 批 §6.7） |
-| M5 | 一句话任务（按住说话 → ASR → 派活）+ 确认闸 | ✅ **主链路已上板验证**：按住 HOLD 录音（16 kHz 上行）→ bridge `/voice/hear` → 识别文本上屏 → 底部「派活/算了」确认闸 → `dispatch` 派给 DSH（bridge 为 dry-run 时如实报错）（第 7 批） |
+| M5 | 一句话任务（按住说话 → ASR → 派活）+ 确认闸 | ✅ **已上板验证（含真派活）**：按住 HOLD 录音（16 kHz 上行）→ bridge `/voice/hear` → 识别文本上屏 → 底部「派活/算了」确认闸 → `dispatch` 真跑 `dsh headless` 并回 progress（第 7 批；dry-run 已关，启动用 `bridge/start-bridge.ps1`） |
+| M5.5 | 语音播报（TTS 下行）+ 长文本气泡 | ✅ **已上板验证**：bridge 合成 13.6 s 长句 → `kind=0x02` 分片 → 设备 32 KB 环流式播放 + 逐片 `audio_ack`（`outcome:"ok"`）；气泡三档排版（16px 单行 / 14px 两行 / 超长分页 + 进度条）（第 8~9 批） |
 
 **待硬件确认（不影响软件进度）**
 

@@ -41,6 +41,7 @@
 #include "hal/hal.h"
 #include "assets/local_assets.h"
 #include "assets/local_play.h"
+#include "audio/audio_out.h"
 #include "frame/frame_decode.h"
 
 /* 凭据文件是本地私有的（.gitignore）。没配网也必须能编过、能开机，
@@ -655,6 +656,164 @@ static bool ws_send_binary(const uint8_t *data, int len) {
 }
 
 /*────────────────────────────────────────────────────────────────────────────
+ * 下行 PCM 播放（TTS，二进制 kind=0x02）
+ *
+ * 线上布局以 **bridge/audio.mjs#buildPcmChunk 为准**（protocol.md §5 只画了字段顺序，
+ * 没写字节序；bridge 用 writeUInt32LE / writeUInt16LE，所以全部**小端**）：
+ *   [0]      kind   u8    = 0x02
+ *   [1..4]   seq    u32   本段内单调递增，ack 时原样回报
+ *   [5..6]   rate   u16   采样率（bridge 固定 16000）
+ *   [7]      ch     u8    声道数（bridge 固定 1；协议允许 1/2，设备两种都收）
+ *   [8]      bits   u8    位深（固定 16）
+ *   [9..12]  len    u32   PCM 字节数（**不含**这 13 字节头）
+ *   [13..]   PCM    int16 LE，共 len 字节
+ * 一片默认 3200 B = 100 ms（16 kHz mono PCM16），正好是播放环的一拍。
+ *
+ * 内存复用：整条消息仍然走 s_bin_buf（与动画帧同一条接收路径），PCM 片只有 ~3 KB，
+ * 连 160 KB 缓冲的零头都不到，所以读循环一行都不用改（RX/录音路径也不受影响）。
+ *──────────────────────────────────────────────────────────────────────────*/
+
+#define PCM_CHUNK_KIND 0x02
+#define PCM_CHUNK_HEADER_LEN 13 /* kind(1)+seq(4)+rate(2)+ch(1)+bits(1)+len(4) */
+#define PCM_REQUIRED_RATE 16000
+
+/* 统计与日志节流（只在 net_task 里读写，不需要锁） */
+static uint32_t s_pcm_chunks;
+static uint32_t s_pcm_bytes;
+static uint32_t s_pcm_rejected;
+static uint32_t s_pcm_ack_fail;
+/** 已投进音频环、还没回报 ack 的分片数。>0 时 WS 循环用 20 ms 短超时：
+ * bridge 的窗口只有 3 片，ack 晚 250 ms（默认读超时）就会让环在句末见底、
+ * 听起来是一下"咔"的断音。用短超时把 ack 延迟压到 20 ms 级，稳态水位更稳。 */
+static int s_pcm_inflight;
+
+/** 小端 u32/u16 读取：WS 收包缓冲不保证对齐，按字节拼最安全（也避开了对齐陷阱）。 */
+static inline uint32_t pcm_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline uint16_t pcm_le16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+/** 发 `{"t":"audio_ack","seq":N}`（只能在 net_task 里调：socket 写入不可并发）。 */
+static void send_audio_ack(uint32_t seq)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return;
+    }
+    cJSON_AddStringToObject(root, "t", "audio_ack");
+    cJSON_AddNumberToObject(root, "seq", (double)seq);
+    if (!ws_send_json(root)) {
+        s_pcm_ack_fail++;
+        if (s_pcm_ack_fail == 1 || (s_pcm_ack_fail % 20) == 0) {
+            ESP_LOGW(TAG, "audio_ack seq=%u 发送失败（累计 %u 次）—— bridge 5 秒后会中止本段 TTS",
+                     (unsigned)seq, (unsigned)s_pcm_ack_fail);
+        }
+    }
+    cJSON_Delete(root);
+}
+
+/**
+ * @brief 处理一片 kind=0x02：解析头 → 投给音频环 → 决定"什么时候 ack"。
+ *
+ * **ack 策略（关键）**：
+ * - 数据进了环 → **等播完**再 ack。bridge 的 `streamPcm()` 是滑动窗口流控
+ *   （AUDIO_WINDOW=3 片未 ack 就停），按播放进度 ack 才是真背压；收下就 ack
+ *   会让网速把几秒的句子瞬间灌进来，环装不下只能丢。
+ * - 没进环（静音/环满/格式不支持/音频不可用）→ **立刻** ack。这一片明确不播了，
+ *   不 ack 只会让 bridge 卡到 5 s 超时把整段 TTS 作废（"说到一半没了"）。
+ * - 播放侧（audio_out.c）播到片尾时把 seq 放进队列，由 `flush_pcm_acks()` 统一发送。
+ */
+static void handle_pcm_chunk(void)
+{
+    if (s_bin_written < PCM_CHUNK_HEADER_LEN) {
+        ESP_LOGW(TAG, "PCM 分片太短（%u B），丢弃", (unsigned)s_bin_written);
+        return;
+    }
+    const uint8_t *b = s_bin_buf;
+    const uint32_t seq = pcm_le32(b + 1);
+    if (s_bin_overflow) {
+        ESP_LOGW(TAG, "PCM 分片 seq=%u 超出接收缓冲（%u B），丢弃", (unsigned)seq, (unsigned)s_bin_total);
+        send_audio_ack(seq);
+        return;
+    }
+
+    const uint16_t rate = pcm_le16(b + 5);
+    const uint8_t ch = b[7];
+    const uint8_t bits = b[8];
+    uint32_t len = pcm_le32(b + 9);
+    const uint32_t avail = s_bin_written - PCM_CHUNK_HEADER_LEN;
+    if (len > avail) {
+        /* len 和实收不一致：以实收为准（len 只是 bridge 自己算的 pcm.length，
+         * 不一致说明这条消息中途出了问题，但已收到的部分还能播） */
+        static bool warned;
+        if (!warned) {
+            warned = true;
+            ESP_LOGW(TAG, "PCM 分片 len=%u 超过实收 %u B，按实收处理", (unsigned)len, (unsigned)avail);
+        }
+        len = avail;
+    }
+    len &= ~1u; /* 截到 int16 样本边界：半个样本没法播 */
+
+    if (rate != PCM_REQUIRED_RATE || bits != 16 || (ch != 1 && ch != 2) || len < 2) {
+        /* 格式不符宁可不出声，也不快放/慢放（协议固定 16 kHz/16 bit）；但仍然 ack，
+         * 让 bridge 把这段走完而不是卡 5 s 后整段作废。 */
+        if (s_pcm_rejected++ < 3) {
+            ESP_LOGW(TAG, "PCM 分片格式不支持：seq=%u %u Hz/%u ch/%u bit（要求 %d Hz/16 bit/1~2 ch），丢弃",
+                     (unsigned)seq, (unsigned)rate, (unsigned)ch, (unsigned)bits, PCM_REQUIRED_RATE);
+        }
+        send_audio_ack(seq);
+        return;
+    }
+
+    const size_t frames = (size_t)len / (size_t)(2 * ch);
+    const audio_stream_result_t r = audio_out_stream_pcm(b + PCM_CHUNK_HEADER_LEN, frames, ch, seq);
+    if (r != AUDIO_STREAM_QUEUED) {
+        send_audio_ack(seq); /* 见函数头注释：不播的分片必须立刻放行 */
+    } else {
+        s_pcm_inflight++;
+    }
+
+    s_pcm_chunks++;
+    s_pcm_bytes += len;
+    s_status.rx_pcm_chunks = s_pcm_chunks;
+    s_status.rx_pcm_bytes = s_pcm_bytes;
+    /* 日志节流：前 3 片必打，之后每 25 片（约 2.5 s 播放）一行。
+     * UART 115200 下一行日志要几毫秒，每片都打会抢音频/网络任务的 CPU。 */
+    if (s_pcm_chunks <= 3 || (s_pcm_chunks % 25) == 0) {
+        ESP_LOGI(TAG, "PCM 分片 #%u seq=%u %u B/%u 帧 %u Hz/%u ch/%u bit（累计 %u B）",
+                 (unsigned)s_pcm_chunks, (unsigned)seq, (unsigned)len, (unsigned)frames, (unsigned)rate,
+                 (unsigned)ch, (unsigned)bits, (unsigned)s_pcm_bytes);
+    }
+}
+
+/** 把音频任务已经播完的分片 seq ack 出去（只能在 net_task 里调）。 */
+static void flush_pcm_acks(void)
+{
+    uint32_t seq;
+    int sent = 0;
+    /* 一轮最多 8 条：正常播放 100 ms 才 1 条，8 条足够吸收抖动，又不会把心跳挤太久 */
+    while (sent < 8 && audio_out_take_played_ack(&seq)) {
+        send_audio_ack(seq);
+        if (s_pcm_inflight > 0) {
+            s_pcm_inflight--;
+        }
+        sent++;
+    }
+}
+
+/** 作废 TTS 播放状态（断线/换会话时调）：环清空后这些分片不会再 ack。 */
+static void reset_pcm_playback(void)
+{
+    s_pcm_inflight = 0;
+    audio_out_stream_reset();
+}
+
+/*────────────────────────────────────────────────────────────────────────────
  * M5 上行：录音分片 / asr_commit / dispatch
  *
  * 三个 flush 都只能在 net_task 里调（socket 写入不可并发）。
@@ -869,6 +1028,8 @@ static void handle_text(const char *json, int len) {
         /* 新协议会话 = 新的推流：bridge 的 seq 从 1 重新计数，必须清掉旧会话的
          * seq 水位，否则解码器会把新帧全判成过期（见 frame_decode_reset 注释）。 */
         frame_decode_reset();
+        /* 同理：上一会话没播完的 TTS 分片作废（bridge 的 audio seq 也会重排） */
+        reset_pcm_playback();
     } else if (strcmp(type, "state") == 0) {
         /* 投影结构（bridge/state-projector.mjs#projectState）：
          *   state.pet = { name, say, anim, sleep, work }
@@ -1059,6 +1220,8 @@ static void ws_session_once(void) {
         flush_pending_audio();
         flush_pending_commit();
         flush_pending_dispatch();
+        /* 播完的 TTS 分片立刻 ack：bridge 的滑动窗口只有 3 片，不推进它就不发下一片 */
+        flush_pcm_acks();
 
         /* 半开连接：15s 没有任何下行就主动断（契约 §2） */
         if (now_us - s_last_rx_us > WS_DEAD_TIMEOUT_MS * 1000) {
@@ -1068,14 +1231,16 @@ static void ws_session_once(void) {
 
         /* 有录音要上行时用短超时：上行是 32 KB/s 的连续流，250 ms 一轮根本发不完
          * （实测 2.8 s 的话就塞满 8 KB 环并丢采样）。短超时只在录音/待提交时生效，
-         * 空闲时仍是 250 ms，不额外费 CPU。 */
+         * 空闲时仍是 250 ms，不额外费 CPU。TTS 播放同理：有未 ack 的分片就短超时，
+         * 让"播完立刻 ack"的延迟压到 20 ms 级（窗口只有 3 片，晚 250 ms 会断音）。 */
         size_t tx_pending;
         bool tx_commit;
         taskENTER_CRITICAL(&s_tx_lock);
         tx_pending = s_tx_count;
         tx_commit = s_tx_commit_pending;
         taskEXIT_CRITICAL(&s_tx_lock);
-        const int read_timeout_ms = (tx_pending > 0 || tx_commit) ? 20 : WS_READ_TIMEOUT_MS;
+        const int read_timeout_ms =
+            (tx_pending > 0 || tx_commit || s_pcm_inflight > 0) ? 20 : WS_READ_TIMEOUT_MS;
         const int n = esp_transport_read(s_ws, buf, sizeof(buf), read_timeout_ms);
         if (n < 0) {
             ESP_LOGW(TAG, "读取失败：%s", esp_err_to_name(esp_transport_get_errno(s_ws)));
@@ -1140,6 +1305,9 @@ static void ws_session_once(void) {
     s_status.ws_connected = false;
     s_status.state = NET_LINK_WS;
     s_status.reconnects++;
+    /* 断线：环里没播完的 TTS 音频作废。下次 welcome 会再清一次，双保险 ——
+     * 用户听到的最多是断开前那 100 ms，而不是重连后补放一截旧话。 */
+    reset_pcm_playback();
     esp_transport_close(s_ws);
     esp_transport_destroy(s_ws);
     s_ws = NULL;
@@ -1192,13 +1360,21 @@ static void send_frame_ack(uint32_t seq)
     cJSON_Delete(root);
 }
 
-/** 一帧二进制消息收完：统计 + 整帧交给解码器（单槽，最新覆盖）。 */
-static void bin_frame_done(void){
+/** 一帧二进制消息收完：按 kind 分发（动画帧交解码器 / PCM 分片交音频环）。 */
+static void bin_frame_done(void)
+{
+    /* kind=0x02：TTS 播放分片（protocol.md §5）—— 和动画帧共用同一条接收路径，
+     * 单独出分支是因为后面的统计/解码/ack 全是动画帧专用的。 */
+    if (s_bin_kind == PCM_CHUNK_KIND) {
+        handle_pcm_chunk();
+        return;
+    }
+
     s_status.rx_frames++;
     s_status.frame_bytes += s_bin_total;
 
     if (s_bin_kind != FRAME_KIND_ANIM) {
-        ESP_LOGW(TAG, "帧 kind=0x%02X（期望 0x01），协议解析可能错位", s_bin_kind);
+        ESP_LOGW(TAG, "帧 kind=0x%02X（期望 0x01 或 0x02），协议解析可能错位", s_bin_kind);
         return;
     }
     if (!s_bin_overflow && s_bin_written == s_bin_total) {

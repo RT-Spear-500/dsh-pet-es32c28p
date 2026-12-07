@@ -466,11 +466,13 @@ static void lvgl_task(void *arg) {
             frame_decode_get_stats(&fs);
             ESP_LOGI(TAG,
                      "心跳：tick=%" PRIu32 " heap=%" PRIu32 " psram=%" PRIu32
-                     " net=%s ip=%s rssi=%d tx=%ddBm ps=%d rx=%" PRIu32 "/%" PRIu32 " ack=%" PRIu32 "ms reconnect=%" PRIu32,
+                     " net=%s ip=%s rssi=%d tx=%ddBm ps=%d rx=%" PRIu32 "/%" PRIu32 " ack=%" PRIu32
+                     "ms reconnect=%" PRIu32 " pcm=%" PRIu32 "/%" PRIu32 "KB",
                      ticks, (uint32_t)esp_get_free_heap_size(),
                      (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                      net_link_state_name(st.state), st.ip[0] ? st.ip : "-", (int)st.rssi,
-                     st.tx_dbm, st.ps_mode, st.rx_text, st.rx_frames, st.last_ack_ms, st.reconnects);
+                     st.tx_dbm, st.ps_mode, st.rx_text, st.rx_frames, st.last_ack_ms, st.reconnects,
+                     st.rx_pcm_chunks, st.rx_pcm_bytes / 1024);
             /* 解码侧：解成了几帧、丢了几帧、耗时多少 —— M3 的验收就看这一行 */
             ESP_LOGI(TAG, "解码：ok=%" PRIu32 " drop=%" PRIu32 " err=%" PRIu32 " skip=%" PRIu32
                           " %" PRIu32 "ms(avg %" PRIu32 "ms, 彩%" PRIu32 "/罩%" PRIu32 ") %ux%u seq=%" PRIu32,

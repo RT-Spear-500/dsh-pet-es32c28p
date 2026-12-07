@@ -45,6 +45,42 @@ typedef struct sim_options {
     bool font_check;       /**< --font-check：只做中文字库自检然后退出 */
 } sim_options_t;
 
+/*────────────────────────────────────────────────────────────────────────────
+ * --bubble-preset：三档气泡排版（单行 16px / 两行 14px / 分页）的自检文案
+ *
+ * 【为什么写死在模拟器里】长文本分页要看"当前是第几页、进度条走到哪"，而这个
+ * 工程的气泡字号/宽度是固定像素，验收截图必须每次落到同一页才有意义。160 字
+ * 的中文从命令行传容易在 shell 里转义出错（空格/全角标点），截图就不可复现；
+ * 固定成预设后 `--bubble-preset long --frames 165` 一行就能重跑本轮验收。
+ *
+ * 文案只用 GB2312 一级汉字 + 常用全角标点（字符集见 tools/fontgen/charset.txt），
+ * 别加「」『』这类字库没有的符号，否则会渲染成方框。
+ *──────────────────────────────────────────────────────────────────────────*/
+static const char *bubble_preset_text(const char *name)
+{
+    static const char *const TEXT_SHORT = "Hi! I'm your desk pet.";
+    /** 40 字中英混排：14px 恰好排两行（约 25 个汉字 + 15 个半角字符）。 */
+    static const char *const TEXT_ZH =
+            "任务 done：12 张截图、3 份报告都放进 docs 了，主人要现在验收吗？";
+    /** 164 字：超过两行容量，会分成 5 页（每页两行），验证分页/翻页/进度条。 */
+    static const char *const TEXT_LONG =
+            "主人，今天的活我全干完啦：先帮你把窗口整理成三层，又把右下的通知一条条读完，"
+            "然后写了 12 段总结、挑了 3 张最合适的壁纸，最后把明天要用的日程也排好了。"
+            "要是还有没做完的，你直接说一声，我马上补；要是都满意，就摸摸我的头，让我睡一会儿吧！"
+            "对了，茶几上的水杯别忘了端走，窗台上的花也该浇水啦。晚饭也帮你订好了，是你最爱吃的那家。";
+
+    if (strcmp(name, "short") == 0) {
+        return TEXT_SHORT;
+    }
+    if (strcmp(name, "zh") == 0) {
+        return TEXT_ZH;
+    }
+    if (strcmp(name, "long") == 0) {
+        return TEXT_LONG;
+    }
+    return NULL;
+}
+
 static void print_usage(const char *argv0)
 {
     printf("dsh-pet pc-sim —— 320x240 ILI9341 replica (LVGL + SDL2)\n"
@@ -59,7 +95,9 @@ static void print_usage(const char *argv0)
            "  --shot <path>        write a .png / .ppm of the panel and exit\n"
            "  --frames N           frames to render before capture (default 90, ~16ms each)\n"
            "  --dock               open the Dock before capturing\n"
-           "  --bubble <text>      initial speech-bubble line (ASCII in M0)\n"
+           "  --bubble <text>      initial speech-bubble line (UTF-8; long text is auto-wrapped/paged)\n"
+           "  --bubble-preset <n>  preset demo line for bubble layout: short|zh|long\n"
+           "                       (zh = 40 chars -> two 14px lines; long = 164 chars -> 5 pages)\n"
            "  --mood <name>        idle|happy|thinking|working|sleeping\n"
            "  --ring <0..1000>     status ring permille (default 720)\n"
 "  --font-check         verify CJK font coverage (cmap lookup) and exit\n"
@@ -76,8 +114,9 @@ static void print_usage(const char *argv0)
            "  %s --shot docs/idle.png\n"
            "  %s --dock --bubble \"What should I do?\" --shot docs/dock.png\n"
            "  %s --demo-swipe --shot docs/swipe.png\n"
+           "  %s --bubble-preset long --frames 165 --shot docs/bubble-long.png\n"
            "  %s --seconds 3\n",
-           argv0, argv0, argv0, argv0, argv0);
+           argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 static bool parse_mood(const char *text, ui_mood_t *out)
@@ -155,6 +194,13 @@ static int parse_args(int argc, char **argv, sim_options_t *opt)
             opt->font_check = true;
         } else if (strcmp(arg, "--bubble") == 0 && i + 1 < argc) {
             opt->bubble = argv[++i];
+        } else if (strcmp(arg, "--bubble-preset") == 0 && i + 1 < argc) {
+            const char *preset = bubble_preset_text(argv[++i]);
+            if (preset == NULL) {
+                fprintf(stderr, "[sim] unknown --bubble-preset (short|zh|long)\n");
+                return -1;
+            }
+            opt->bubble = preset;
         } else if (strcmp(arg, "--mood") == 0 && i + 1 < argc) {
             if (!parse_mood(argv[++i], &opt->mood)) {
                 fprintf(stderr, "[sim] unknown --mood value\n");

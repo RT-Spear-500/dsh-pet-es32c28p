@@ -12,6 +12,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "esp_err.h"
@@ -58,6 +59,49 @@ bool audio_out_is_muted(void);
 
 /** 当前音量（0~100）。 */
 int audio_out_get_volume(void);
+
+/* ─────────── 流式 PCM 播放（TTS 下行，protocol.md §5 kind=0x02）───────────
+ *
+ * 为什么不复用 `audio_out_play`：短音效是"几百毫秒、一次放完、按下就要响"，
+ * TTS 是"几秒、100 ms 一片、由 bridge 按滑动窗口推下来"的连续流；后者要求
+ * 按实时速率匀速写 I2S，并且**逐片回报 ack**（bridge 收不到 ack 5 秒就丢弃整段）。
+ * 把两种语义塞进一个接口只会把"手感"和"流控"都做拧，所以单独开一条通道。
+ *
+ * 线程模型：producer = net_task（收到 kind=0x02 就投递），consumer = 现有 audio_task。
+ * 两边都不阻塞：producer 只做一次 3 KB 级拷贝就返回，consumer 一次写 16 ms 一块。
+ */
+
+/** 投递一片流式 PCM 的结果。 */
+typedef enum {
+    AUDIO_STREAM_QUEUED = 0, /**< 已进环：播完后经 `audio_out_take_played_ack()` 回报 seq */
+    AUDIO_STREAM_DROPPED,    /**< 没进环（静音/环满/音频不可用）：调用方应**立即 ack**，别让 bridge 等超时 */
+} audio_stream_result_t;
+
+/**
+ * @brief 投递一片流式 PCM（非阻塞）。
+ *
+ * @param pcm      PCM 数据：**小端 16 bit 交错**。故意用 uint8_t* —— 数据来自 WS
+ *                 收包缓冲，起始地址的奇偶不确定，按字节取能避开 Xtensa 的 int16
+ *                 对齐陷阱，也省掉 net_task 里一次"先对齐再投递"的拷贝。
+ * @param frames   每声道的采样帧数（= 字节数 / (2 × channels)）。
+ * @param channels 声道数：1（复制到左右）或 2（按原样播）。
+ * @param seq      bridge 给这一片的序号，播完原样回报在 `audio_ack` 里。
+ */
+audio_stream_result_t audio_out_stream_pcm(const uint8_t *pcm, size_t frames, uint8_t channels, uint32_t seq);
+
+/**
+ * @brief 取一个"已播完、等 ack"的分片 seq（只能由 net_task 调用）。
+ * @return false 表示没有待 ack 的分片。
+ */
+bool audio_out_take_played_ack(uint32_t *seq);
+
+/**
+ * @brief 作废环里所有流式 PCM（协议会话重建/断线时调用）。
+ *
+ * 只置一个"待清空"标志，真正的清空由 audio_task 执行：环形缓冲的读指针
+ * 永远只能由消费者改，否则生产者和消费者会把指针写乱。
+ */
+void audio_out_stream_reset(void);
 
 /* ─────────── 录音（M5 语音入口用）───────────
  *

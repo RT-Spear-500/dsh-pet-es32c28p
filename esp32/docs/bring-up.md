@@ -760,7 +760,42 @@ bridge 的长轮询每轮都带 `pet.say`，设备端照着 `push_say` → 气�
 每秒几十行 `glyph dsc. not found`。修法：**识别文本原样上屏**，语义由底部按钮表达。
 （要加字就改 charset.txt 再跑 `gen-fonts.ps1`；中文识别结果里的生僻字同理。）
 
-### 7.3 交互顺带修的一处：宠物"点得中"的范围
+### 7.3 真派活：关掉 dry-run 之后还剩"凭据"这一关
+
+`dispatch.dryRun` 关掉后，点「派活」会真的 spawn `dsh --profile headless` 子进程。
+实测**第一次就失败**，但失败得很清楚：
+
+```
+task{phase:"error", text:"桥接缺少 DEEPSEEK_API_KEY：请在本机环境变量里配置后重启 bridge"}
+```
+
+原因：`dsh headless` 是**独立子进程**，拿不到桌面应用存在凭据服务里的 API Key，
+只能读环境变量。而 bridge 通常是从某个终端/IDE 启动的，那个进程的 env 是
+**启动那一刻**的快照 —— Key 后来才配的话，已经开着的终端（及其子进程 bridge）看不到它。
+
+做法（不把 Key 写进任何文件）：
+
+```powershell
+cd esp32\bridge
+.\start-bridge.ps1 -Kill     # 从用户级环境变量读 DEEPSEEK_API_KEY → 注入 → 重启 bridge
+```
+
+`start-bridge.ps1` 只在缺失时提示怎么配（`SetEnvironmentVariable(..., "User")`），
+不会打印 Key。**之后重启 bridge 都用它**，否则又回到 `no_credential`。
+
+验证方式（不需要手指）：`node esp32/bridge/tools/test-dispatch.mjs "任务文本"`
+会以设备身份连上 bridge、发 `dispatch{confirm:true}`，把 `task{phase}` 全流程打出来。
+实测一个无副作用任务：
+
+```
+task phase=started text=读一下 esp32/README.md 的前 20 行…
+task phase=working text=干活中…
+task phase=done    text=一句话总结：这是一个把桌面插件里的桌宠复刻到 ESP32-S3 + 2.8 英寸触摸屏上的独立硬件项目…
+```
+
+> 这条 `done` 的文本有 150 多字 —— 正好是"气泡放不下"的极端例子（见第 9 批长文本排版）。
+
+### 7.4 交互顺带修的一处：宠物"点得中"的范围
 
 M0 时宠物是占位块、屏幕上没别的东西，最省事的做法是**整块舞台**当命中区 —— 于是
 "点屏幕任何地方都算戳宠物"。有了真动画和更多控件之后这就不合理了（明明没碰到角色却有反应，
@@ -769,7 +804,117 @@ M0 时宠物是占位块、屏幕上没别的东西，最省事的做法是**整
 现在：**点一下必须落在宠物身上**（按当前精灵矩形外扩 14 px，每帧跟随动画更新），
 **长按仍然整块舞台有效**（用来静音 —— 大目标好按）。点空白处完全没反应。
 
-## 第 8 批 · 电池
+## 第 8 批 · 语音播报（TTS 下行）
+
+**状态：✅ 已上板验证**（bridge 合成 13.6 s 长句 → 设备分片播放并逐片 ack，`朗读完成 outcome:"ok"`）
+
+M5 让设备会"听"，这一批让它会"说"。链路完全是 M5 的反向：
+
+```
+DSH 的 say 文本 → bridge /voice/speak（Edge TTS，mp3）→ ffmpeg 转 16 kHz 单声道 PCM
+  → 分片 kind=0x02（3200 B = 100 ms）→ 设备 PCM 环 → audio_task 写 I2S → 每片播完回 audio_ack
+```
+
+### 8.1 线上布局（以 `bridge/audio.mjs#buildPcmChunk` 为准，全小端，头 13 B）
+
+| 偏移 | 类型 | 字段 |
+|---|---|---|
+| +0 | u8 | kind = 0x02 |
+| +1 | u32 LE | seq（ack 原样回报） |
+| +5 | u16 LE | rate（bridge 固定 16000） |
+| +7 | u8 | channels（bridge 发 1；设备也接受 2） |
+| +8 | u8 | bits（16） |
+| +9 | u32 LE | len = PCM 字节数（**不含头**） |
+| +13 | int16 LE × len/2 | PCM 负载 |
+
+> `protocol.md` §5 只写了字段顺序，**没写字节序和 len 的含义** —— 设备实现按 bridge 代码走（小端、len 不含头）。
+> 这是文档要补的债，已记在 roadmap。
+
+### 8.2 三个设计决定（都是"不这么做就会难听/断音"的那种）
+
+1. **ack 放在"播到片尾"而不是"收下就 ack"。** bridge 的流控是"窗口 3 片 + 每片 ack 重置 5 s 超时"。
+   如果收下就 ack，网速远快于实时播放，几秒的句子会被瞬间灌进来，512 ms 的环装不下只能丢（听起来就是"说到一半断了"）。
+   按播放进度 ack 才是真背压：实测 13.6 s 的长句稳态下环里只有 2~3 片，全程无丢弃。
+2. **没进环的片要立刻 ack。** 静音/环满/格式不支持都明确不播，卡着不放行只会让 bridge 等满 5 s 把**整段**作废。
+3. **和短音效是插播，不混音。** 触摸音效（~200 ms）优先播完，TTS 数据留在环里，播完继续刚才的位置。
+   不混音是因为音效已经归一化到峰值 24000，叠加必削顶失真。功放 mute 统一由音频任务在"整轮没活"时管 ——
+   早期 `play_one` 自己关功放，会把正在说的句子掐成静音。
+
+### 8.3 参数与降级
+
+- 环：**8192 帧立体声 = 32 KB PSRAM = 512 ms**（bridge 稳态 3×100 ms + 吸收音效插播/调度抖动）。
+  分配失败则降级"TTS 没声音、短音效照常"，不影响开机。
+- 溢出：丢**新**片、绝不阻塞 net_task，并立刻 ack 放行（否则整段作废）。
+- 静音（NVS 掉电保持）：入口直接丢弃 + 立刻 ack；不会"先攒着，解除静音后一起炸出来"。
+- 心跳日志新增 `pcm=<片数>/<KB>`，一眼看出 TTS 到底有没有下来。
+
+### 8.4 怎么验证（不需要说话，也不需要碰板子）
+
+用 DSH 插件自己的 broadcast 端点让桌宠"说一句"（它会写 `pets.<id>.say`，bridge 轮询到就合成并下发）：
+
+```powershell
+$base = 'http://127.0.0.1:51283/dsh-pet-7340'
+$body = @{ text = '你好，我是小蓝。这是一次语音播报测试。'; duration = 20000; speak = $true } | ConvertTo-Json -Compress
+Invoke-RestMethod -Uri "$base/broadcast?pet=pet-2&surface=web" -Method Post `
+  -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body))
+```
+
+串口应出现（节选）：
+
+```
+net: PCM 分片 #1 seq=1 3200 B/1600 帧 16000 Hz/1 ch/16 bit（累计 3200 B）
+audio: 流式播放开始：seq=1 起（16000 Hz / 立体声 / 16 bit）
+audio: 流式播放结束：24000 帧 / 1500 ms
+app: 心跳：… pcm=48/147KB
+```
+
+bridge 侧对应一行 `朗读完成 {"durationMs":4704,"outcome":"ok"}`；若 `outcome:"timeout"` 说明 ack 没到（设备端没实现/掉线），
+`outcome:"busy"` 是上一句还没播完（正常丢弃）。
+
+> ⚠️ 静音状态下 TTS 会被有意丢弃（串口打 `静音中，丢弃流式 PCM`）。听不到声音先看右上角胶囊 / 长按一次是否解除静音。
+
+## 第 9 批 · 长文本气泡
+
+**状态：✅ 模拟器逐档验证 + 真机两行档已验证**
+
+M5 之前气泡是"一行、192 B、超长省略"。而 bridge 的 `say` 上限是 120 字（`SAY_MAX_CHARS`），
+派活结果动辄 150+ 字 —— 用户只能看到前半句，还以为桌宠话没说完。
+
+### 9.1 46 px 里的三档（不改几何）
+
+`UI_BUBBLE_H = 46` 是编译期常量（`UI_STAGE_Y` / 舞台 / 底栏都依赖它），所以**不动气泡高度**，只在里面换排版：
+
+| 档 | 条件 | 排法 |
+|---|---|---|
+| 短 | body(16px) 一行放得下 | 单行、垂直居中（与旧版视觉一致） |
+| 中 | 一行放不下 | 自动切 `small`(14px)，换行成两行（17×2=34 < 46） |
+| 超长 | 14px 两行仍放不下 | **分页**：每页两行，打完停 1.2 s 自动翻页，气泡内左下角 88×2 px 细进度条 |
+
+配套：`TEXT_CAP` 192→512 B（160 汉字全放得下）；超 508 B 在 **UTF-8 码点边界**截断补 `…`；
+分页切点用 `lv_text_get_size` 逐码点度量（英文退到词边界，汉字任意断）。
+
+**为什么分页而不是连续滚动**：46 px 可视区不到两行，边滚边读很累；滚动还会和圆角/阴影裁剪打架。
+分页每页都是完整两行，实现上只是"换一次标签内容"，不额外占 RAM。
+
+### 9.2 容量换算（十进制直觉陷阱）
+
+246 px 文本宽下，14 px 汉字每行 17 个 → **一页 2 行 = 34 汉字**。所以"40 个字"的纯中文已经要分页了 ——
+这是字号/高度的物理上限，不是没实现两行档。两行档对应的是"17~34 字"。
+
+### 9.3 模拟器验收（可复跑）
+
+```powershell
+cd esp32\pc-sim
+.\build\dsh_pet_pcsim.exe --frames 100 --bubble-preset short --shot docs\bubble-short.png
+.\build\dsh_pet_pcsim.exe --frames 120 --bubble-preset zh    --shot docs\bubble-zh.png      # 两行档
+.\build\dsh_pet_pcsim.exe --frames 165 --bubble-preset long   --shot docs\bubble-long.png    # 第 2/5 页
+.\build\dsh_pet_pcsim.exe --frames 700 --bubble-preset long   --shot docs\bubble-long-last.png
+```
+
+串口/模拟器日志会打印排版决策：`99 B, 38 cp -> small 14px/2 lines`、`478 B, 164 cp -> small 14px/paged`。
+
+
+## 第 10 批 · 电池
 
 **状态：⏸ 阻塞 —— 用户尚未购买电池**
 

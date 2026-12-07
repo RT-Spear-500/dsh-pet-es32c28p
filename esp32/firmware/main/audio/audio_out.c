@@ -74,6 +74,59 @@ static TaskHandle_t s_task;
 static int s_volume = AUDIO_DEFAULT_VOLUME;
 static bool s_muted = false; /**< 用户静音开关（NVS 持久化在 hal_esp32.c） */
 
+/* ─────────── 流式 PCM 播放（TTS 下行，protocol.md §5 kind=0x02）───────────
+ *
+ * 和短音效共用一个 audio_task / 一套 I2S TX，但走**自己的环形缓冲**：
+ *   producer = net_task（收到一片 kind=0x02 就调 audio_out_stream_pcm）
+ *   consumer = audio_task（一次 16 ms 一块写 I2S，写到片尾就回报 seq）
+ *
+ * 【为什么 ack 要等"播完"而不是"收下就 ack"】
+ * bridge 的滑动窗口只有 3 片（AUDIO_WINDOW=3，见 bridge/ws.mjs#streamPcm）。
+ * 若收下即 ack，窗口对 bridge 就形同虚设 —— 网速远快于实时播放，几秒的句子会在
+ * 一瞬间全部灌进来，环装不下的部分只能丢，听起来就是"说到一半断了"。
+ * 按播放进度 ack 才是真正的背压：播一片要 100 ms，bridge 就每 100 ms 才放一片进来。
+ *
+ * 【为什么环只要 ~512 ms】
+ * 窗口 3 × 100 ms 是稳态水位，再加 ~200 ms 吸收"触摸音效插播"和任务调度抖动即可。
+ * 环越大，断线/换会话时要丢掉的残留音频越多，反而更难听。
+ */
+#define AUDIO_STREAM_RING_FRAMES 8192 /* 8192 帧 @16 kHz = 512 ms（立体声交错，占 32 KB） */
+#define AUDIO_STREAM_RING_MASK (AUDIO_STREAM_RING_FRAMES - 1)
+#define AUDIO_STREAM_DESC_MAX 16      /* 每分片一条描述（seq + 帧数）；环最多 6 片，16 足够 */
+#define AUDIO_STREAM_ACK_MAX 16       /* 已播完待上报的 seq 队列（net_task 每轮来取） */
+#define AUDIO_STREAM_BLOCK_FRAMES 256 /* 一次写 I2S 的帧数 = 16 ms，也就是插播音效的响应粒度 */
+
+_Static_assert((AUDIO_STREAM_RING_FRAMES & AUDIO_STREAM_RING_MASK) == 0,
+               "环容量必须是 2 的幂：下标用 & 掩码，省掉每个采样的除法");
+
+/** 一个下行分片在环里的描述：播完这些帧后，把 seq 交给 net_task 去 ack。 */
+typedef struct {
+    uint32_t seq;
+    uint16_t frames;
+} stream_desc_t;
+
+static int16_t *s_stream_ring; /**< PSRAM：[帧][左,右] 交错 —— 直接就是 I2S 要的立体声格式 */
+static size_t s_stream_cap;    /**< 环容量（帧）；0 = 分配失败（TTS 没声音，短音效照常） */
+
+static portMUX_TYPE s_stream_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_stream_wr; /**< 生产者写位置（绝对帧号，取模用 & MASK） */
+static uint32_t s_stream_rd; /**< 消费者读位置（绝对帧号） */
+static stream_desc_t s_stream_desc[AUDIO_STREAM_DESC_MAX];
+static int s_desc_head;
+static int s_desc_count;
+static uint32_t s_cur_seq;  /**< 消费者正在播的分片 seq */
+static uint16_t s_cur_left; /**< 该分片还剩多少帧没写 */
+static uint32_t s_stream_acks[AUDIO_STREAM_ACK_MAX];
+static int s_ack_head;
+static int s_ack_count;
+static volatile bool s_stream_reset_req; /**< 会话重建：请音频任务清空环（读指针只能消费者改） */
+
+/* 统计/日志（生产者侧两个丢弃计数只在 net_task 里自增，不需要锁） */
+static uint32_t s_stream_overflow;    /**< 环满/描述表满被丢弃的分片数 */
+static uint32_t s_stream_muted_drops; /**< 静音期间丢弃的分片数（和短音效一致：静音就丢） */
+static uint32_t s_stream_played_frames; /**< 本段已写进 I2S 的帧数（音频任务侧） */
+static bool s_stream_active; /**< 当前是否处于"一段流式播放"中途（只用于打开始/结束日志） */
+
 /**
  * @brief 解析 WAV（只支持 PCM s16le / 单声道 / 16 kHz），把 PCM 拷进 PSRAM。
  *
@@ -297,12 +350,15 @@ static esp_err_t codec_init(void)
  *
  * 单声道 → 立体声在栈缓冲里转：每次 256 采样（1 KB 单声道 → 2 KB 立体声），
  * 16 kHz 下每块 16 ms，足够细的粒度来响应"打断"。
+ *
+ * 功放静音（codec out mute）**不在这里管**：流式 TTS 和音效共用同一个输出，
+ * 谁都不许在自己结束时把功放关掉（那会把正在说话的句子掐成静音）。
+ * 开关统一由 audio_task 在"整轮没活干"时决定。
  */
 static void play_one(const sound_t *s)
 {
     enum { BLOCK = 256 };
     int16_t buf[BLOCK * AUDIO_CHANNELS];
-    esp_codec_dev_set_out_mute(s_dev, false);
     const uint32_t gen = s_gen;
     size_t off = 0;
     while (off < s->samples) {
@@ -325,22 +381,320 @@ static void play_one(const sound_t *s)
         }
         off += n;
     }
-    esp_codec_dev_set_out_mute(s_dev, true);
 }
 
+/*─────────────────────────── 流式 PCM：环形缓冲 ───────────────────────────*/
+
+/**
+ * @brief 从环里取最多 16 ms 写进 I2S（音频任务调用）。
+ *
+ * 读指针只有本任务改；写指针只有 net_task 改。生产者在发布前也不会写
+ * `[rd, wr)` 这段，所以**取数据不需要占临界区** —— 临界区只用来交换指针/描述/ack，
+ * 里面绝不拷贝 PSRAM（Core0 上的 WiFi 中断不能被几百微秒地屏蔽）。
+ *
+ * @return true 写了数据；false 表示环空（本段流式播放结束）。
+ */
+static bool stream_write_block(void)
+{
+    size_t take = 0;
+    uint32_t rd = 0;
+    bool descriptor_ok = true;
+
+    taskENTER_CRITICAL(&s_stream_lock);
+    const size_t avail = (size_t)(s_stream_wr - s_stream_rd);
+    if (avail > 0) {
+        if (s_cur_left == 0 && s_desc_count > 0) {
+            s_cur_seq = s_stream_desc[s_desc_head].seq;
+            s_cur_left = s_stream_desc[s_desc_head].frames;
+            s_desc_head = (s_desc_head + 1) % AUDIO_STREAM_DESC_MAX;
+            s_desc_count--;
+        }
+        /* 块不能跨片：片尾就是 ack 点，必须知道"这一块写到哪一片为止" */
+        take = avail < AUDIO_STREAM_BLOCK_FRAMES ? avail : AUDIO_STREAM_BLOCK_FRAMES;
+        if (s_cur_left > 0 && take > s_cur_left) {
+            take = s_cur_left;
+        }
+        descriptor_ok = (s_cur_left > 0);
+        rd = s_stream_rd;
+    }
+    taskEXIT_CRITICAL(&s_stream_lock);
+    if (take == 0) {
+        return false;
+    }
+    if (!descriptor_ok) {
+        /* 正常不会发生（描述表与数据在同一个临界区里发布）；真发生了就丢，
+         * 顶多这一片不 ack，bridge 5 秒超时中止本段，不会把环写乱。 */
+        ESP_LOGW(TAG, "流式 PCM 描述缺失：丢弃 %u 帧", (unsigned)take);
+        taskENTER_CRITICAL(&s_stream_lock);
+        s_stream_rd = rd + (uint32_t)take;
+        taskEXIT_CRITICAL(&s_stream_lock);
+        return true;
+    }
+
+    if (!s_stream_active) {
+        /* 空闲 → 开播：只打一行，避免每片都刷屏（UART 115200 下一行日志要几毫秒） */
+        s_stream_active = true;
+        s_stream_played_frames = 0;
+        ESP_LOGI(TAG, "流式播放开始：seq=%u 起（%d Hz / 立体声 / 16 bit）", (unsigned)s_cur_seq,
+                 AUDIO_SAMPLE_RATE);
+        /* 解除功放静音必须在**第一块写完之前**：反过来的话开的头 16 ms 会被硬件 mute 吃掉 */
+        if (!s_muted) {
+            esp_codec_dev_set_out_mute(s_dev, false);
+        }
+    }
+
+    int16_t buf[AUDIO_STREAM_BLOCK_FRAMES * AUDIO_CHANNELS];
+    const size_t base = (size_t)(rd & AUDIO_STREAM_RING_MASK);
+    const size_t first = (base + take <= s_stream_cap) ? take : (s_stream_cap - base);
+    memcpy(buf, &s_stream_ring[base * AUDIO_CHANNELS], first * AUDIO_CHANNELS * sizeof(int16_t));
+    if (first < take) { /* 跨环尾：剩下那段从 0 开始 */
+        memcpy(&buf[first * AUDIO_CHANNELS], &s_stream_ring[0],
+               (take - first) * AUDIO_CHANNELS * sizeof(int16_t));
+    }
+
+    const int bytes = (int)(take * AUDIO_CHANNELS * AUDIO_BYTES_PER_SAMPLE);
+    const int wrote = esp_codec_dev_write(s_dev, buf, bytes);
+    if (wrote < 0) {
+        s_write_errors++;
+        if (s_write_errors <= 3) {
+            ESP_LOGE(TAG, "I2S 写入失败（%d）：TTS 听不到就查这里", wrote);
+        }
+    }
+
+    taskENTER_CRITICAL(&s_stream_lock);
+    s_stream_rd = rd + (uint32_t)take;
+    if (s_cur_left > 0 && take >= s_cur_left) {
+        /* 片尾：把 seq 放进待 ack 队列，由 net_task 在 WS 循环里发 audio_ack。
+         * ack 必须从 net_task 发（socket 写入不可并发），所以这里只交接、不发送。 */
+        s_cur_left = 0;
+        if (s_ack_count < AUDIO_STREAM_ACK_MAX) {
+            const int slot = (s_ack_head + s_ack_count) % AUDIO_STREAM_ACK_MAX;
+            s_stream_acks[slot] = s_cur_seq;
+            s_ack_count++;
+        } else {
+            /* 队列满 = net_task 卡了很久（正常每 250 ms 至少取一次），
+             * 不阻塞播放：丢这次 ack，bridge 侧最多 5 s 超时中止这一段。 */
+            static uint32_t ack_lost;
+            if (++ack_lost == 1 || (ack_lost % 20) == 0) {
+                ESP_LOGW(TAG, "audio_ack 队列满，丢弃 seq=%u（累计 %u 次）", (unsigned)s_cur_seq,
+                         (unsigned)ack_lost);
+            }
+        }
+    } else if (s_cur_left > 0) {
+        s_cur_left = (uint16_t)(s_cur_left - take);
+    }
+    taskEXIT_CRITICAL(&s_stream_lock);
+
+    s_stream_played_frames += (uint32_t)take;
+    return true;
+}
+
+/** 清空环（只在音频任务里执行：读指针只能消费者改）。 */
+static void stream_clear(void)
+{
+    uint32_t dropped;
+    taskENTER_CRITICAL(&s_stream_lock);
+    dropped = s_stream_wr - s_stream_rd;
+    s_stream_wr = 0;
+    s_stream_rd = 0;
+    s_desc_head = 0;
+    s_desc_count = 0;
+    s_cur_left = 0;
+    s_ack_head = 0;
+    s_ack_count = 0;
+    taskEXIT_CRITICAL(&s_stream_lock);
+    s_stream_active = false;
+    s_stream_played_frames = 0;
+    if (dropped > 0) {
+        ESP_LOGW(TAG, "流式播放重置：丢弃 %u 帧（约 %u ms）—— 协议会话重建，旧音频不再播",
+                 (unsigned)dropped, (unsigned)(((uint64_t)dropped * 1000) / AUDIO_SAMPLE_RATE));
+    }
+}
+
+audio_stream_result_t audio_out_stream_pcm(const uint8_t *pcm, size_t frames, uint8_t channels, uint32_t seq)
+{
+    if (!s_ready || s_task == NULL || s_stream_ring == NULL || pcm == NULL || frames == 0) {
+        return AUDIO_STREAM_DROPPED;
+    }
+    if (channels != 1 && channels != 2) {
+        ESP_LOGW(TAG, "流式 PCM 声道数不支持：%u（只认 1/2）", (unsigned)channels);
+        return AUDIO_STREAM_DROPPED;
+    }
+    if (frames > s_stream_cap) {
+        ESP_LOGW(TAG, "流式 PCM 分片 %u 帧，超过环容量 %u 帧，丢弃", (unsigned)frames, (unsigned)s_stream_cap);
+        return AUDIO_STREAM_DROPPED;
+    }
+    /* 静音：和 audio_out_play 一致 —— 直接丢弃，不碰 I2S。
+     * 调用方会立即 ack，于是 bridge 很快把整句走完，而不是攒到 5 s 超时；
+     * 也不能"照常写入、只是关功放"，因为取消静音的一瞬间会补放一堆旧话。 */
+    if (s_muted) {
+        if (++s_stream_muted_drops == 1 || (s_stream_muted_drops % 100) == 0) {
+            ESP_LOGW(TAG, "静音中，丢弃流式 PCM seq=%u（累计 %u 片）", (unsigned)seq,
+                     (unsigned)s_stream_muted_drops);
+        }
+        return AUDIO_STREAM_DROPPED;
+    }
+
+    /* 1) 空间检查。
+     * 读指针只会前进（消费者/重置），所以这里通过后，拷贝期间空间只会更宽裕。 */
+    taskENTER_CRITICAL(&s_stream_lock);
+    const size_t used = (size_t)(s_stream_wr - s_stream_rd);
+    const uint32_t wr = s_stream_wr;
+    const bool desc_full = (s_desc_count == AUDIO_STREAM_DESC_MAX);
+    taskEXIT_CRITICAL(&s_stream_lock);
+    if (desc_full || used + frames > s_stream_cap) {
+        /* 溢出的处理原则：**丢新分片，绝不等待/阻塞 net_task**。等 16 ms 再重试
+         * 也没有意义（实时播放的环本来就在按 100 ms 排空），而且一旦在这里阻塞，
+         * 心跳/动画帧都会被拖住。调用方会立刻 ack，让 bridge 继续走下一片。 */
+        s_stream_overflow++;
+        if (s_stream_overflow == 1 || (s_stream_overflow % 50) == 0) {
+            ESP_LOGW(TAG, "流式 PCM 环满：丢弃 seq=%u（%u 帧，%u 已用/{%u 容量}），累计丢 %u 片",
+                     (unsigned)seq, (unsigned)frames, (unsigned)used, (unsigned)s_stream_cap,
+                     (unsigned)s_stream_overflow);
+        }
+        return AUDIO_STREAM_DROPPED;
+    }
+
+    /* 2) 拷进环。只写 [wr, wr+frames)：消费者只读 [rd, wr)，两段不重叠，
+     * 所以这段拷贝**不需要临界区**（见 stream_write_block 的说明）。 */
+    const size_t base = (size_t)(wr & AUDIO_STREAM_RING_MASK);
+    const size_t first = (base + frames <= s_stream_cap) ? frames : (s_stream_cap - base);
+    if (channels == 1) {
+        /* 单声道复制到左右：I2S 配的是立体声槽，ES8311 两路 DAC 同相输出 */
+        for (size_t i = 0; i < first; i++) {
+            const uint8_t *p = &pcm[i * 2];
+            const int16_t v = (int16_t)(uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+            const size_t idx = (base + i) * AUDIO_CHANNELS;
+            s_stream_ring[idx] = v;
+            s_stream_ring[idx + 1] = v;
+        }
+        for (size_t i = first; i < frames; i++) { /* 跨环尾 */
+            const uint8_t *p = &pcm[i * 2];
+            const int16_t v = (int16_t)(uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+            const size_t idx = (i - first) * AUDIO_CHANNELS;
+            s_stream_ring[idx] = v;
+            s_stream_ring[idx + 1] = v;
+        }
+    } else {
+        for (size_t i = 0; i < first; i++) {
+            const uint8_t *p = &pcm[i * 4];
+            const size_t idx = (base + i) * AUDIO_CHANNELS;
+            s_stream_ring[idx] = (int16_t)(uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+            s_stream_ring[idx + 1] = (int16_t)(uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
+        }
+        for (size_t i = first; i < frames; i++) {
+            const uint8_t *p = &pcm[i * 4];
+            const size_t idx = (i - first) * AUDIO_CHANNELS;
+            s_stream_ring[idx] = (int16_t)(uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+            s_stream_ring[idx + 1] = (int16_t)(uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
+        }
+    }
+
+    /* 3) 发布：推进写指针 + 记描述，然后唤醒音频任务。三件事同临界区，
+     * 保证消费者绝不会看到"有数据没描述"或"有描述没数据"。 */
+    taskENTER_CRITICAL(&s_stream_lock);
+    s_stream_wr = wr + (uint32_t)frames;
+    const int slot = (s_desc_head + s_desc_count) % AUDIO_STREAM_DESC_MAX;
+    s_stream_desc[slot].seq = seq;
+    s_stream_desc[slot].frames = (uint16_t)frames;
+    s_desc_count++;
+    taskEXIT_CRITICAL(&s_stream_lock);
+
+    xTaskNotifyGive(s_task);
+    return AUDIO_STREAM_QUEUED;
+}
+
+bool audio_out_take_played_ack(uint32_t *seq)
+{
+    if (seq == NULL) {
+        return false;
+    }
+    bool had = false;
+    taskENTER_CRITICAL(&s_stream_lock);
+    if (s_ack_count > 0) {
+        *seq = s_stream_acks[s_ack_head];
+        s_ack_head = (s_ack_head + 1) % AUDIO_STREAM_ACK_MAX;
+        s_ack_count--;
+        had = true;
+    }
+    taskEXIT_CRITICAL(&s_stream_lock);
+    return had;
+}
+
+void audio_out_stream_reset(void)
+{
+    if (s_stream_ring == NULL || s_task == NULL) {
+        return;
+    }
+    /* 只置标志：读指针只能由音频任务改（否则消费者手里的 rd 会覆盖重置后的 0） */
+    s_stream_reset_req = true;
+    xTaskNotifyGive(s_task);
+}
+
+/*─────────────────────────── 音频任务 ───────────────────────────*/
+
+/**
+ * @brief 唯一的 I2S 写任务：短音效 + 流式 TTS，按优先级在一个循环里排队。
+ *
+ * 【和短音效并发的策略：插播，不混音、不打断整句】
+ * 说话时用户点屏幕 → 音效**优先播完**（鸭子叫 ~200 ms），TTS 数据留在环里等着，
+ * 播完音效立刻从刚才的位置继续 —— 整句不会丢，只是被"嘎"了一声。
+ * 为什么不做混音：混音要逐采样相加 + 削顶保护，响度不可控（鸭子音效已归一化到
+ * 峰值 24000，叠在语音上会削顶失真）；而"插播"只需要在 16 ms 块边界让一次位。
+ * 为什么不打断音效直接继续说话：鸭子叫本来就是对触摸的即时反馈，砍掉它手感就没了。
+ */
 static void audio_task(void *arg)
 {
     (void)arg;
+    bool output_on = false;
     for (;;) {
+        /* 睡到有活：流式分片入环 / 短音效请求 / 重置请求都会 notify */
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        int which = s_want;
-        s_want = -1;
-        if (which < 0 || which >= AUDIO_SND_COUNT) {
-            continue;
+
+        if (s_stream_reset_req) {
+            s_stream_reset_req = false;
+            stream_clear();
         }
-        const sound_t *s = &s_snd[which];
-        if (s->pcm != NULL && s->samples > 0) {
-            play_one(s);
+
+        for (;;) {
+            /* 1) 短音效优先插播（播放中若有更新的音效，play_one 自己会让位） */
+            const int which = s_want;
+            if (which >= 0) {
+                s_want = -1;
+                if (which < AUDIO_SND_COUNT && s_snd[which].pcm != NULL && s_snd[which].samples > 0) {
+                    if (!output_on) {
+                        /* 静音时不动功放（audio_out_play 已在入口丢弃请求，这里只是二重保险） */
+                        if (!s_muted) {
+                            esp_codec_dev_set_out_mute(s_dev, false);
+                        }
+                        output_on = true;
+                    }
+                    play_one(&s_snd[which]);
+                }
+                continue;
+            }
+            /* 2) 流式 PCM：一块 16 ms 写出去；块与块之间回来查音效/重置。
+             *    功放的解除静音由 stream_write_block 在**开播第一块之前**做，
+             *    这里只记"输出已经打开"，收尾时统一关。 */
+            if (!stream_write_block()) {
+                break;
+            }
+            output_on = true;
+            if (s_stream_reset_req) {
+                break; /* 交给外层清空，别在旧数据上继续循环 */
+            }
+        }
+
+        /* 没活了：关功放（空闲底噪），并给这一段流式播放收尾打一行日志 */
+        if (output_on) {
+            esp_codec_dev_set_out_mute(s_dev, true);
+            output_on = false;
+        }
+        if (s_stream_active) {
+            s_stream_active = false;
+            const uint32_t ms = (uint32_t)(((uint64_t)s_stream_played_frames * 1000) / AUDIO_SAMPLE_RATE);
+            ESP_LOGI(TAG, "流式播放结束：%u 帧 / %u ms", (unsigned)s_stream_played_frames, (unsigned)ms);
+            s_stream_played_frames = 0;
         }
     }
 }
@@ -383,13 +737,24 @@ esp_err_t audio_out_init(void)
     if (i2s_channel_disable(s_rx) == ESP_OK) {
         ESP_LOGI(TAG, "录音通道已就绪（未录音时保持关闭）");
     }
+    /* 流式 PCM 环（TTS 下行）放 PSRAM：32 KB 不占内部 RAM，也不和帧缓冲抢地方。
+     * 分配失败只意味着"听不到 TTS"，短音效和 UI 全部照常（降级而不是崩）。 */
+    s_stream_ring = heap_caps_malloc((size_t)AUDIO_STREAM_RING_FRAMES * AUDIO_CHANNELS * sizeof(int16_t),
+                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_stream_cap = (s_stream_ring != NULL) ? AUDIO_STREAM_RING_FRAMES : 0;
+    if (s_stream_ring == NULL) {
+        ESP_LOGW(TAG, "流式 PCM 环分配失败（%d KB PSRAM）：TTS 将没有声音，短音效不受影响",
+                 (int)((AUDIO_STREAM_RING_FRAMES * AUDIO_CHANNELS * (int)sizeof(int16_t)) / 1024));
+    }
     if (xTaskCreatePinnedToCore(audio_task, "audio_out", AUDIO_TASK_STACK, NULL, AUDIO_TASK_PRIO, &s_task, AUDIO_TASK_CORE) !=
         pdPASS) {
         ESP_LOGW(TAG, "音频任务创建失败");
+        s_stream_cap = 0;
         return ESP_FAIL;
     }
     s_ready = true;
-    ESP_LOGI(TAG, "音频就绪：%d Hz / 立体声 / 音量 %d（ES8311 @0x18）", AUDIO_SAMPLE_RATE, s_volume);
+    ESP_LOGI(TAG, "音频就绪：%d Hz / 立体声 / 音量 %d（ES8311 @0x18）%s", AUDIO_SAMPLE_RATE, s_volume,
+             s_stream_ring != NULL ? "，流式 PCM 环 512 ms" : "");
     return ESP_OK;
 }
 
