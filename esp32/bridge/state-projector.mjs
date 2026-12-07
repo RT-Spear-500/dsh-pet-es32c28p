@@ -253,7 +253,7 @@ export function createStateProjector(opts) {
    * 每拍拿到的只是"叶子现在是什么"。用 `since` 记住第一次见到这句的时间，
    * 才能算出"还剩多久"，到点把 say 收敛成 null（设备据此收起气泡）。
    */
-  let seen = { text: null, durMs: SAY_DEFAULT_MS, since: 0 };
+  let seen = { text: null, counter: null, durMs: SAY_DEFAULT_MS, since: 0 };
 
   return {
     /**
@@ -276,9 +276,12 @@ export function createStateProjector(opts) {
       // 台词到期收敛：没到新台词就一直用 seen.since 计时，到点让 say 变 null。
       const leaf = pollState?.pets?.[pet.id]?.say;
       const rawText = projection.meta.sayText;
+      const counter = leaf?.counter ?? null;
       const now = Date.now();
-      if (rawText !== seen.text) {
-        seen = { text: rawText, durMs: readSayDuration(leaf?.data), since: now };
+      // 用 counter 判"换了一句"而不是只看文本：同一句台词被再写一次（重复提醒）
+      // 也应当重新计时，否则它会因为"文本没变"而永远显示不出来。
+      if (rawText !== seen.text || counter !== seen.counter) {
+        seen = { text: rawText, counter, durMs: readSayDuration(leaf?.data), since: now };
       }
       if (rawText !== null) {
         const expired = seen.durMs === 0 || now - seen.since > seen.durMs;
