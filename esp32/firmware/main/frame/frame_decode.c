@@ -21,6 +21,7 @@
  * @note ROM tjpgd 编译期固定 `JD_FORMAT=0`（输出 RGB888），所以这里做 RGB888→RGB565。
  */
 
+#include "assets/local_play.h"
 #include "frame/frame_decode.h"
 
 #include <string.h>
@@ -87,6 +88,12 @@ static int s_decoding = -1; /**< 正在解码的负载槽，-1 = 空闲 */
 
 static SemaphoreHandle_t s_lock;
 static SemaphoreHandle_t s_signal;
+/** 生产者互斥：网络推流（decode_task）与本地播放（local_play_task）是**两个任务**，
+ * 都会调 render_pair 往两个槽里写。不串行化就会出现"刚发布的 ready 槽被另一个
+ * 生产者当空闲槽覆盖""两人同时写 s_mask_tmp"——表现就是点击瞬间一帧撕裂/错位。 */
+static SemaphoreHandle_t s_prod;
+static int s_writing_seq = -1;  /**< 正在写的槽（UI 不能取它）；-1 = 空闲。用 s_lock 保护 */
+static bool s_yield_logged;     /**< "推流让位/恢复"只各打一条日志，用于验证点击不再打架 */
 static bool s_ready;
 
 static uint8_t s_jd_pool[FRAME_JD_POOL] __attribute__((aligned(4)));
@@ -333,40 +340,56 @@ static void alpha_resample(const uint8_t *src, int sw, int sh, uint8_t *dst, int
  * vs flash 资源包）。好处是两条路径的像素结果完全一致，不会出现"本地播的和推流的
  * 看起来不一样"这种难以定位的问题。
  *
+ * **但它是两个任务在同时调用**：网络帧由 decode_task 解，本地动画由 local_play_task 解。
+ * 两个生产者必须互斥（s_prod），否则会出现：① 刚发布的 ready 槽被另一个生产者当成
+ * 空闲槽覆盖；② 两人同时用 s_mask_tmp，遮罩数据互相串味。两者肉眼都表现为
+ * "某一帧撕裂/错位"，且只在两个生产者同时活跃时出现（本地播放一开就踩）。
+ *
  * @param seq 仅用于日志/统计
  * @return true 成功
  */
 static bool render_pair(const uint8_t *color, size_t color_len, const uint8_t *mask, size_t mask_len, uint32_t seq)
 {
-    const int target = (s_display_slot == 0) ? 1 : 0;
-    frame_slot_t *slot = &s_slots[target];
+    /* 两个生产者必须排队：这条路径同时被 24fps 本地播放和 15fps 网络推流调用，
+     * 一旦交错就是"半帧旧、半帧新"的撕裂（也正是点击时那一帧的由来）。 */
+    xSemaphoreTake(s_prod, portMAX_DELAY);
 
-    const int64_t t0 = esp_timer_get_time();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const int target = (s_display_slot == 0) ? 1 : 0;
+    s_writing_seq = target;
+    xSemaphoreGive(s_lock);
+
+    frame_slot_t *slot = &s_slots[target];
+    bool ok = false;
     uint16_t ow = 0;
     uint16_t oh = 0;
-    if (!decode_one(color, color_len, (uint16_t *)slot->buf, NULL, &ow, &oh)) {
-        s_stats.errors++;
-        return false;
-    }
-    const uint32_t color_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
-
-    /* 遮罩平面紧跟在彩色平面之后（RGB565A8 的布局就是这样） */
-    const int64_t tmask = esp_timer_get_time();
-    uint8_t *alpha = slot->buf + (size_t)ow * oh * 2;
     uint16_t mw = 0;
     uint16_t mh = 0;
+    uint32_t color_ms = 0;
+    uint32_t mask_ms = 0;
+    uint8_t *alpha = NULL;
+
+    const int64_t t0 = esp_timer_get_time();
+    if (!decode_one(color, color_len, (uint16_t *)slot->buf, NULL, &ow, &oh)) {
+        s_stats.errors++;
+        goto done;
+    }
+    color_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+    /* 遮罩平面紧跟在彩色平面之后（RGB565A8 的布局就是这样） */
+    const int64_t tmask = esp_timer_get_time();
+    alpha = slot->buf + (size_t)ow * oh * 2;
     if (s_mask_tmp == NULL || !decode_one(mask, mask_len, NULL, s_mask_tmp, &mw, &mh)) {
         s_stats.errors++;
-        return false;
+        goto done;
     }
     if (mw > ow || mh > oh) {
         /* 遮罩比彩色还大说明烘焙端配错了，铺上去必然错位 */
         s_stats.errors++;
         ESP_LOGW(TAG, "遮罩 %ux%u 大于彩色 %ux%u", (unsigned)mw, (unsigned)mh, (unsigned)ow, (unsigned)oh);
-        return false;
+        goto done;
     }
     alpha_resample(s_mask_tmp, mw, mh, alpha, ow, oh);
-    const uint32_t mask_ms = (uint32_t)((esp_timer_get_time() - tmask) / 1000);
+    mask_ms = (uint32_t)((esp_timer_get_time() - tmask) / 1000);
 
     slot->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
     slot->dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
@@ -382,12 +405,18 @@ static bool render_pair(const uint8_t *color, size_t color_len, const uint8_t *m
 
     const uint32_t cost_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
     report_frame(slot, ow, oh, seq, cost_ms, color_ms, mask_ms);
+    ok = true;
 
+done:
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_ready_slot = target;
-    s_ready_seq = seq;
+    s_writing_seq = -1;
+    if (ok) {
+        s_ready_slot = target;
+        s_ready_seq = seq;
+    }
     xSemaphoreGive(s_lock);
-    return true;
+    xSemaphoreGive(s_prod);
+    return ok;
 }
 
 /*────────────────────────────────────────────────────────────────────────────
@@ -426,6 +455,22 @@ static void decode_job(int job)
         /* 过期帧（UI 已经显示更新的）直接丢：宁可掉帧也不要让画面倒退 */
         s_stats.dropped++;
         return;
+    }
+
+    /* 本地一次性动作（摸头回应等）播放期间，屏幕归它：此时若继续画网络推流，
+     * 两套不同动画会以帧粒度互相覆盖 —— 用户看到的就是"点一下闪一下/撕裂"。
+     * 循环动画（待机/呼吸）不拦：常驻状态下让推流接管是正常行为。 */
+    if (local_play_active() && !local_play_is_looping()) {
+        s_stats.dropped++;
+        if (!s_yield_logged) {
+            s_yield_logged = true;
+            ESP_LOGI(TAG, "推流帧让位：本地一次性动画播放中（此刻起丢弃推流帧）");
+        }
+        return;
+    }
+    if (s_yield_logged) {
+        s_yield_logged = false;
+        ESP_LOGI(TAG, "推流帧恢复：本地一次性动画结束");
     }
 
     const uint8_t *color = data + FRAME_HEADER_LEN;
@@ -473,7 +518,8 @@ esp_err_t frame_decode_init(void)
     }
     s_lock = xSemaphoreCreateMutex();
     s_signal = xSemaphoreCreateBinary();
-    if (s_lock == NULL || s_signal == NULL) {
+    s_prod = xSemaphoreCreateMutex();
+    if (s_lock == NULL || s_signal == NULL || s_prod == NULL) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -552,12 +598,14 @@ const lv_image_dsc_t *frame_decode_take(void)
     const lv_image_dsc_t *dsc = NULL;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     const int idx = s_ready_slot;
-    if (idx >= 0) {
+    if (idx >= 0 && idx != s_writing_seq) {
         s_ready_slot = -1;
         s_display_slot = idx;
         s_last_seq = s_ready_seq;
         dsc = &s_slots[idx].dsc; /* 常驻槽内描述符：LVGL 会长期持有这个指针 */
     }
+    /* idx == s_writing_seq：另一个生产者正在往这个槽里写（它刚发布、本地播放又立刻
+     * 覆盖同一槽）。这一帧宁可晚 16 ms 再取，也不能把"写了一半"的图交给 LVGL。 */
     xSemaphoreGive(s_lock);
     return dsc;
 }

@@ -440,6 +440,8 @@ export function createBridgeWsServer(opts) {
               : 'unknown',
         durationMs: result.durationMs,
         toolCalls: result.toolCalls,
+        // 用了哪些工具（短标签，去重、≤4 个）：面板/以后的历史 UI 用；设备只从 task.done.tools 看
+        tools: Array.isArray(result.tools) ? result.tools : [],
         textChars: Array.from(rawText).length,
         // 面板看全文：这里刻意**不截断**
         resultText: rawText,
@@ -456,8 +458,9 @@ export function createBridgeWsServer(opts) {
    * 发 task 的最终结论（done/error）。
    *
    * `text` 用 `summarizeTaskText` 压成 320×240 小屏可读的摘要（不再是半句硬截断）；
-   * 另带 3 个扩展字段（设备端会忽略，面板/日志/排障用）：
-   * `fullChars` 原始字数、`durationMs` 耗时、`steps` 工具步数。
+   * 另带扩展字段（设备端会忽略，面板/日志/排障用）：
+   * `fullChars` 原始字数、`durationMs` 耗时、`steps` 工具步数、`tools` 用过的工具短标签。
+   * **`text` 摘要本身不因 tools 变长**：工具清单是给面板/以后的功能用的，不占设备气泡。
    *
    * @param {object} session
    * @param {object} result
@@ -474,6 +477,8 @@ export function createBridgeWsServer(opts) {
       fullChars: Array.from(String(result.text ?? '')).length,
       durationMs: Number.isFinite(result.durationMs) ? Math.round(result.durationMs) : 0,
       steps: Number.isInteger(result.toolCalls) ? result.toolCalls : 0,
+      // 用了哪些工具（短标签，去重、按首次出现顺序、最多 4 个；没调用过就 []）
+      tools: Array.isArray(result.tools) ? result.tools : [],
     });
     return summary;
   }
@@ -548,8 +553,9 @@ export function createBridgeWsServer(opts) {
       confirm: true,
       onProgress: (progress) => {
         if (progress.phase === 'working') {
-          // text 已由 dispatch.mjs 按「距上次发送 >= 2s 或阶段变化」节流：
-          // 刚启动「干活中…」；运行中「干活中… 12s」；有工具调用「干活中… 12s·3步」。
+          // text 已由 dispatch.mjs 按「距上次发送 ≥ 2s 或粗粒度阶段变化（工具名变了）」节流：
+          // 刚启动「干活中…」；运行中「干活中… 12s」；有工具调用「干活中… 12s·读文件」
+          // （工具名不可知时才退回「干活中… 12s·3步」）。
           session.sendJson({ t: 'task', phase: 'working', text: progress.text ?? '干活中…' });
         }
       },

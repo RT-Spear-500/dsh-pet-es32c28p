@@ -100,19 +100,35 @@ bridge → 设备的**二进制**消息：
 |---|---|
 | `need_confirm` | 待确认的任务摘要（≤60 码点） |
 | `started` | 任务摘要（≤80 码点） |
-| `working` | **真实进度，最多每 2 秒一条**：刚启动 `干活中…`；运行中 `干活中… 12s`；有工具调用 `干活中… 12s·3步`（步数 = 已发生的工具调用数）。节流规则：距上次发送 ≥2000ms 或粗粒度阶段变化，事件再多也不会刷屏 |
+| `working` | **真实进度，最多每 2 秒一条**：刚启动 `干活中…`；运行中 `干活中… 12s`；**正在用工具** `干活中… 12s·读文件`（只保留最近一次工具；工具名不可知时才退回 `干活中… 12s·3步`，步数 = 已发生的工具调用数）。文案总长 ≤ **16 码点**（46px 气泡两行内不截断）。节流规则：距上次发送 ≥2000ms 或粗粒度阶段变化（工具名变了）且距上次 ≥500ms，事件再多也不会刷屏 |
 | `done` | 结果摘要：清洗 markdown、压缩空白、第一段优先、按码点截断到 **100**（含 `…`），尽量断在句号/逗号后，**不再出现半句话** |
 | `error` | 错误摘要（同上规则，错误信息也清 markdown） |
 
-`done` / `error` 消息可额外带三个**设备可忽略**的扩展字段（面板与排障用）：
+`working.text` 里的工具名来自 `tool_call` 事件的 `tool` 字段（DSH headless 的 NDJSON 事件流，
+形状见 `bridge/README.md` §7.3），由 bridge 映射成 **2~4 个汉字**的短标签：`read`→`读文件`、
+`write/edit`→`改文件`、`glob`→`找文件`、`grep`→`搜索`、`bash/pwsh`→`跑命令`、`web_search`→`联网查`、
+`web_fetch`→`抓网页`…
+
+- **只改 `text`，不新增 `working` 字段**：设备回显 `text` 即可，不需要解析工具名；
+- 未知工具名退化成 ≤6 个 ASCII 字符（如 `todo_write`→`todowr`）；连名字都没有（只有 `callId`）时
+  进度文案显示 `调用工具 #N`；
+- 映射表与"为什么必须短"见 `bridge/README.md` §7.3（**字段名是跨端契约，设备侧不要自己映射**）。
+
+`done` / `error` 消息可额外带四个**设备可忽略**的扩展字段（面板与排障用）：
 
 ```jsonc
-{ "t":"task", "phase":"done", "text":"…摘要…", "fullChars":887, "durationMs":20400, "steps":5 }
+{
+  "t": "task", "phase": "done", "text": "…摘要…",
+  "fullChars": 887, "durationMs": 20400, "steps": 5,
+  "tools": ["读文件", "改文件", "搜索"]   // 去重、按首次出现顺序、最多 4 个；没调用过工具 = []
+}
 ```
 
 - `fullChars`：原始结果字数（码点，未截断）；
 - `durationMs`：本次派活耗时；
-- `steps`：工具调用步数。
+- `steps`：工具调用步数；
+- `tools`：本次用过的工具短标签（与 `working.text` 里同一个映射）。**它不会让 `text` 摘要变长** ——
+  设备只显示 `text`，工具清单是给 bridge 面板（`/panel.json`）和以后的功能用的。
 
 设备按 §3 忽略不认识的字段即可；**不要**用 `text` 做"完整答案"假设 —— 全文在 bridge 的 HTTP 面板
 （`GET /panel?t=<token>`，非设备协议）与 `dispatch-history.jsonl` 里。派活成功时 bridge 还可能把这段摘要
@@ -203,7 +219,7 @@ dsh-pet 的 `say` 叶子**不会自己过期**：它只记"最近说过什么"�
 | 7 | `pet`/`home` 命令为近似实现 | dsh-pet 的点击回应/回家是渲染端本地行为，**没有 HTTP 路由** | `pet` → 随机点播 `animations.clicks`；`home` → 走 `position` 回角落 |
 | 8 | 派活任务文本经 **stdin** 传入（`dsh headless ... -`），不走命令行参数 | Windows 上 `dsh` 是 `.cmd` 垫片：Node 24 用 `shell:false` 直接 spawn 会 `EINVAL`；而经 `cmd.exe` 传任务文本时，`& | % "` 都是注入面 | 定论：**任务文本永不上命令行**；`taskDelivery:"argv"` 模式在 `.cmd` 垫片下主动拒绝 |
 | 9 | `welcome` 新增 `ui: {pageHoldMs, pageHoldPerCharMs}` | 设备端文字页需要按字数估算停留时间，原协议没有下发渠道 | 定论：随 `welcome` 下发（bridge 侧 `config.ui` 钳制），字段名是跨端契约；旧固件忽略即可 |
-| 10 | `task{working}` 有真实进度（≤2s 一条、带秒数/步数）；`task{done\|error}` 的 `text` 是 100 码点摘要，另带 `fullChars`/`durationMs`/`steps` 扩展字段 | 原实现只有一句"干活中…" + 160 字硬截断，设备干等且看不到全文 | 定论：进度节流 + 摘要化；扩展字段设备可忽略，全文走 bridge 面板/JSONL |
+| 10 | `task{working}` 有真实进度（≤2s 一条、带秒数/**当前工具名**/步数）；`task{done\|error}` 的 `text` 是 100 码点摘要，另带 `fullChars`/`durationMs`/`steps`/`tools` 扩展字段 | 原实现只有一句"干活中…" + 160 字硬截断，设备干等且看不到全文、也看不到"在用什么工具" | 定论：进度节流 + 摘要化 + 工具名短标签；扩展字段设备可忽略，全文走 bridge 面板/JSONL |
 | 11 | 同端口新增 `GET /panel`、`GET /panel.json`（token 保护、只读） | 设备屏太小，派活全文没地方看 | 定论：非设备协议；复用同一把 token，WS upgrade 与普通 HTTP 分流，不新增端口 |
 
 ### 两条实现层面的经验（值得写进契约）

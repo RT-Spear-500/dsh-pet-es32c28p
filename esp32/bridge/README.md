@@ -42,7 +42,7 @@
 | `history.mjs` | 派活历史：内存最近 50 条 + `dispatch-history.jsonl` 追加写（启动回填，写盘失败不影响派活） |
 | `panel.mjs` | 派活面板：自包含 HTML（内联 CSS/JS，无外网资源）+ 表格渲染纯函数 |
 | `ws.mjs` | WS 服务端：upgrade 前鉴权、hello/welcome、心跳、限流、各 `t` 的分发、`/panel` HTTP 路由 |
-| `test/` | 六个自测脚本（见 §11）；`config.test.json` 是公开假凭据夹具 |
+| `test/` | 七个自测脚本（见 §11）；`config.test.json` 是公开假凭据夹具 |
 
 依赖只有 [`ws`](https://github.com/websockets/ws) 一个；运行需要 **Node ≥ 20**（实测 24.21.0），
 不需要构建步骤。
@@ -399,21 +399,69 @@ headless 里的工具（读文件/写文件/跑命令）全是**相对子进程 
 ### 7.3 事件流 → 设备进度（working 有真实进度，结果不再硬截断）
 
 `--json` 把 stdout 换成 NDJSON，事件类型：`session` / `status` / `text` / `thinking` / `tool_call` /
-`tool_result` / `final`，外加回合外失败的 `error`（这种流没有 `final`）。bridge 的映射：
+`tool_result` / `final`，外加回合外失败的 `error`（这种流没有 `final`）。
+
+`tool_call` 的**真实形状**（DSH 安装包内 `@deepseek-ai/dsh-headless/src/json-stream.ts` 的
+`projectJsonRun`，`case 'tool/call'`）是：
+
+```jsonc
+{ "type": "tool_call", "callId": "c1", "tool": "read", "input": { "path": "README.md" } }
+```
+
+—— **工具名在 `tool` 字段**（不是 `name`/`title`），`callId` 只是调用 id。bridge 的映射：
 
 | 时机 | 发给设备的 `task` |
 |---|---|
 | 子进程起来后 | 立刻 `phase:"working", text:"干活中…"`（不等到第一行事件） |
-| 运行期间（有事件时 / 1s 兜底节拍） | **最多每 2 秒**一条 `working`：`干活中… 12s`；有工具调用时 `干活中… 12s·3步`（步数取 collector 的 `toolCalls`）。节流规则 = **距上次发送 ≥ 2000ms 或粗粒度阶段变化**（`run`→`tool`，最多多一条），事件再多也不刷屏 |
+| 运行期间（有事件时 / 1s 兜底节拍） | **最多每 2 秒**一条 `working`：刚启动 `干活中…`；运行中 `干活中… 12s`；**正在用工具** `干活中… 12s·读文件`（只保留**最近一次**工具，旧标签被替换）。工具名不可知时才退回 `干活中… 12s·3步`。节流规则 = **距上次发送 ≥ 2000ms**，**或**粗粒度阶段变化（`run`→`tool:<标签>`、工具名变了）且距上次 ≥ 500ms，事件再多也不刷屏 |
 | `final` 且 `reason.kind === "completed"` 且进程 exit 0 | `phase:"done"`，`text = summarizeTaskText(final.text, 100)` |
 | `final` 且 `reason.kind === "error"`、只有 `error` 事件、非 0 退出、空输出 | `phase:"error"`，`text` 同样先过 `summarizeTaskText`（错误信息也清 markdown） |
 | 超时 / 取消 | 杀进程树 → `phase:"error"` |
 | 派活真正结束（done 或 error 分支） | 若 `audio.autoSpeak`：把**摘要**交 TTS 念一遍（`void` 异步、不 await；失败只 WARN，不影响 `task` 消息顺序与派活结论；dry-run 不念） |
 
-**结果消息的扩展字段**（设备端按协议忽略，面板/日志/排障用）：
+#### 工具名 → 设备短标签（`toolLabel()`，纯函数、有单测）
+
+为什么要映射：设备气泡是 320×240 上的 **46px 高**气泡，14px 字两行约 **34 个汉字**；`tool_call.tool`
+是 `read` / `web_search` / `mcp__xxx__foo` 这种英文名，直接塞进去既长又看不懂。所以 bridge 把它压成
+**2~4 个汉字**，`working.text` 硬上限 **16 码点**（`WORKING_TEXT_MAX_CP`）—— 宁可退回步数文案，
+也不能让设备气泡换行/截断。
+
+| `tool_call.tool`（归一化后） | 设备文案 | 说明 |
+|---|---|---|
+| `read` / `read_file` / `Read` / `readFile` | `读文件` | 读文件 |
+| `read_image` | `看图片` | 看图 |
+| `write` / `edit` / `apply_patch` / `str_replace_editor` | `改文件` | 写/改文件 |
+| `list` / `ls` / `glob` / `find` | `找文件` | 按名字找文件 |
+| `grep` / `search` / `codebase_search` | `搜索` | 按内容搜 |
+| `shell` / `bash` / `exec` / `terminal` / `pwsh` | `跑命令` | 跑命令/终端（`terminal_*` 等族前缀也归这里） |
+| `web_search` | `联网查` | 联网搜索 |
+| `web_fetch` / `fetch` / `curl` | `抓网页` | 抓取网页 |
+| 其他（含未知 MCP 工具） | 原名拆开后的 ASCII，**≤6 字符** | 如 `todo_write`→`todowr`、`someReallyLongToolName`→`somere` |
+| 纯中文 / 空值 / 非字符串 | `""`（空串 = 不知道） | 进度退回 `…·3步` 老文案 |
+| 事件里只有 `callId` 没有工具名 | 进度显示 `调用工具 #N` | 退化文案，**不进** `done.tools` |
+
+归一化细节：
+
+- **`mcp__server__tool` 取最后一段**（server 名不是工具名），再匹配；大小写不敏感；
+- 驼峰先拆成下划线（`readFile` → `read_file`、`webSearch` → `web_search`），`namespace.tool` 取点号后；
+- 前缀族只给"看见前缀就能确认语义"的用（`terminal_*`、`bash_*`、`read_*`、`web_search*`…）：
+  **不给 `list` 加前缀** —— `list_agents` 是查子代理，不是找文件。
+
+设备端实际收到示例：
+
+```
+干活中…                  // 刚启动
+干活中… 12s              // 纯思考，还没调工具
+干活中… 12s·读文件       // 最近一次 tool_call 是 read
+干活中… 12s·改文件       // 随后 edit 了文件：旧标签被替换
+干活中… 12s·3步          // 工具名不可知，退回步数（老文案）
+```
+
+`done` 额外带 `tools`（去重、按首次出现顺序、最多 4 个；没调用过工具 = `[]`），**`text` 摘要不因它变长**：
 
 ```jsonc
-{ "t":"task", "phase":"done", "text":"…摘要…", "fullChars":887, "durationMs":20400, "steps":5 }
+{ "t":"task", "phase":"done", "text":"…摘要…", "fullChars":887, "durationMs":20400, "steps":5,
+  "tools":["读文件","改文件","搜索"] }
 ```
 
 **摘要规则（`summarizeTaskText(text, maxCp=100)`，纯函数、有单测）**：
@@ -459,7 +507,8 @@ http://<电脑的局域网 IP>:8790/panel?t=<token>
 - 表格：时间、任务（截断到 40 字，`title` 里有全文）、结果 ✅/❌（失败带错误码）、耗时、工具步数、字数；
   每行的「全文」可以展开看 `resultText` **原始全文**（`<details>`）；
 - `GET /panel.json?t=<token>`：给脚本/curl 用，返回
-  `{ok, now, rev, bridge:{version,dshOk,devices,say,dispatch,…}, dispatches:[{id,startedAt,finishedAt,task,ok,code,durationMs,toolCalls,textChars,resultText,summary}]}`；
+  `{ok, now, rev, bridge:{version,dshOk,devices,say,dispatch,…}, dispatches:[{id,startedAt,finishedAt,task,ok,code,durationMs,toolCalls,tools,textChars,resultText,summary}]}`
+  （`tools` = 本次用过的工具短标签，如 `["读文件","搜索"]`；面板 HTML 暂未展示，字段先给脚本/以后用）；
 - **鉴权**：与 WS 共用 `config.token`（`tokenMatches` 恒定时间比较），token 不对直接 **401 纯文本**；
   只读（不做 POST）；除这两个路由外仍是 404，WebSocket upgrade 路径不受影响。
 
@@ -473,6 +522,7 @@ Get-Content esp32\bridge\dispatch-history.jsonl | Select-Object -Last 1
 - 路径：`esp32/bridge/dispatch-history.jsonl`（**已加进仓库根 `.gitignore`**：任务原文与结果属于本地数据，不入库）；
 - 启动时读**最后 50 条**回填内存（面板只显示这 50 条），文件本身是**追加写、保留全部历史**；
 - 字段：`id` / `startedAt` / `finishedAt`（ISO）/ `task` / `ok` / `code` / `durationMs` / `toolCalls` /
+  `tools`（工具短标签数组，如 `["读文件","搜索"]`；旧记录没有这个字段，读的时候按 `[]` 处理）/
   `textChars` / `resultText`（全文，不截断）/ `summary`（发给设备的摘要）；
 - 想清空历史：停 bridge 后删掉这个文件即可（下次启动自动重建空文件）。dry-run、失败、超时也会记一行，
   方便事后排查"上次派活到底怎么了"。
@@ -547,7 +597,7 @@ bridge 用最接近的公开路由做到"PC 端有同样反应"，而不是假�
 
 ## 11. 自测与验收
 
-六个脚本互相独立，全部**不需要真实硬件**；只有 `fake-device` 会起一个真 bridge 进程并连真 DSH
+七个脚本互相独立，全部**不需要真实硬件**；只有 `fake-device` 会起一个真 bridge 进程并连真 DSH
 （DSH 没开也能过：welcome 里 `net.ok=false`）。`audio-selfcheck` 会调本机 ffmpeg（不出声、不碰 DSH）。
 
 ```bash
@@ -556,11 +606,12 @@ npm install
 
 node test/dispatch-dry-run.mjs   # 派活：命令拼装/确认闸/dryRun/NDJSON/超时/并发（假 spawn，不真跑 dsh）
 node test/dispatch-feedback.mjs  # 派活回馈：结果摘要/派活历史/面板 HTML 转义/config.ui 钳制（纯函数）
+node test/tool-label.mjs         # 设备气泡工具名：toolLabel 映射/working 文案/done.tools（假 spawn）
 node test/frames-selfcheck.mjs   # 帧：临时目录造动画，校验 manifest 与逐字节布局、丢帧、循环、缺帧
 node test/audio-selfcheck.mjs    # 音频：WAV 头/分片布局/录音封包/真 ffmpeg 转码 + 磁盘缓存命中
 node test/security-check.mjs     # 安全：通配绑定拒绝、401、HTTP 404、日志脱敏
 node test/fake-device.mjs        # 端到端：拉起 bridge，走 hello→welcome→state→ping→pong
-npm test                         # 六连跑
+npm test                         # 七连跑
 ```
 
 `test/config.test.json` 是夹具：token 是公开假值、`bindIp: "127.0.0.1"`、`port: 0`（系统分配）、
@@ -593,9 +644,10 @@ npm test                         # 六连跑
 8. **`welcome.ui` 下发设备端 UI 节奏**：`docs/protocol.md §2` 原本没有该字段；固件需要
    `pageHoldMs` / `pageHoldPerCharMs` 两个值（字段名是**固件契约**），bridge 从 `config.ui` 钳制后放进
    `welcome.ui`。属于 v1 的向后兼容扩展（设备旧固件忽略未知字段即可）。
-9. **派活进度与结果摘要**：`working` 从"只有一句干活中…"改成**最多每 2 秒**带秒数/步数；`done`/`error`
+9. **派活进度与结果摘要**：`working` 从"只有一句干活中…"改成**最多每 2 秒**带秒数/工具名/步数
+   （最近一次 `tool_call` 映射成 2~4 汉字短标签，文案 ≤16 码点；工具名不可知才退回步数）；`done`/`error`
    的 `text` 从 160 字硬截断改成 `summarizeTaskText(..., 100)` 的摘要，并带
-   `fullChars`/`durationMs`/`steps` 三个扩展字段（设备端按 §3 忽略未知字段）。
+   `fullChars`/`durationMs`/`steps`/`tools` 扩展字段（设备端按 §3 忽略未知字段）。
 10. **HTTP 面板**：新增 `GET /panel`、`GET /panel.json`（token 保护、只读）。§4 安全模型里"HTTP 面只有
     404"据此更新；WS upgrade 走 `'upgrade'` 事件，与普通 HTTP 完全分流。
 

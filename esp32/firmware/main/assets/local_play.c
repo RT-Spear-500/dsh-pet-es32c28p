@@ -293,6 +293,17 @@ void local_play_stop(void)
 
 bool local_play_active(void) { return s_active; }
 
+bool local_play_is_looping(void)
+{
+    if (!s_ready) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const bool looping = s_cmd.loop;
+    xSemaphoreGive(s_lock);
+    return looping;
+}
+
 const local_anim_t *local_play_current_anim(void)
 {
     if (!s_active) {

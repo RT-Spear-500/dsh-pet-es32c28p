@@ -67,7 +67,7 @@ static lv_obj_t *s_ring;
 static lv_obj_t *s_pet;      /**< 占位块（真帧到达后隐藏） */
 static lv_obj_t *s_pet_img; /**< 真帧图层（lv_image） */
 static lv_obj_t *s_hit;     /**< 舞台触摸命中层（透明，仅收事件） */
-static bool s_scale_busy;   /**< 触摸缩放动画进行中（防止换帧兜底打架） */
+static bool s_nudge_busy;   /**< 触摸位移动画进行中（换帧兜底时不打架） */
 static lv_obj_t *s_mood_dot;
 static lv_obj_t *s_mood_label;
 static lv_obj_t *s_snd_chip;  /**< 右上角声音胶囊（点击静音 / 长按调音量） */
@@ -190,23 +190,32 @@ const char *ui_mood_name(ui_mood_t mood)
  * 这三层是"手感"的关键：**任何操作都必须在一帧内给出可见反馈**。
  * ─────────────────────────────────────────────────────────────────────────── */
 
-/** 只缩放真帧图层（占位块不参与：它是个容器，缩放会露边）。 */
-static void anim_pet_scale_cb(void *var, int32_t v)
+/** 只移动真帧图层（占位块不参与：它有自己的呼吸动画）。 */
+static void anim_pet_offset_cb(void *var, int32_t v)
 {
-    lv_image_set_scale((lv_obj_t *)var, (uint16_t)v);
+    lv_obj_set_style_translate_y((lv_obj_t *)var, v, 0);
 }
 
-/** 缩放动画收尾：标记空闲，并按最终值兜底（释放后一定是 256）。 */
-static void scale_anim_ready_cb(lv_anim_t *a)
+/** 位移动画收尾：一定回到 0，避免"按下后宠物一直歪着"。 */
+static void pet_offset_ready_cb(lv_anim_t *a)
 {
     (void)a;
-    s_scale_busy = false;
+    s_nudge_busy = false;
     if (s_pet_img != NULL) {
-        lv_image_set_scale(s_pet_img, 256);
+        lv_obj_set_style_translate_y(s_pet_img, 0, 0);
     }
 }
 
-static void pet_set_scale(uint16_t scale, uint32_t dur_ms)
+/**
+ * 摸头手感：改**位移**而不是缩放。
+ *
+ * 【为什么不用缩放】真帧是 RGB565A8 的 lv_image，`lv_image_set_scale` 走的是 LVGL 的
+ * 图像变换路径（软件重采样）。真机上按下的那一帧会短暂撕裂/变形（用户实测，约 1 帧）：
+ * 变换渲染 + 双槽 PSRAM 帧缓冲 + 局部刷新叠在一起，很容易在图像边界出一帧错位。
+ * 位移只改 style translate，不碰任何像素变换 —— 效果是"被按下去一点"，代价几乎为零，
+ * 而且无论怎么叠动画都不可能画错。
+ */
+static void pet_nudge(int16_t dy, uint32_t dur_ms)
 {
     if (s_pet_img == NULL || lv_obj_has_flag(s_pet_img, LV_OBJ_FLAG_HIDDEN)) {
         return;
@@ -214,13 +223,33 @@ static void pet_set_scale(uint16_t scale, uint32_t dur_ms)
     lv_anim_t a;
     lv_anim_init(&a);
     lv_anim_set_var(&a, s_pet_img);
-    lv_anim_set_values(&a, lv_image_get_scale(s_pet_img), scale);
+    lv_anim_set_values(&a, lv_obj_get_style_translate_y(s_pet_img, 0), dy);
     lv_anim_set_duration(&a, dur_ms);
-    lv_anim_set_exec_cb(&a, anim_pet_scale_cb);
+    lv_anim_set_exec_cb(&a, anim_pet_offset_cb);
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
     lv_anim_set_user_data(&a, NULL);
-    s_scale_busy = true;
-    lv_anim_set_ready_cb(&a, scale_anim_ready_cb);
+    s_nudge_busy = true;
+    lv_anim_set_ready_cb(&a, pet_offset_ready_cb);
+    lv_anim_start(&a);
+}
+
+/** 被戳一下：往下坠 6 px 再弹回（纯位移，不会变形）。 */
+static void pet_bounce(void)
+{
+    if (s_pet_img == NULL || lv_obj_has_flag(s_pet_img, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_pet_img);
+    lv_anim_set_values(&a, 0, 6);
+    lv_anim_set_duration(&a, 70);
+    lv_anim_set_playback_duration(&a, 140);
+    lv_anim_set_playback_delay(&a, 20);
+    lv_anim_set_exec_cb(&a, anim_pet_offset_cb);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    s_nudge_busy = true;
+    lv_anim_set_ready_cb(&a, pet_offset_ready_cb);
     lv_anim_start(&a);
 }
 
@@ -341,7 +370,7 @@ static void pet_hit_pressed_cb(lv_event_t *e)
     }
     /* 按下立刻"嘎"一声 —— 触摸反馈的第一层是听觉，越早越好（不等 LVGL 重绘）。 */
     dsh_hal_audio_play(DSH_HAL_SOUND_PRESS);
-    pet_set_scale(240, 70);
+    pet_nudge(4, 60); /* 被压下去一点 */
 }
 
 static void pet_hit_released_cb(lv_event_t *e)
@@ -356,12 +385,12 @@ static void pet_hit_released_cb(lv_event_t *e)
         /* 按下在宠物身上、松手时手指滑出去了：仍给收尾音并把缩放恢复 1.0，
          * 否则宠物会一直停在按下的缩小状态（比"没响"更难受）。 */
         dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE);
-        pet_set_scale(256, 90);
+        pet_nudge(0, 90);  /* 松手弹回 */
         return;
     }
     /* 松手给"收尾"音：按下/松手两个听觉事件分开，手感比单声"啪"更实。 */
     dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE);
-    pet_set_scale(256, 90);
+    pet_nudge(0, 90);  /* 松手弹回 */
 }
 
 /** 长按宠物身体 = 静音/取消静音。
@@ -397,21 +426,8 @@ static void pet_hit_clicked_cb(lv_event_t *e)
     if (!touch_on_pet()) {
         return;
     }
-    /* 被戳一下的快速回弹 */
-    if (s_pet_img != NULL && !lv_obj_has_flag(s_pet_img, LV_OBJ_FLAG_HIDDEN)) {
-        lv_anim_t a;
-        lv_anim_init(&a);
-        lv_anim_set_var(&a, s_pet_img);
-        lv_anim_set_values(&a, 256, 214);
-        lv_anim_set_duration(&a, 70);
-        lv_anim_set_playback_duration(&a, 120);
-        lv_anim_set_playback_delay(&a, 30);
-        lv_anim_set_exec_cb(&a, anim_pet_scale_cb);
-        lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-        s_scale_busy = true;
-        lv_anim_set_ready_cb(&a, scale_anim_ready_cb);
-        lv_anim_start(&a);
-    }
+    /* 被戳一下的快速回弹（纯位移） */
+    pet_bounce();
     if (s_on_pet_tap != NULL) {
         s_on_pet_tap(s_user);
     }
@@ -784,10 +800,10 @@ void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc, int16_t anchor_x, int16_t
     s_pet_hit.x2 = x + w + PET_HIT_PAD;
     s_pet_hit.y2 = UI_STAGE_Y + y + (int32_t)dsc->header.h + PET_HIT_PAD;
     hit_debug_refresh();
-    /* 防御：触摸反馈的缩放动画万一被打断，宠物会永远停在缩小状态。
-     * 这里在动画帧到达时兜底恢复 1.0（快速滑动时肉眼看不出来）。 */
-    if (lv_image_get_scale(s_pet_img) != 256 && !s_scale_busy) {
-        lv_image_set_scale(s_pet_img, 256);
+    /* 防御：触摸位移动画万一被打断，宠物会永远歪着。
+     * 换帧时如果没有动画在跑，就把位移归零（正常有动画时不动它）。 */
+    if (lv_obj_get_style_translate_y(s_pet_img, 0) != 0 && !s_nudge_busy) {
+        lv_obj_set_style_translate_y(s_pet_img, 0, 0);
     }
 
     if (lv_obj_has_flag(s_pet_img, LV_OBJ_FLAG_HIDDEN)) {

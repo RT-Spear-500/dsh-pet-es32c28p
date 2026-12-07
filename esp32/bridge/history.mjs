@@ -48,6 +48,28 @@ function toText(value) {
 }
 
 /**
+ * 工具短标签列表收窄：只留非空字符串、去重、保持首次出现顺序。
+ *
+ * 调用方（dispatch.mjs 的 collector）已经限成 ≤4 个；这里再兜一个 8 的上限，
+ * 防止以后从旧记录/别处灌进来的数据把 JSONL 撑大。
+ *
+ * @param {unknown} value
+ * @returns {readonly string[]}
+ */
+function toToolList(value) {
+  if (!Array.isArray(value)) return Object.freeze([]);
+  const seen = new Set();
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const label = item.trim();
+    if (label === '') continue;
+    seen.add(label);
+    if (seen.size >= 8) break;
+  }
+  return Object.freeze([...seen]);
+}
+
+/**
  * 造一个派活历史存储。
  *
  * @param {object} [opts]
@@ -142,6 +164,7 @@ export function createDispatchHistory(opts = {}) {
    * @param {string} [entry.code] - 结论码（completed / dispatch_timeout / …）。
    * @param {number} [entry.durationMs]
    * @param {number} [entry.toolCalls]
+   * @param {string[]} [entry.tools] - 本次派活用过的工具短标签（如 ["读文件","搜索"]；去重、≤4 个）。
    * @param {number} [entry.textChars] - 原始结果字数（码点）。
    * @param {string} [entry.resultText] - 原始结果全文（不截断）。
    * @param {string} [entry.summary] - 给设备的摘要（summarizeTaskText 的结果）。
@@ -158,6 +181,8 @@ export function createDispatchHistory(opts = {}) {
       code: toText(entry.code),
       durationMs: toCount(entry.durationMs),
       toolCalls: toCount(entry.toolCalls),
+      // 用了哪些工具（设备短标签，如 ["读文件","搜索"]）：面板/以后的历史 UI 用
+      tools: toToolList(entry.tools),
       textChars: toCount(entry.textChars),
       resultText: toText(entry.resultText),
       summary: toText(entry.summary),

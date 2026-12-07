@@ -45,6 +45,15 @@ const local_anim_t *local_play_current_anim(void);
 /** 是否正在本地播放。 */
 bool local_play_active(void);
 
+/**
+ * 当前播放的是不是"循环动画"（待机/呼吸这类常驻状态）。
+ *
+ * 用途：本地一次性动作（摸头回应、派活回应等）播放期间，屏幕应该归它 —— 网络推流
+ * 此时若继续画另一套动画，两者会以帧粒度互相盖掉，表现就是"点一下闪一下/撕裂"。
+ * 所以 `local_play_active() && !local_play_is_looping()` 时，推流帧直接丢。
+ */
+bool local_play_is_looping(void);
+
 /** 当前播放的动画名（未播放时返回空串）。 */
 const char *local_play_current(void);
 
