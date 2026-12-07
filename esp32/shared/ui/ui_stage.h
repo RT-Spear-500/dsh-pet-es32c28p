@@ -48,6 +48,16 @@ void ui_stage_set_ring(int32_t permille);
 void ui_stage_refresh_audio(void);
 
 /**
+ * 调试用：把宠物可点区画成虚线框（默认关）。
+ *
+ * 只给 PC 模拟器（`--show-hit`）和 bring-up 排查用：320×240 上"哪儿能点、热区有没有
+ * 跟着动画走"很难靠文字确认，画出来最省事。固件不开，零运行时开销（未开启时函数体为空）。
+ *
+ * @param on true = 显示，false = 移除。
+ */
+void ui_stage_debug_hit(bool on);
+
+/**
  * 显示一帧真实宠物动画（RGB565A8，来自 bridge 推流或 TF 卡）。
  *
  * 第一帧到达时隐藏占位块（渐变圆角块 + 五官），此后只换图不重建对象 ——

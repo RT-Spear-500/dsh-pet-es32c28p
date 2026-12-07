@@ -12,7 +12,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
@@ -81,6 +81,10 @@ export function buildTemplate() {
       approvalPolicy: 'never',
       timeoutMs: 300000,
       taskDelivery: 'stdin',
+      // 子进程工作目录：空 = 继承 bridge 进程的目录。
+      // **建议填一个专用目录**：headless 任务的工具写文件是相对 cwd 的，
+      // 留空会让任务产物直接落进 bridge 目录（甚至仓库）。
+      cwd: '',
       dryRun: true,
     },
     audio: {
@@ -335,9 +339,24 @@ export function normalizeConfig(raw, meta = {}) {
   if (taskDelivery !== 'stdin' && taskDelivery !== 'argv') {
     throw new ConfigError(`dispatch.taskDelivery 只能是 stdin 或 argv，当前是 ${JSON.stringify(taskDelivery)}`);
   }
+  const dispatchCwdRaw = str(dispatchRaw.cwd, '').trim();
+  const dispatchCwd = dispatchCwdRaw === '' ? '' : path.resolve(dispatchCwdRaw);
+  if (dispatchCwd !== '') {
+    let dirOk = false;
+    try {
+      dirOk = statSync(dispatchCwd).isDirectory();
+    } catch {
+      dirOk = false;
+    }
+    if (!dirOk) {
+      throw new ConfigError(`dispatch.cwd=${JSON.stringify(dispatchCwd)} 不是已存在的目录：` +
+        '派活会以它为工作目录跑工具，请先创建该目录（或把 dispatch.cwd 留空 = 继承 bridge 目录）。');
+    }
+  }
   const dispatch = Object.freeze({
     bin: str(dispatchRaw.bin, 'dsh').trim() || 'dsh',
     permissionMode,
+    cwd: dispatchCwd,
     approvalPolicy,
     timeoutMs: intIn(dispatchRaw.timeoutMs, 300000, 10_000, 3_600_000),
     taskDelivery,

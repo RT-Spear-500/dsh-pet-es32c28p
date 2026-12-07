@@ -75,6 +75,7 @@ static lv_obj_t *s_confirm_bar; /**< M5 确认条（派活/算了），默认隐
 static lv_obj_t *s_snd_label; /**< 胶囊里的文字："♪80" / "静音" */
 static bool s_snd_long_fired; /**< 声音胶囊长按已触发：抑制随后的 CLICKED，避免"调音量又静音" */
 static bool s_pet_long_fired; /**< 宠物长按已触发（= 静音）：抑制随后的 CLICKED，避免"静音又跳一下" */
+static bool s_press_on_pet;   /**< 本次按下的起点是否在宠物身上（空白处按下/松手必须完全静默） */
 
 /* 宠物"可点区域"：真实精灵的矩形 + 一圈外扩。
  * **为什么不全屏可点**：M0 时宠物还是占位块、屏幕上没别的东西，用整块舞台当命中区
@@ -83,6 +84,7 @@ static bool s_pet_long_fired; /**< 宠物长按已触发（= 静音）：抑制�
  * 现在：点一下必须落在宠物身上（外扩 14 px 容错），长按仍然整块舞台可用（见下）。 */
 #define PET_HIT_PAD 14
 static lv_area_t s_pet_hit = {0, 0, 0, 0}; /**< 屏幕坐标（含舞台 y 偏移） */
+static lv_obj_t *s_hit_debug;            /**< 调试：把可点区画成虚线框（只有模拟器会开） */
 
 /** 触摸点是否落在宠物身上（没有 indev / 还没布局时一律返回 false）。 */
 static bool touch_on_pet(void)
@@ -95,6 +97,45 @@ static bool touch_on_pet(void)
     lv_indev_get_point(indev, &p);
     return p.x >= s_pet_hit.x1 && p.x <= s_pet_hit.x2 && p.y >= s_pet_hit.y1 && p.y <= s_pet_hit.y2;
 }
+/** 把调试框对齐到当前可点区（没有调试框时什么也不做）。 */
+static void hit_debug_refresh(void)
+{
+    if (s_hit_debug == NULL) {
+        return;
+    }
+    lv_obj_set_pos(s_hit_debug, s_pet_hit.x1, s_pet_hit.y1);
+    lv_obj_set_size(s_hit_debug, s_pet_hit.x2 - s_pet_hit.x1 + 1, s_pet_hit.y2 - s_pet_hit.y1 + 1);
+}
+
+/**
+ * 调试用：把宠物"可点区"画成虚线框。
+ *
+ * 只在 PC 模拟器（--show-hit）里开，固件不调用：它的用途是回答"到底哪里能点"
+ * 这类问题 —— 截图里一眼就能看到热区跟角色是否对齐，而不必靠读代码猜。
+ */
+void ui_stage_debug_hit(bool on)
+{
+    if (!on) {
+        if (s_hit_debug != NULL) {
+            lv_obj_delete(s_hit_debug);
+            s_hit_debug = NULL;
+        }
+        return;
+    }
+    if (s_hit_debug != NULL) {
+        return;
+    }
+    s_hit_debug = lv_obj_create(lv_screen_active());
+    lv_obj_remove_style_all(s_hit_debug);
+    lv_obj_set_style_bg_opa(s_hit_debug, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_hit_debug, 2, 0);
+    lv_obj_set_style_border_color(s_hit_debug, lv_color_hex(0xFFD34D), 0);
+    lv_obj_set_style_border_opa(s_hit_debug, LV_OPA_70, 0);
+    lv_obj_set_style_radius(s_hit_debug, 6, 0);
+    lv_obj_remove_flag(s_hit_debug, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    hit_debug_refresh();
+}
+
 static void (*s_on_pet_tap)(void *user);
 static void *s_user;
 
@@ -291,8 +332,11 @@ static void snd_chip_long_pressed_cb(lv_event_t *e)
 static void pet_hit_pressed_cb(lv_event_t *e)
 {
     (void)e;
-    /* 只认落在宠物身上的按下：点空白处不响、不缩放。 */
-    if (!touch_on_pet()) {
+    /* 只认落在宠物身上的按下：点空白处不响、不缩放。
+     * 同时记下"这次触摸的起点在宠物上"，供 release 判断 —— 否则空白处按下再松开
+     * 会播一个"松手音"，用户就会觉得"整个背景都能点"（这正是被问到的那个疑惑）。 */
+    s_press_on_pet = touch_on_pet();
+    if (!s_press_on_pet) {
         return;
     }
     /* 按下立刻"嘎"一声 —— 触摸反馈的第一层是听觉，越早越好（不等 LVGL 重绘）。 */
@@ -303,6 +347,11 @@ static void pet_hit_pressed_cb(lv_event_t *e)
 static void pet_hit_released_cb(lv_event_t *e)
 {
     (void)e;
+    if (!s_press_on_pet) {
+        /* 按下时就不在宠物身上：这不是"戳宠物"，连松手音都不要。 */
+        return;
+    }
+    s_press_on_pet = false;
     if (!touch_on_pet()) {
         /* 按下在宠物身上、松手时手指滑出去了：仍给收尾音并把缩放恢复 1.0，
          * 否则宠物会一直停在按下的缩小状态（比"没响"更难受）。 */
@@ -321,11 +370,16 @@ static void pet_hit_released_cb(lv_event_t *e)
  * 角落的坐标误差很容易让 20px 的小胶囊点不中；而"按住宠物让它闭嘴"本身
  * 也是最直觉的拟物交互（像按住一个活物）。
  *
- * 注意：**长按作用于整个舞台**（大目标，好按），而"点一下"只认宠物身上
- * （见 touch_on_pet）：点空白处不该被当成"戳到了宠物"。 */
+ * 注意：**长按和点击都只认宠物身上**（见 touch_on_pet）。空白处按下/长按一律静默 ——
+ * 之前长按做成"整块舞台都生效"是为了大目标好按，结果和"点空白没反应"自相矛盾，
+ * 用户会以为整个背景都是宠物触控区；现在统一成"宠物身体才是热区"，
+ * 静音另有右上角声音胶囊（点击静音 / 长按调音量）兜底。 */
 static void pet_hit_long_pressed_cb(lv_event_t *e)
 {
     (void)e;
+    if (!s_press_on_pet) {
+        return;
+    }
     s_pet_long_fired = true;
     audio_toggle_muted();
 }
@@ -611,6 +665,7 @@ void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *use
     s_pet_hit.y1 = UI_STAGE_Y + PET_Y - PET_HIT_PAD;
     s_pet_hit.x2 = PET_X + PET_W + PET_HIT_PAD;
     s_pet_hit.y2 = UI_STAGE_Y + PET_Y + PET_H + PET_HIT_PAD;
+    hit_debug_refresh();
 
     s_mood_dot = lv_obj_create(s_stage);
     lv_obj_remove_style_all(s_mood_dot);
@@ -728,6 +783,7 @@ void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc, int16_t anchor_x, int16_t
     s_pet_hit.y1 = UI_STAGE_Y + y - PET_HIT_PAD;
     s_pet_hit.x2 = x + w + PET_HIT_PAD;
     s_pet_hit.y2 = UI_STAGE_Y + y + (int32_t)dsc->header.h + PET_HIT_PAD;
+    hit_debug_refresh();
     /* 防御：触摸反馈的缩放动画万一被打断，宠物会永远停在缩小状态。
      * 这里在动画帧到达时兜底恢复 1.0（快速滑动时肉眼看不出来）。 */
     if (lv_image_get_scale(s_pet_img) != 256 && !s_scale_busy) {

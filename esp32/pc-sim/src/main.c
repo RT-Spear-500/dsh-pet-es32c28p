@@ -36,6 +36,7 @@ typedef struct sim_options {
     bool demo_swipe;       /**< --demo-swipe：注入一次「从底部上滑」合成事件 */
     bool ptt_pressed;      /**< --ptt：启动时把「按住说话」置为按下态（视觉验证） */
     bool has_tap;          /**< --tap：注入一次点按（面板坐标） */
+bool show_hit;         /**< --show-hit：把宠物可点区画成虚线框（回答"哪儿能点"） */
     const char *confirm;   /**< --confirm：直接弹出确认条（验证 M5 确认闸布局） */
     int tap_x;
     int tap_y;
@@ -115,6 +116,7 @@ static void print_usage(const char *argv0)
            "  --tap x,y            inject one click at panel coordinates (e.g. 281,78 hits\n"
            "                       the audio chip; pair with --shot to verify visually)\n"
            "  --confirm <text>     show the M5 confirm bar (verify layout/clickability)\n"
+"  --show-hit           draw the pet touch hit-area as a dashed box (screenshot aid)\n"
            "  --demo-swipe         inject a synthetic swipe-up-from-bottom (exercises the\n"
            "                       gesture path: SDL event -> HAL pointer -> LVGL indev -> Dock)\n"
            "  --ptt                start with the push-to-talk button held down (visual check)\n"
@@ -177,7 +179,9 @@ static int parse_args(int argc, char **argv, sim_options_t *opt)
                 return -1;
             }
             opt->scale = (int)v;
-        } else if (strcmp(arg, "--confirm") == 0 && i + 1 < argc) {
+        } else if (strcmp(arg, "--show-hit") == 0) {
+        opt->show_hit = true;
+    } else if (strcmp(arg, "--confirm") == 0 && i + 1 < argc) {
             opt->confirm = argv[++i];
         } else if (strcmp(arg, "--dock") == 0) {
             opt->open_dock = true;
@@ -369,6 +373,11 @@ static int run_headless(const sim_options_t *opt)
         (void)sim_display_pump_events(); /* 消费合成事件（headless 下队列照常工作） */
         dsh_hal_delay_ms(16);
         ui_app_tick();
+    }
+
+    /* --show-hit：把宠物可点区画出来（截图/答疑用；必须在渲染前打开）。 */
+    if (opt->show_hit) {
+        ui_stage_debug_hit(true);
     }
 
     /* --confirm：把 M5 确认条直接弹出来（只验证布局/可点性，不涉及网络）。 */

@@ -381,6 +381,21 @@ dsh --profile headless --json --permission-mode workspace-write --approval-polic
 - `dispatch.taskDelivery: "argv"` 只为逐字复现文档示例/测试而留：**只允许在 bin 解析到真 `.exe`、不经
   cmd 垫片时使用**，否则直接报错（宁可不支持，也不给注入留口）。
 
+**工作目录（`dispatch.cwd`）——任务用到的工具会以它为 cwd**
+
+headless 里的工具（读文件/写文件/跑命令）全是**相对子进程 cwd** 的。bridge 默认继承自己的目录，
+也就是 `esp32/bridge/` —— 任务写出来的文件会直接落进仓库（真实踩过：一次"整理财经新闻"的派活
+把 `财经新闻日报-2026-12-07.md` 写进了 `esp32/bridge/`）。
+
+```jsonc
+"dispatch": { "cwd": "C:\\Users\\<你>\\dsh-pet-workspace" }
+```
+
+- 填了 → 子进程固定在该目录（启动时校验"必须是已存在目录"，不存在直接拒绝启动，避免跑起来才失败）；
+- 留空（`""`）→ 继承 bridge 目录（老行为，兼容用）；
+- 建议单独建一个工作目录，并把它当成"桌宠派活的黑板"：任务产物集中一处，也方便事后翻。
+
+
 ### 7.3 事件流 → 设备进度（working 有真实进度，结果不再硬截断）
 
 `--json` 把 stdout 换成 NDJSON，事件类型：`session` / `status` / `text` / `thinking` / `tool_call` /

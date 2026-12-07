@@ -299,6 +299,9 @@ async function main() {
     dispatchConfig: config.dispatch,
     logger: logger.child('dispatch'),
     dryRun: config.dispatch.dryRun,
+    // 子进程工作目录：配置了就固定到专用目录，避免任务产物落进 bridge/仓库目录
+    // （headless 的工具写文件是相对 cwd 的；留空 = 继承 bridge 目录，保持老行为）。
+    cwd: config.dispatch.cwd,
   });
   const planned = dispatcher.plannedCommand();
   if (planned.ok) {
