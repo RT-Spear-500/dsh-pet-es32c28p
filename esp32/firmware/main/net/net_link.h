@@ -82,11 +82,16 @@ void net_link_get_status(net_link_status_t *out);
 bool net_link_send_cmd(const char *op);
 
 /**
- * @brief 取走一条待显示的台词（来自 bridge 的 `say` / `toast` 消息）。
+ * @brief 取走一条待显示的台词（来自 bridge 的 `say` / `toast` / `state.pet.say`）。
+ *
+ * **空串表示"收起气泡"**：bridge 会在台词的展示时长（`duration`，缺省 10 s）到了之后
+ * 把 `state.pet.say` 置空；设备据此清掉气泡，否则一句话会永远挂在屏幕上（"空闲时对话框被占用"）。
  *
  * 网络任务不能碰 LVGL，所以它只把文字放进单槽邮箱，由 lvgl_task 每拍调用本函数
  * 取走并 `ui_set_bubble_text()`。返回 false 表示没有新台词。
  */
+#define NET_SAY_MAX 512 /**< 台词上限：bridge 侧 120 码点 ≈ 360 B，必须留足否则长文本永远分不了页 */
+
 bool net_link_take_say(char *buf, size_t len);
 
 /** @brief 状态枚举 → 短名（"idle"/"wifi"/"ws"/"ready"），给日志与 UI 用。 */

@@ -20,6 +20,32 @@ export const SAY_MAX_CHARS = 120;
 /** 动画名上限（码点）：极端脏数据兜底。 */
 export const ANIM_NAME_MAX_CHARS = 40;
 
+/**
+ * 台词默认展示时长（ms）。
+ *
+ * dsh-pet 的 `say` 叶子**不会自己过期**：它只记"最近说过什么"，web 端靠前端计时
+ * 把气泡藏起来。设备端没有这个计时器，投影层必须替它收尾，否则最后一句会永远
+ * 挂在设备气泡上（"空闲时对话框一直被占用"）。
+ * 缺省值与 dsh-pet 的 web 端一致（10 s）；`duration: 0` 在 dsh-pet 语义里是"不显示"。
+ */
+export const SAY_DEFAULT_MS = 10_000;
+/** 台词时长的下/上限：太短来不及读，太长又变成"永久占用"。 */
+const SAY_MIN_MS = 3_000;
+const SAY_MAX_MS = 120_000;
+
+/**
+ * 读台词的展示时长（ms）。
+ * @param {unknown} data - say 叶子的 data。
+ * @returns {number} 0 表示"不显示"。
+ */
+export function readSayDuration(data) {
+  if (!data || typeof data !== 'object') return SAY_DEFAULT_MS;
+  const d = data.duration;
+  if (d === 0) return 0;
+  if (typeof d !== 'number' || !Number.isFinite(d) || d <= 0) return SAY_DEFAULT_MS;
+  return Math.min(Math.max(d, SAY_MIN_MS), SAY_MAX_MS);
+}
+
 /** dsh-pet 的六档工作状态（顺序与 shared/work-status 一致）。 */
 const WORK_STATES = new Set(['thinking', 'working', 'result', 'waiting', 'success', 'error']);
 
@@ -220,6 +246,15 @@ export function projectState(pollState, o) {
  * @returns {{project: Function}}
  */
 export function createStateProjector(opts) {
+  /**
+   * 上一次看到的台词叶子：{ text, durMs, since }。
+   *
+   * 为什么要跨调用记状态：`duration` 是**从写叶子那一刻**开始算的，而投影是纯函数、
+   * 每拍拿到的只是"叶子现在是什么"。用 `since` 记住第一次见到这句的时间，
+   * 才能算出"还剩多久"，到点把 say 收敛成 null（设备据此收起气泡）。
+   */
+  let seen = { text: null, durMs: SAY_DEFAULT_MS, since: 0 };
+
   return {
     /**
      * @param {object} pollState - PollState。
@@ -231,12 +266,30 @@ export function createStateProjector(opts) {
     project(pollState, extra = {}) {
       const pet = opts.getPet();
       if (!pet) throw new Error('投影器尚未拿到宠物配置：请先 GET /config');
-      return projectState(pollState, {
+      const projection = projectState(pollState, {
         petId: pet.id,
         petName: pet.name,
         dshOk: extra.dshOk !== false,
         rttMs: extra.rttMs ?? 0,
       });
+
+      // 台词到期收敛：没到新台词就一直用 seen.since 计时，到点让 say 变 null。
+      const leaf = pollState?.pets?.[pet.id]?.say;
+      const rawText = projection.meta.sayText;
+      const now = Date.now();
+      if (rawText !== seen.text) {
+        seen = { text: rawText, durMs: readSayDuration(leaf?.data), since: now };
+      }
+      if (rawText !== null) {
+        const expired = seen.durMs === 0 || now - seen.since > seen.durMs;
+        if (expired) {
+          projection.state.pet.say = null;
+          projection.meta.sayText = null;
+          // petKey 变了才会推给设备（index.mjs 用它对"有没有变化"做判定）
+          projection.meta.petKey = JSON.stringify(projection.state.pet);
+        }
+      }
+      return projection;
     },
   };
 }

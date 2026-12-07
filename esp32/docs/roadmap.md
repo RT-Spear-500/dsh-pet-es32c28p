@@ -95,4 +95,5 @@ WakeNet/dark_wakeword）加在 Core0 上，检测到"嘿，小蓝"再进录音�
 | 字库覆盖 | GB2312 一级 3755 字；生僻字会变方框。要扩就改 `tools/fontgen/charset.txt` 重新生成 |
 | protocol.md §5 缺字节序/len 语义 | 设备实现按 `bridge/audio.mjs` 走（小端、len 不含头），文档待补 |
 | 气泡分页 | 每页 34 汉字、停 1.2 s 自动翻；如果嫌快/慢，调 `ui_bubble.c#PAGE_HOLD_MS` |
+| 气泡占用 | 已修：bridge 按 duration 收敛 `say`（置 null）+ 设备侧气泡归属/到期收起；后续若要"点一下手动收起"再加 |
 | TTS 与录音同向冲突 | 说话（上行录音）时若同时在播 TTS，喇叭声会被麦克风采到；AEC 之前建议"播报时不录音、录音时不播报" |

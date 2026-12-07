@@ -254,9 +254,12 @@ static void page_begin(size_t start)
     layout_label(size.y, s_fit.font);
     label_show_prefix();
 
-    /* 分页边界留一行 DEBUG：上板后出现"某一页多了/少了字"时，串口能直接看出切在哪。 */
-    dsh_hal_log(DSH_HAL_LOG_DEBUG, "ui.bubble", "page bytes %u..%u of %u", (unsigned)s_page_start,
-                (unsigned)s_page_end, (unsigned)s_len);
+    /* 分页边界留一行 INFO：上板时看串口就能确认"长台词到底翻没翻页"、某一页多了/少了字。
+     * 只在分页档才打（每页一行），普通两行档不刷。 */
+    if (s_paged) {
+        dsh_hal_log(DSH_HAL_LOG_INFO, "ui.bubble", "page %u bytes %u..%u of %u", (unsigned)s_page_no,
+                    (unsigned)s_page_start, (unsigned)s_page_end, (unsigned)s_len);
+    }
 }
 
 static void typer_cb(lv_timer_t *timer)
@@ -285,8 +288,7 @@ static void typer_cb(lv_timer_t *timer)
     } else {
         s_done = true;
         /* 一句"翻完几页"的日志：上板后看长台词有没有被漏页，比截图直观。 */
-        dsh_hal_log(DSH_HAL_LOG_DEBUG, "ui.bubble", "text done: %u page(s) shown",
-                    (unsigned)s_page_no);
+        dsh_hal_log(DSH_HAL_LOG_INFO, "ui.bubble", "text done: %u page(s) shown", (unsigned)s_page_no);
     }
 }
 

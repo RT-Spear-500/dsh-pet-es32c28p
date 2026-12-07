@@ -35,6 +35,7 @@
 #include "net/net_link.h"
 #include "nvs_flash.h"
 #include "ui/ui_app.h"
+#include "ui/ui_bubble.h"
 #include "ui/ui_stage.h"
 
 static const char *TAG = "app";
@@ -82,6 +83,85 @@ static volatile int s_rec_level;   /**< 0..1000 峰值，给状态环 */
 static volatile uint32_t s_rec_ms;
 static TaskHandle_t s_voice_task;
 static char s_pending_asr[112]; /**< 已识别、等待确认的文本 */
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 气泡归属与自动收起
+ *
+ * 【为什么需要这一层】bridge 的 `state.pet.say` 叶子只是"最近说过什么"，
+ * 它**不会自己清空**（web 端靠前端计时把气泡藏起来，叶子里的文本还在）。
+ * 设备如果把每条台词都当永久内容，最后一句就会一直挂在气泡上 ——
+ * 用户看到的就是"空闲时对话框一直被占用"。
+ *
+ * 规则：
+ *   - **网络台词**（bridge 的 say）：寿命由 bridge 决定（它按 `duration` 把 say 置空），
+ *     设备收到空台词就收起；若这一句还在打字/翻页，先记下，等放完再收
+ *     （否则用户会看到半句话突然消失）。
+ *   - **本地提示**（录音/识别/派活进度）：固定 BUBBLE_LOCAL_HOLD_MS 后收起，
+ *     但录音中或确认闸开着时不动 —— 那是用户正在操作的界面。
+ *──────────────────────────────────────────────────────────────────────────*/
+typedef enum { BUBBLE_SRC_NONE = 0, BUBBLE_SRC_NET, BUBBLE_SRC_LOCAL } bubble_src_t;
+
+#define BUBBLE_LOCAL_HOLD_MS 15000 /**< 本地提示停留时长；够读完成长文本（分页约 9 s） */
+
+static bubble_src_t s_bubble_src;
+static bool s_bubble_clear_pending; /**< 网络说了"收"，但这一句还没播完 */
+static uint32_t s_bubble_until_ms;  /**< 本地提示到期时刻（0 = 不收） */
+
+static uint32_t app_now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+/** 上屏一条气泡，并记下来源与寿命。 */
+static void bubble_show(const char *text, bubble_src_t src) {
+    if (text == NULL || text[0] == '\0') {
+        return;
+    }
+    s_bubble_src = src;
+    s_bubble_clear_pending = false;
+    s_bubble_until_ms = (src == BUBBLE_SRC_LOCAL) ? (app_now_ms() + BUBBLE_LOCAL_HOLD_MS) : 0;
+    ui_set_bubble_text(text);
+    /* 一行一条：上板后能直接看出"气泡是被谁占用/什么时候收的"，比截图快。 */
+    ESP_LOGI(TAG, "[bubble] %s %u B", (src == BUBBLE_SRC_NET) ? "net" : "local", (unsigned)strlen(text));
+}
+
+/** 真正收起气泡（调用方保证不是打字中）。 */
+static void bubble_clear_now(void) {
+    s_bubble_clear_pending = false;
+    s_bubble_until_ms = 0;
+    s_bubble_src = BUBBLE_SRC_NONE;
+    ui_set_bubble_text("");
+    ESP_LOGI(TAG, "[bubble] 收起");
+}
+
+/** 请求收起：打字/翻页中就等这一句放完再收。 */
+static void bubble_request_clear(void) {
+    if (s_bubble_src == BUBBLE_SRC_NONE) {
+        return;
+    }
+    if (ui_bubble_is_typing()) {
+        s_bubble_clear_pending = true;
+        return;
+    }
+    bubble_clear_now();
+}
+
+/** LVGL 每拍调用：处理"等放完再收"和本地提示到期。 */
+static void bubble_tick(void) {
+    if (s_bubble_src == BUBBLE_SRC_NONE) {
+        return;
+    }
+    if (s_bubble_clear_pending) {
+        if (!ui_bubble_is_typing()) {
+            bubble_clear_now();
+        }
+        return;
+    }
+    if (s_bubble_until_ms != 0 && (int32_t)(app_now_ms() - s_bubble_until_ms) >= 0) {
+        /* 录音/确认期间不收：那是用户正在操作的画面。 */
+        if (!s_rec_active && !ui_stage_confirm_visible()) {
+            bubble_request_clear();
+        }
+    }
+}
+
 static void on_ptt_press(void *user) {
     (void)user;
     /* M5：按住说话。前置条件在**LVGL 上下文**里检查（这里能直接更新 UI），
@@ -89,11 +169,11 @@ static void on_ptt_press(void *user) {
     net_link_status_t st = {0};
     net_link_get_status(&st);
     if (st.state != NET_LINK_READY) {
-        ui_set_bubble_text("还没连上电脑，先等等");
+        bubble_show("还没连上电脑，先等等", BUBBLE_SRC_LOCAL);
         return;
     }
     if (!audio_in_ready()) {
-        ui_set_bubble_text("麦克风不可用");
+        bubble_show("麦克风不可用", BUBBLE_SRC_LOCAL);
         return;
     }
     if (s_rec_active) {
@@ -107,7 +187,7 @@ static void on_ptt_press(void *user) {
     s_rec_level = 0;
     s_rec_ms = 0;
     s_rec_active = true;
-    ui_set_bubble_text("我在听…松开结束");
+    bubble_show("我在听…松开结束", BUBBLE_SRC_LOCAL);
     ui_set_mood(UI_MOOD_THINKING);
     ui_set_status_ring(0);
     xTaskNotifyGive(s_voice_task);
@@ -119,7 +199,7 @@ static void on_ptt_release(void *user) {
         return;
     }
     s_rec_stop = true;
-    ui_set_bubble_text("识别中…");
+    bubble_show("识别中…", BUBBLE_SRC_LOCAL);
     ui_set_status_ring(1000);
 }
 
@@ -208,7 +288,7 @@ static void handle_voice_event(const net_voice_event_t *ev) {
         /* 直接把识别文本原样上屏：**不要加「」括号** —— 字库只覆盖 GB2312
          * 一级汉字 + ASCII + 常用全角标点，而「」不在里面，会渲染成方框。
          * 确认与否交给底部两个按钮表达，气泡不需要再加装饰。 */
-        ui_set_bubble_text(s_pending_asr);
+        bubble_show(s_pending_asr, BUBBLE_SRC_LOCAL);
         ui_set_mood(UI_MOOD_THINKING);
         ui_set_status_ring(0);
         ui_stage_show_confirm(s_pending_asr);
@@ -216,7 +296,7 @@ static void handle_voice_event(const net_voice_event_t *ev) {
     } else if (ev->type == NET_VOICE_ASR_FAIL) {
         char line[128];
         snprintf(line, sizeof(line), "没听清：%s", ev->text[0] ? ev->text : "再说一次？");
-        ui_set_bubble_text(line);
+        bubble_show(line, BUBBLE_SRC_LOCAL);
         ui_set_mood(UI_MOOD_IDLE);
         ui_set_status_ring(720);
         ESP_LOGW(TAG, "[voice] 识别失败：%s", ev->text);
@@ -224,26 +304,26 @@ static void handle_voice_event(const net_voice_event_t *ev) {
         switch (ev->phase) {
             case NET_TASK_STARTED:
                 ui_set_mood(UI_MOOD_WORKING);
-                ui_set_bubble_text("派活了，我盯着");
+                bubble_show("派活了，我盯着", BUBBLE_SRC_LOCAL);
                 break;
             case NET_TASK_WORKING:
                 ui_set_mood(UI_MOOD_WORKING);
-                ui_set_bubble_text("干活中…");
+                bubble_show("干活中…", BUBBLE_SRC_LOCAL);
                 break;
             case NET_TASK_DONE:
                 ui_set_mood(UI_MOOD_HAPPY);
-                ui_set_bubble_text(ev->text[0] ? ev->text : "做完了");
+                bubble_show(ev->text[0] ? ev->text : "做完了", BUBBLE_SRC_LOCAL);
                 ui_set_status_ring(1000);
                 dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE);
                 break;
             case NET_TASK_NEED_CONFIRM:
                 /* 理论上不会走到（我们带 confirm=true 发起），保险起见提示一下 */
-                ui_set_bubble_text("bridge 要求确认（协议异常）");
+                bubble_show("bridge 要求确认（协议异常）", BUBBLE_SRC_LOCAL);
                 break;
             case NET_TASK_ERROR:
             default:
                 ui_set_mood(UI_MOOD_IDLE);
-                ui_set_bubble_text(ev->text[0] ? ev->text : "派活失败");
+                bubble_show(ev->text[0] ? ev->text : "派活失败", BUBBLE_SRC_LOCAL);
                 ESP_LOGW(TAG, "[voice] 派活失败：%s", ev->text);
                 break;
         }
@@ -257,14 +337,14 @@ static void on_confirm(bool approve, void *user) {
         if (net_link_send_dispatch(s_pending_asr, true)) {
             char line[128];
             snprintf(line, sizeof(line), "已派活：%s", s_pending_asr);
-            ui_set_bubble_text(line);
+            bubble_show(line, BUBBLE_SRC_LOCAL);
             ui_set_mood(UI_MOOD_WORKING);
             ESP_LOGI(TAG, "[voice] 用户确认，已派活：%s", s_pending_asr);
         } else {
-            ui_set_bubble_text("派活失败：网络断开");
+            bubble_show("派活失败：网络断开", BUBBLE_SRC_LOCAL);
         }
     } else {
-        ui_set_bubble_text("好，那就不派了");
+        bubble_show("好，那就不派了", BUBBLE_SRC_LOCAL);
         ui_set_mood(UI_MOOD_IDLE);
         ESP_LOGI(TAG, "[voice] 用户取消派活");
     }
@@ -394,18 +474,28 @@ static void lvgl_task(void *arg) {
             net_link_status_t st = {0};
             net_link_get_status(&st);
 
-            char say[96];
+            /* 台词缓冲必须够大：bridge 侧上限 120 码点（≈360 B）。用 96 B 的话
+             * 长句会被截成 ~30 个汉字，永远进不了"分页"档（用户看到的就是
+             * "能分行但不会翻页"）。这里跟 net_link.h 的 NET_SAY_MAX 对齐。 */
+            char say[NET_SAY_MAX];
             if (net_link_take_say(say, sizeof(say))) {
-                /* bridge 推来的台词优先（冷启动的 state.say 和后续 say 都走这里） */
-                ui_set_bubble_text(say);
+                if (say[0] == '\0') {
+                    /* bridge 说"这句的展示时长到了"：只收网络台词，
+                     * 不要踩掉用户正在看的本地提示（录音/确认/派活进度）。 */
+                    if (s_bubble_src == BUBBLE_SRC_NET) {
+                        bubble_request_clear();
+                    }
+                } else {
+                    bubble_show(say, BUBBLE_SRC_NET);
+                }
             } else if (st.state != last_state) {
                 switch (st.state) {
                     case NET_LINK_WIFI:
-                        ui_set_bubble_text("正在连接 WiFi…");
+                        bubble_show("正在连接 WiFi…", BUBBLE_SRC_LOCAL);
                         ui_set_mood(UI_MOOD_THINKING);
                         break;
                     case NET_LINK_WS:
-                        ui_set_bubble_text("正在连接电脑…");
+                        bubble_show("正在连接电脑…", BUBBLE_SRC_LOCAL);
                         ui_set_mood(UI_MOOD_THINKING);
                         break;
                     case NET_LINK_READY: {
@@ -415,7 +505,7 @@ static void lvgl_task(void *arg) {
                         } else {
                             snprintf(line, sizeof(line), "已连上电脑（%s）", st.ip);
                         }
-                        ui_set_bubble_text(line);
+                        bubble_show(line, BUBBLE_SRC_LOCAL);
                         ui_set_mood(UI_MOOD_HAPPY);
                         break;
                     }
@@ -453,9 +543,12 @@ static void lvgl_task(void *arg) {
                 char line[64];
                 snprintf(line, sizeof(line), "我在听…%u.%us", (unsigned)(s_rec_ms / 1000),
                          (unsigned)((s_rec_ms % 1000) / 100));
-                ui_set_bubble_text(line);
+                bubble_show(line, BUBBLE_SRC_LOCAL);
             }
         }
+
+        /* 气泡收尾：网络台词到点（bridge 置空）、本地提示到期、或"等这一句放完再收"。 */
+        bubble_tick();
 
         ticks++;
         /* 每 30 秒报一次心跳：上板时用它确认"任务没死、帧还在跑" */

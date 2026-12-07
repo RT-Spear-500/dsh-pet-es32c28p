@@ -111,9 +111,9 @@ static void wifi_maybe_rotate_mac(void);
 static volatile bool s_started;
 static volatile bool s_wifi_got_ip;
 
-/** 供 UI 取用的一条待显示台词（由 `say` 消息写入，UI 取走后清空）。 */
+/** 供 UI 取用的一条待显示台词（由 `say` / `state.pet.say` 写入，UI 取走后清空）。 */
 static portMUX_TYPE s_say_lock = portMUX_INITIALIZER_UNLOCKED;
-static char s_say_buf[96];
+static char s_say_buf[NET_SAY_MAX];
 static volatile bool s_say_pending;
 
 const char *net_link_state_name(net_link_state_t state) {
@@ -153,10 +153,30 @@ bool net_link_take_say(char *buf, size_t len) {
     return had;
 }
 
-static char s_last_say[96]; /**< 上一次推给 UI 的台词（去重用） */
+static char s_last_say[NET_SAY_MAX]; /**< 上一次推给 UI 的台词（去重用；空 = 当前没有气泡） */
+
+/**
+ * 通知 UI「收起气泡」。
+ *
+ * bridge 侧的 `say` 叶子只是"最近说过什么"，它不会自己过期；bridge 会按台词的
+ * `duration`（缺省 10 s）在投影里把 `say` 置空。设备要认这个空值，否则最后一句
+ * 会永远挂在气泡里 —— 也就是"空闲时对话框一直被占用"。
+ */
+static void push_say_clear(void) {
+    if (s_last_say[0] == '\0') {
+        return; /* 本来就是空的：不用打扰 UI */
+    }
+    s_last_say[0] = '\0';
+    taskENTER_CRITICAL(&s_say_lock);
+    s_say_buf[0] = '\0';
+    s_say_pending = true;
+    taskEXIT_CRITICAL(&s_say_lock);
+    strncpy(s_status.last_msg, "say-clear", sizeof(s_status.last_msg) - 1);
+}
 
 static void push_say(const char *text) {
     if (text == NULL || text[0] == '\0') {
+        push_say_clear();
         return;
     }
     /* **去重**：bridge 的 /state 长轮询每次都会把 pet.say 一起带下来，
@@ -1057,9 +1077,12 @@ static void handle_text(const char *json, int len) {
             if (cJSON_IsNumber(work)) {
                 s_status.work = (int8_t)work->valueint;
             }
-            /* 冷启动对齐：welcome 里的 state 带当前台词，直接上屏（协议 §2） */
+            /* 冷启动对齐 + 后续变化：welcome/state 里的 say 直接上屏。
+             * say 为 null 是**有效信息**（bridge 说"这句的展示时长到了"）→ 收起气泡。 */
             if (cJSON_IsString(say) && say->valuestring[0] != '\0') {
                 push_say(say->valuestring);
+            } else {
+                push_say_clear();
             }
             ESP_LOGI(TAG, "state：pet=%s anim=%s work=%d sleep=%d net.ok=%d",
                      s_status.pet_name, s_status.pet_anim, (int)s_status.work, (int)s_status.sleeping,
