@@ -53,6 +53,7 @@ typedef enum {
     F_BATT_DIV,
     F_BATT_INFO,
     F_IDLE_ANIM,
+    F_SSID,
     F_ABOUT,
     F_COUNT
 } field_id_t;
@@ -289,6 +290,9 @@ static void refresh_labels(void)
     if (s_val[F_IDLE_ANIM] != NULL) {
         lv_label_set_text(s_val[F_IDLE_ANIM], s_state.idle_anim ? "开" : "关");
     }
+    if (s_val[F_SSID] != NULL) {
+        lv_label_set_text(s_val[F_SSID], s_state.ssid[0] ? s_state.ssid : "未配置");
+    }
 }
 
 /*────────────────────────────────────────────────────────────────────────────
@@ -445,6 +449,12 @@ void ui_settings_create(lv_obj_t *parent)
         make_button(row, SET_TOGGLE_X, SET_TOGGLE_W, "开", UI_SET_IDLE_ANIM, 0);
         s_val[F_IDLE_ANIM] = lv_obj_get_child(row, lv_obj_get_child_count(row) - 1);
         s_val[F_IDLE_ANIM] = lv_obj_get_child(s_val[F_IDLE_ANIM], 0);
+    }
+    {
+        /* 网络配置入口：点一下重启进 SoftAP 配网页（填 WiFi/bridge/token）。 */
+        lv_obj_t *row = make_row("WiFi 配网");
+        make_value(row, F_SSID, SET_VAL_X, SET_VAL_W);
+        make_button(row, SET_TOGGLE_X, SET_TOGGLE_W, "配网", UI_SET_PROVISION, 0);
     }
     {
         lv_obj_t *row = make_row("系统");

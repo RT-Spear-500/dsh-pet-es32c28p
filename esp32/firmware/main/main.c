@@ -39,6 +39,8 @@
 #include "assets/local_play.h"
 #include "frame/frame_decode.h"
 #include "net/net_link.h"
+#include "net/provisioning.h"
+#include "settings/net_config.h"
 #include "nvs_flash.h"
 #include "ui/ui_app.h"
 #include "ui/ui_bubble.h"
@@ -222,6 +224,8 @@ static void settings_fill_state(ui_settings_state_t *st)
     st->batt_mv = valid ? mv : (have_raw ? bat_mv_raw : 0);
     st->batt_percent = valid ? pct : 0;
     st->idle_anim = cfg->idle_anim != 0;
+    const net_config_t *nc = net_config_get();
+    snprintf(st->ssid, sizeof(st->ssid), "%s", nc->ssid);
 
     net_link_status_t ns = {0};
     net_link_get_status(&ns);
@@ -342,6 +346,14 @@ static void on_settings_action(ui_set_action_t action, int delta, void *user)
                 bubble_show(cfg->idle_anim ? "待机小动作：开（闲着会自己玩）" : "待机小动作：关",
                             BUBBLE_SRC_LOCAL);
             }
+            break;
+        case UI_SET_PROVISION:
+            /* 重启进配网模式：不在运行期热切 WiFi（STA 断开风暴 + net_task 重入不值得）。 */
+            net_config_request_provision();
+            bubble_show("正在进入配网模式，设备将重启…", BUBBLE_SRC_LOCAL);
+            ESP_LOGI(TAG, "[settings] 请求配网：重启进入 SoftAP 配置页");
+            vTaskDelay(pdMS_TO_TICKS(400));
+            esp_restart();
             break;
         case UI_SET_REBOOT:
             app_settings_save();
@@ -951,6 +963,9 @@ static void on_blank_tap(void *user) {
     /* 只记一次活动（暗屏时点亮），不弹气泡、不换动画、不发声。 */
     power_mgr_note_activity();
 }
+/** 配网模式的屏幕提示刷新时刻（LVGL 任务专用）。 */
+static uint32_t s_prov_hint_ms;
+
 static void lvgl_task(void *arg) {
     (void)arg;
     const TickType_t period = pdMS_TO_TICKS(LVGL_TASK_PERIOD_MS);
@@ -969,7 +984,8 @@ static void lvgl_task(void *arg) {
             net_link_get_status(&leds);
             const led_status_input_t lin = {
                 .net_ready = leds.state == NET_LINK_READY,
-                .net_connecting = leds.state == NET_LINK_WIFI || leds.state == NET_LINK_WS,
+                .net_connecting = provisioning_active() || leds.state == NET_LINK_WIFI ||
+                                    leds.state == NET_LINK_WS,
                 .mood = ui_get_mood(),
                 .recording = s_rec_active,
                 .speaking = audio_out_stream_busy(),
@@ -981,6 +997,15 @@ static void lvgl_task(void *arg) {
         /* 录音/朗读/看设置页期间保持常亮：用户正在操作，不该中途变暗。 */
         if (s_rec_active || audio_out_stream_busy() || ui_settings_visible()) {
             power_mgr_note_activity();
+        }
+        /* 配网模式：屏幕常亮 + 每 12 s 轮换"AP 名称/密码"和"配置页地址"。
+         * 这两条都必须让用户站在设备前看得见，所以不进 idle/省电逻辑。 */
+        if (provisioning_active()) {
+            power_mgr_note_activity();
+            if (s_prov_hint_ms == 0 || (int32_t)(app_now_ms() - s_prov_hint_ms) >= 0) {
+                bubble_show_hold(provisioning_hint(), BUBBLE_SRC_LOCAL, 0);
+                s_prov_hint_ms = app_now_ms() + 12000u;
+            }
         }
 
         /* P0 说话表情：TTS/打字期间切"思考冒泡"，说完恢复。 */
@@ -1196,6 +1221,8 @@ void app_main(void) {
     ESP_ERROR_CHECK(err);
     /* 板载设置（NVS "pet_cfg"）：log 里会打印最终生效值，便于确认上次改的东西还在。 */
     (void)app_settings_load();
+    /* 网络配置（NVS "pet_net" 优先，出厂头文件兜底）——必须在配网判断/联网前载入。 */
+    (void)net_config_init();
 
     /* bring-up 便利：开机时按住 BOOT(KEY2 / GPIO0) 进入触摸诊断模式：
      *   - 串口打印每次按下的 raw 与 8 种候选映射（用于重新标定）
@@ -1335,16 +1362,23 @@ void app_main(void) {
         ESP_LOGW(TAG, "麦克风不可用，语音入口关闭");
     }
 
+    /* 设置先落地：配网模式/正常模式都要先有正确的亮度、灯、分压比。 */
+    settings_apply();
+
+    /* LVGL 先跑起来：配网提示气泡、状态灯、屏幕常亮都依赖它。 */
+    xTaskCreatePinnedToCore(lvgl_task, "lvgl", LVGL_TASK_STACK, NULL,
+                            LVGL_TASK_PRIO, NULL, LVGL_TASK_CORE);
+
+    /* 运行时配网：首次启动没配置 / 设置页请求 / 开发期强制 → 进 SoftAP 配网页。
+     * provisioning_start() 正常不返回（保存或超时后自己重启）。 */
+    if (net_config_boot_needs_provision()) {
+        provisioning_start(net_config_from_nvs() ? "设置页请求" : "首次启动");
+    }
+
     const esp_err_t net_err = net_link_start();
     if (net_err != ESP_OK && net_err != ESP_ERR_NOT_FOUND) {
         ESP_LOGE(TAG, "网络启动失败：%s（界面继续运行）", esp_err_to_name(net_err));
     }
-
-    /* 设置应用顺序：网络模块已起来 → WiFi 省电开关立即生效；亮度/灯/分压比同时落地。 */
-    settings_apply();
-
-    xTaskCreatePinnedToCore(lvgl_task, "lvgl", LVGL_TASK_STACK, NULL,
-                            LVGL_TASK_PRIO, NULL, LVGL_TASK_CORE);
 
 #if DSH_STRESS_TAP_MS > 0
     xTaskCreatePinnedToCore(stress_task, "stress", 4096, NULL, 4, NULL, 0);

@@ -39,7 +39,7 @@ typedef struct net_link_status {
     bool ws_connected;
     int8_t rssi;              /**< dBm，0 表示未知 */
     char ip[16];              /**< 本机 IP 字符串 */
-    char bridge[24];          /**< "host:port" */
+    char bridge[72];          /**< "host:port"（host 最长 63 字节，运行时配网后可换 PC） */
     uint32_t rx_text;         /**< 收到的文本消息数 */
     uint32_t rx_frames;       /**< 收到的二进制帧数 */
     uint32_t frame_bytes;     /**< 累计帧字节数（用来验证带宽） */
@@ -68,8 +68,9 @@ typedef struct net_link_status {
  * @brief 启动网络链路（建 net_task 到 Core0）。
  *
  * 需要 NVS 已初始化、默认 event loop 已创建（app_main 里做）。
- * 若凭据文件缺失（wifi_credentials.h 不存在），只打一条警告并返回 ESP_ERR_NOT_FOUND，
- * 固件其余部分照常运行 —— 不能因为没配网就黑屏。
+ * WiFi/bridge 配置来自运行时配网模块（settings/net_config.h）：NVS `pet_net` 优先、
+ * 出厂头文件 `net/wifi_credentials.h` 兜底。两者都没有时返回 ESP_ERR_NOT_FOUND，
+ * 固件其余部分照常运行（不能因为没配网就黑屏），并由 main 引导进配网模式。
  */
 esp_err_t net_link_start(void);
 

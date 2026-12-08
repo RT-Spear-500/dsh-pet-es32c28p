@@ -429,6 +429,7 @@ static ui_settings_state_t s_demo_settings = {
     .batt_mv = 3855,
     .batt_percent = 51,
     .idle_anim = true,
+    .ssid = "RMi-1600",
     .info = "固件 M7 | ready | IP 10.217.235.164 | RSSI -17 dBm | ps=0",
 };
 
@@ -468,6 +469,10 @@ static void demo_on_settings_action(ui_set_action_t action, int delta, void *use
             break;
         case UI_SET_WIFI_PS: s_demo_settings.wifi_ps = !s_demo_settings.wifi_ps; break;
         case UI_SET_IDLE_ANIM: s_demo_settings.idle_anim = !s_demo_settings.idle_anim; break;
+        case UI_SET_PROVISION:
+            /* 真机在这里重启进 SoftAP；模拟器只验证"按钮→回调"链路。 */
+            dsh_hal_log(DSH_HAL_LOG_INFO, "sim.settings", "请求配网（真机会重启进 SoftAP）");
+            break;
         case UI_SET_BATT_DIV:
             s_demo_settings.batt_div += delta * 100;
             if (s_demo_settings.batt_div < 1000) s_demo_settings.batt_div = 1000;
@@ -478,7 +483,7 @@ static void demo_on_settings_action(ui_set_action_t action, int delta, void *use
             s_demo_settings = (ui_settings_state_t){ .volume = s_demo_settings.volume,
                 .dim_s = 45, .bright = 100, .led_level = 2, .batt_div = 5000,
                 .batt_valid = true, .batt_adc_mv = 771, .batt_mv = 3855, .batt_percent = 51,
-                .idle_anim = true,
+                .idle_anim = true, .ssid = "RMi-1600",
                 .info = "固件 M7 | ready | IP 10.217.235.164 | RSSI -17 dBm | ps=0" };
             break;
         default:

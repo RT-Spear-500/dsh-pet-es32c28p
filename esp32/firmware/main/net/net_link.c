@@ -45,17 +45,9 @@
 #include "audio/audio_out.h"
 #include "frame/frame_decode.h"
 
-/* 凭据文件是本地私有的（.gitignore）。没配网也必须能编过、能开机，
- * 所以用 __has_include 做软依赖：缺失时只禁用网络，屏幕照常工作。 */
-#if defined(__has_include)
-#if __has_include("net/wifi_credentials.h")
-#include "net/wifi_credentials.h"
-#define DSH_NET_CREDS_PRESENT 1
-#endif
-#endif
-#ifndef DSH_NET_CREDS_PRESENT
-#define DSH_NET_CREDS_PRESENT 0
-#endif
+/* 网络配置（WiFi 凭据 + bridge 地址/token）来自运行时配网模块：NVS 优先、
+ * 出厂默认（net/wifi_credentials.h）兜底。见 settings/net_config.h。 */
+#include "settings/net_config.h"
 
 static const char *TAG = "net";
 
@@ -365,6 +357,20 @@ bool net_link_send_dispatch(const char *task, bool confirm) {
  * WiFi
  *──────────────────────────────────────────────────────────────────────────*/
 
+/** 有界字符串拷贝（目标按字节缓冲，类似 strlcpy；避免 -Werror=stringop-truncation）。 */
+static void copy_field(char *dst, size_t dstsz, const char *src)
+{
+    if (dstsz == 0) {
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= dstsz) {
+        n = dstsz - 1;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
 /**
  * @brief 配网自诊断：扫描并打印目标 AP 的真实参数。
  *
@@ -377,8 +383,9 @@ bool net_link_send_dispatch(const char *task, bool confirm) {
  */
 static void wifi_diag_scan(void)
 {
+    const net_config_t *nc = net_config_get();
     wifi_scan_config_t scan = {0};
-    scan.ssid = (uint8_t *)(uintptr_t)DSH_WIFI_SSID; /* 只扫目标 SSID，快（API 签名非 const） */
+    scan.ssid = (uint8_t *)(uintptr_t)nc->ssid; /* 只扫目标 SSID，快（API 签名非 const） */
     scan.show_hidden = false;
     if (esp_wifi_scan_start(&scan, true) != ESP_OK) {
         ESP_LOGW(TAG, "诊断扫描启动失败");
@@ -392,7 +399,7 @@ static void wifi_diag_scan(void)
     }
     wifi_ap_record_t recs[8];
     if (count == 0 || esp_wifi_scan_get_ap_records(&count, recs) != ESP_OK) {
-        ESP_LOGW(TAG, "诊断扫描没找到 \"%s\" —— SSID 拼错？AP 没开？", DSH_WIFI_SSID);
+        ESP_LOGW(TAG, "诊断扫描没找到 \"%s\" —— SSID 拼错？AP 没开？", nc->ssid);
         return;
     }
     for (int i = 0; i < (int)count; i++) {
@@ -443,7 +450,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         s_wifi_started = true;
         ESP_LOGI(TAG, "WiFi 已启动（省电=%s，TX %d dBm），开始连接 \"%s\"",
                  ps == WIFI_PS_NONE ? "关" : (ps == WIFI_PS_MIN_MODEM ? "最小调制" : "最大调制"),
-                 (int)tx_dbm4 / 4, DSH_WIFI_SSID);
+                 (int)tx_dbm4 / 4, net_config_get()->ssid);
         esp_wifi_connect();
 
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -602,8 +609,11 @@ static esp_err_t wifi_start(void)
 
 
     wifi_config_t cfg = {0};
-    strncpy((char *)cfg.sta.ssid, DSH_WIFI_SSID, sizeof(cfg.sta.ssid) - 1);
-    strncpy((char *)cfg.sta.password, DSH_WIFI_PASS, sizeof(cfg.sta.password) - 1);
+    const net_config_t *nc = net_config_get();
+    /* 配置按字段长度校验过，这里仍有界拷贝：wifi_config_t 的 SSID 字段只有 32 字节，
+     * 而 net_config 的 ssid 数组是 33（含 '\0'）。 */
+    copy_field((char *)(void *)cfg.sta.ssid, sizeof(cfg.sta.ssid), nc->ssid);
+    copy_field((char *)(void *)cfg.sta.password, sizeof(cfg.sta.password), nc->pass);
     /* 认证阈值：**WPA2-PSK**。
      *
      * 【踩坑记录】排"Wi-Fi 连不上"时走过一条弯路：PC 上 `netsh` 显示这个 SSID 是
@@ -1305,17 +1315,18 @@ static void ws_session_once(void) {
         return;
     }
 
+    const net_config_t *nc = net_config_get();
     /* token 走 query（协议 §1）。路径必须在 connect 之前设好，握手时一起发。 */
     char path[80];
-    snprintf(path, sizeof(path), "/?t=%s", DSH_BRIDGE_TOKEN);
+    snprintf(path, sizeof(path), "/?t=%s", nc->token);
     esp_transport_ws_set_path(s_ws, path);
     esp_transport_ws_set_user_agent(s_ws, "dsh-pet-esp32/0.1.0");
 
     s_status.state = NET_LINK_WS;
-    snprintf(s_status.bridge, sizeof(s_status.bridge), "%s:%d", DSH_BRIDGE_HOST, DSH_BRIDGE_PORT);
-    ESP_LOGI(TAG, "连接 bridge：ws://%s:%d", DSH_BRIDGE_HOST, DSH_BRIDGE_PORT);
+    snprintf(s_status.bridge, sizeof(s_status.bridge), "%s:%u", nc->host, (unsigned)nc->port);
+    ESP_LOGI(TAG, "连接 bridge：ws://%s:%u", nc->host, (unsigned)nc->port);
 
-    if (esp_transport_connect(s_ws, DSH_BRIDGE_HOST, DSH_BRIDGE_PORT, WS_CONNECT_TIMEOUT_MS) != 0) {
+    if (esp_transport_connect(s_ws, nc->host, (int)nc->port, WS_CONNECT_TIMEOUT_MS) != 0) {
         const int err = esp_transport_get_errno(s_ws);
         ESP_LOGW(TAG, "WS 连接失败：%s", esp_err_to_name(err));
         s_status.reconnects++;
@@ -1531,15 +1542,15 @@ esp_err_t net_link_start(void) {
     if (s_started) {
         return ESP_OK;
     }
-#if !DSH_NET_CREDS_PRESENT
-    ESP_LOGW(TAG, "没有 wifi_credentials.h —— 网络功能关闭。");
-    ESP_LOGW(TAG, "  复制 net/wifi_credentials.h.example 为 net/wifi_credentials.h 并填好，");
-    ESP_LOGW(TAG, "  内容见 README「配网」一节。屏幕其余功能不受影响。");
-    return ESP_ERR_NOT_FOUND;
-#else
+    const net_config_t *nc = net_config_get();
+    if (!net_config_has_any()) {
+        ESP_LOGW(TAG, "没有任何网络配置 —— 网络功能关闭（设置页可进配网模式）。");
+        ESP_LOGW(TAG, "  屏幕其余功能不受影响；配网流程见 README「配网」一节。");
+        return ESP_ERR_NOT_FOUND;
+    }
     memset(&s_status, 0, sizeof(s_status));
     s_status.state = NET_LINK_WIFI;
-    snprintf(s_status.bridge, sizeof(s_status.bridge), "%s:%d", DSH_BRIDGE_HOST, DSH_BRIDGE_PORT);
+    snprintf(s_status.bridge, sizeof(s_status.bridge), "%s:%u", nc->host, (unsigned)nc->port);
 
     /* 帧负载缓冲：断了可以重连，但缓冲只分配一次 */
     if (s_bin_buf == NULL) {
@@ -1565,5 +1576,4 @@ esp_err_t net_link_start(void) {
     ESP_LOGI(TAG, "网络任务已启动（Core%d, prio %d, 栈 %d）", NET_TASK_CORE, NET_TASK_PRIO,
              NET_TASK_STACK);
     return ESP_OK;
-#endif
 }

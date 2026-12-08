@@ -16,9 +16,11 @@ idf_component_register(
         "led_status.c"
         "frame/frame_decode.c"
         "net/net_link.c"
+        "net/provisioning.c"
         "storage/sd_card.c"
         "power/power_mgr.c"
         "settings/app_settings.c"
+        "settings/net_config.c"
     "audio/audio_out.c"
         # ── 共享 UI（与 esp32/pc-sim 编译同一份源码）──────────────────────────
         "../../shared/ui/ui_app.c"
@@ -51,6 +53,7 @@ idf_component_register(
         esp_wifi
         esp_netif
         esp_event
+        esp_http_server
         tcp_transport
         cjson
         heap

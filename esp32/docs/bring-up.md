@@ -1965,3 +1965,95 @@ idf.py -p COM3 flash
 #   idle: 待机小动作结束：<名字>
 #   local_play: 本地播放开始：待机呼吸休闲 …（回落）
 ```
+
+---
+
+## 第 19 批 · 运行时配网：SoftAP 网页 + 设置页入口（2026-12-08）
+
+动机很直接：换 WiFi、PC 换 IP、bridge 换 token，原来都要**改编译期头文件再重烧固件**。
+这一批把 WiFi/bridge 配置搬进 NVS，设备自己开热点让用户填，填完重启即生效。
+
+### 19.1 设计
+
+| 层 | 位置 | 说明 |
+|---|---|---|
+| 配置存储 | `firmware/main/settings/net_config.[ch]` | NVS `pet_net`：`ssid/pass/host/port/token`；**NVS 优先**，`net/wifi_credentials.h` 只作出厂默认兜底 |
+| 配网流程 | `firmware/main/net/provisioning.[ch]` | SoftAP `DSH-PET-XXXX`（WPA2，密码 `dshpetXXXX`，由 MAC 生成）+ HTTP 配置页 `http://192.168.4.1`；保存写 NVS 后重启 |
+| 联网 | `net/net_link.c` | 不再直接引用 `DSH_WIFI_*`/`DSH_BRIDGE_*`，全部改读 `net_config_get()` |
+| 入口 | `main.c` + `ui_settings.c` | 首次启动（无任何配置）/设置页「WiFi 配网」按钮（写 NVS 请求标记后重启） |
+
+几个关键取舍：
+
+1. **配网 = 重启，不是运行期热切**。运行期改 STA 配置要处理 net_task 重入、掉线风暴、UI
+   状态错乱；整体重启最干净，用户只多等 3 秒。
+2. **APSTA 双开**：配网模式一边开热点，一边用**当前配置**尝试连一次 STA。好处：
+   - 旧 WiFi 还能用时，PC 可以通过设备局域网 IP 打开配置页（也方便自动化测试）；
+   - 拿不到 IP 就纯 AP 兜底，不影响配置页。
+3. **超时 10 分钟**没人保存就重启：有配置 → 回正常模式；仍没配置 → 再进配网（相当于重试）。
+4. **出厂默认不算"未配网"**：填了 `wifi_credentials.h` 的开发机升级后不会突然进配网模式；
+   只有 NVS 和头文件都没有时才会。占位值（`your-2.4g-ssid` / `192.168.1.100` 等）会被识别为空。
+5. 配置页带 **WiFi 扫描**（`/scan`，APSTA 下扫描，结果缓存 10 s），手机端可以直接选 SSID；
+   保存时密码留空 = 沿用原密码。
+
+设置页新增「WiFi 配网」行（显示当前 SSID + 「配网」按钮），截图 `docs/settings-prov.png`。
+
+### 19.2 上板验证（2026-12-08）
+
+正常启动（有 NVS 配置）：
+
+```text
+I (1194) netcfg: 配网配置已载入（NVS pet_net）：SSID "RMi-1600" → bridge 10.217.235.36:8790（token 32 字节）
+I (2525) net: WiFi 已启动（省电=关，TX 8 dBm），开始连接 "RMi-1600"
+I (6030) net: 连接 bridge：ws://10.217.235.36:8790
+```
+
+首次启动（无配置；测试时临时把 `net_config.h` 的 `DSH_FORCE_PROVISION` 改成 1 复现）：
+
+```text
+W (1191) netcfg: 没有运行时配网记录（NVS pet_net 空），使用出厂默认：SSID "RMi-1600" → bridge 10.217.235.36:8790
+W (2279) netcfg: 开机原因：开发期强制配网（DSH_FORCE_PROVISION=1）
+W (2307) prov: ======== 配网模式（首次启动）========
+W (2311) prov:   SoftAP：DSH-PET-BA59  密码：dshpetba59
+W (2311) prov:   手机/电脑连上后打开：http://192.168.4.1
+I (2808) prov: 配置页已就绪：http://192.168.4.1（或局域网入口 http://192.168.4.1/）
+I (4088) prov: 配网 STA 已连上局域网：http://10.217.235.153/ 也可以打开配置页
+```
+
+配置页 GET（从同一局域网的 PC 走 STA IP，`curl http://10.217.235.153/`）返回 **200 / 2215 B**，
+页面里 SSID/bridge/端口/token 都正确预填；保存后设备重启，NVS 配置生效（见上面"配网配置已载入"）。
+
+### 19.3 踩坑
+
+1. **超时单位写错 → 配网 0.6 秒就重启**：`PROV_TIMEOUT_MS`（毫秒）直接和 `esp_timer_get_time()`
+   （微秒）比较，条件永远成立；现象是设备进配网后不停重启、AP 时有时无。改成 `PROV_TIMEOUT_US`。
+2. **气泡提示用了字库里没有的「」**：`U+300C/300D` 不在 GB2312 一级字库 → LVGL 刷屏
+   `glyph dsc. not found`。提示文本改成纯 ASCII 标点（顺带记一笔：这就是已知约束里的"方块字"问题）。
+3. **-Werror 截断报警**：`net_config` 的 `ssid[33]` 拷进 `wifi_config_t.sta.ssid[32]`、
+   `s_status.bridge[24]` 装 63 字节 host，全部触发 `-Werror=format-truncation`。
+   统一用有界拷贝 `copy_field()`；`bridge` 快照字段 24 → 72 字节。
+4. **PC 连设备热点测试会断外网**：只用它验证 GET/HTTP 页；正式流程建议用户用手机。
+   自动化测试可以走"APSTA 的 STA 局域网 IP"这条路，不碰 PC 的 WLAN。
+
+### 19.4 复跑
+
+```powershell
+# 正常烧录（有 NVS 配置则直接联网；没有则进配网模式）
+cd esp32\firmware
+idf.py -p COM3 flash
+
+# 强制复现首次配网（验证完改回 0！）
+#   编辑 firmware/main/settings/net_config.h：DSH_FORCE_PROVISION 1 → 编译烧录
+# 串口锚点：netcfg: 开机原因 / prov: SoftAP… / prov: 配置页已就绪
+
+# 配置页（设备 STA 已连上时，从同一局域网访问）
+curl http://<设备局域网 IP>/
+curl http://<设备局域网 IP>/scan
+
+# 保存后重启，验证 NVS 生效
+#   netcfg: 配网配置已保存（NVS pet_net）…
+#   netcfg: 配网配置已载入（NVS pet_net）…
+
+# 模拟器：设置页底部「WiFi 配网」按钮 → action=8
+cd esp32\pc-sim
+.\build\dsh_pet_pcsim.exe --settings --drag "160,200,160,10,6" --tap 265,180 --frames 120 --shot build\shots\settings-prov.png
+```

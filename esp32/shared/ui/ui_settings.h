@@ -39,6 +39,7 @@ typedef enum ui_set_action {
     UI_SET_WIFI_PS,    /**< delta 无意义（切换 WiFi 省电） */
     UI_SET_BATT_DIV,   /**< delta = ±1（应用层按 ±0.10 调分压比，5000 = 5.00:1） */
     UI_SET_IDLE_ANIM,  /**< delta 无意义（切换待机小动作：闲时随机播资源包里的彩蛋动画） */
+    UI_SET_PROVISION,  /**< delta 无意义（重启进入 SoftAP 配网模式，填 WiFi/bridge） */
     UI_SET_REBOOT,     /**< delta 无意义（立即重启） */
     UI_SET_RESET,      /**< delta 无意义（恢复默认设置） */
     UI_SET_COUNT
@@ -58,6 +59,7 @@ typedef struct ui_settings_state {
     int batt_mv;         /**< 换算后的电池电压 */
     int batt_percent;    /**< 估算电量 */
     bool idle_anim;      /**< 待机小动作开关（闲时随机彩蛋动画） */
+    char ssid[33];       /**< 当前 WiFi 名称（"WiFi 配网"行的值；空 = 未配置） */
     char info[80];       /**< "关于"行：版本 / IP / RSSI 等，应用层拼好 */
 } ui_settings_state_t;
 
