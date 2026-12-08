@@ -6,7 +6,8 @@
  * 一颗小灯能把"设备在干嘛"传达出来，还不刺眼。
  *
  * 语义（一眼记）：暖白=待机、琥珀=连网中、红=正在听、蓝=干活中、青=在说话、绿=开心、灭=睡觉。
- * 亮度全部压到很低（峰值 ≤ 170/255）：它是环境灯，不是手电筒。
+ * 亮度分 4 档（设置页点击切换）：关 / 低(35%) / 中(70%) / 高(100%)，
+ * 统一乘在呼吸峰值上；出厂默认"中"。即使"高"也只是环境灯，不是手电筒。
  *
  * 用法：`ui_app_init()` 之后调一次 `led_status_init()`；LVGL 任务每拍调 `led_status_tick()`
  * （内部 25 Hz 节流，重复调用无开销）。动画全部是软件呼吸，不需要定时器/任务。
@@ -33,8 +34,20 @@ void led_status_init(void);
 /** 驱动状态灯：每拍调用，内部节流到 25 Hz；`in` 为 NULL 等价于"全部否"。 */
 void led_status_tick(const led_status_input_t *in);
 
-/** 开关板载指示灯（设置页可关）；关闭时立刻熄灭并跳过后续刷新。 */
-void led_status_set_enabled(bool on);
+/** 状态灯亮度档位（设置页点击切换）。 */
+typedef enum {
+    LED_LEVEL_OFF = 0, /**< 关 */
+    LED_LEVEL_LOW = 1, /**< 低：峰值的 35% */
+    LED_LEVEL_MID = 2, /**< 中：峰值的 70%（出厂默认） */
+    LED_LEVEL_HIGH = 3, /**< 高：峰值的 100% */
+    LED_LEVEL_COUNT
+} led_level_t;
 
-/** 当前是否启用。 */
+/** 设置亮度档位；0 = 立刻熄灭并跳过后续刷新。 */
+void led_status_set_level(uint8_t level);
+
+/** 当前亮度档位（0..3）。 */
+uint8_t led_status_get_level(void);
+
+/** 当前是否启用（等价于档位 > 0）。 */
 bool led_status_enabled(void);

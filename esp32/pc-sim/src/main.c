@@ -39,6 +39,12 @@ typedef struct sim_options {
     bool demo_swipe;       /**< --demo-swipe：注入一次「从底部上滑」合成事件 */
     bool ptt_pressed;      /**< --ptt：启动时把「按住说话」置为按下态（视觉验证） */
     bool has_tap;          /**< --tap：注入一次点按（面板坐标） */
+    bool has_drag;         /**< --drag：注入一次拖动（验证音量滑块） */
+    int drag_x1;
+    int drag_y1;
+    int drag_x2;
+    int drag_y2;
+    int drag_steps;        /**< 拖动中间事件数（默认 8，按帧的 20ms 间隔发） */
 bool show_hit;         /**< --show-hit：把宠物可点区画成虚线框（回答"哪儿能点"） */
     const char *confirm;   /**< --confirm：直接弹出确认条（验证 M5 确认闸布局） */
     int tap_x;
@@ -119,6 +125,7 @@ static void print_usage(const char *argv0)
            "\n"
            "Input / interaction helpers:\n"
            "  --tap x,y            inject one click at panel coordinates (e.g. 281,78 hits\n"
+    "  --drag x1,y1,x2,y2   inject a press-move-release drag (volume slider check)\n"
            "                       the audio chip; pair with --shot to verify visually)\n"
            "  --confirm <text>     show the M5 confirm bar (verify layout/clickability)\n"
 "  --show-hit           draw the pet touch hit-area as a dashed box (screenshot aid)\n"
@@ -208,6 +215,23 @@ static int parse_args(int argc, char **argv, sim_options_t *opt)
             opt->tap_x = tx;
             opt->tap_y = ty;
             opt->tap_hold_ms = hold_ms;
+        } else if (strcmp(arg, "--drag") == 0 && i + 1 < argc) {
+            const char *spec = argv[++i];
+            int x1 = 0, y1 = 0, x2 = 0, y2 = 0, steps = 8;
+            const int parsed = sscanf(spec, "%d,%d,%d,%d,%d", &x1, &y1, &x2, &y2, &steps);
+            if (parsed < 4 || x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0 || x1 >= HAL_DISPLAY_WIDTH ||
+                y1 >= HAL_DISPLAY_HEIGHT || x2 >= HAL_DISPLAY_WIDTH || y2 >= HAL_DISPLAY_HEIGHT ||
+                steps < 1 || steps > 40) {
+                fprintf(stderr, "[sim] --drag expects x1,y1,x2,y2[,steps] inside %dx%d\n", HAL_DISPLAY_WIDTH,
+                        HAL_DISPLAY_HEIGHT);
+                return -1;
+            }
+            opt->has_drag = true;
+            opt->drag_x1 = x1;
+            opt->drag_y1 = y1;
+            opt->drag_x2 = x2;
+            opt->drag_y2 = y2;
+            opt->drag_steps = steps;
         } else if (strcmp(arg, "--demo-swipe") == 0) {
             opt->demo_swipe = true;
         } else if (strcmp(arg, "--ptt") == 0) {
@@ -318,6 +342,45 @@ static void inject_demo_tap(const sim_options_t *opt, int *stage, uint64_t elaps
     }
 }
 
+/**
+ * @brief 注入一次"按下 → 拖动 → 抬起"（验证音量滑块）。
+ *
+ * 时间线：200 ms 按下 → 每 20 ms 一步（steps 步，线性插值到终点）→ 最后一步后再 120 ms 抬起。
+ * 为什么一定要拖动而不是只点：LVGL 滑块的"点轨道跳变"行为各版本不一致，
+ * 只有真拖动才能证明"按住拖动确实连续改值、松手吸附 5 的倍数"这条链路。
+ *
+ * @param stage 0=未开始；1=已按下；2..(steps+1)=拖动中；steps+2=抬起完成
+ */
+static void inject_demo_drag(const sim_options_t *opt, int *stage, uint64_t elapsed_ms)
+{
+    if (!opt->has_drag) {
+        return;
+    }
+    const uint64_t t_press = 200;
+    const uint64_t t_move0 = 240;
+    const uint64_t t_release = t_move0 + (uint64_t)opt->drag_steps * 20u + 120u;
+    if (*stage == 0 && elapsed_ms >= t_press) {
+        push_mouse_event(SDL_MOUSEBUTTONDOWN, opt->drag_x1, opt->drag_y1);
+        *stage = 1;
+        return;
+    }
+    if (*stage >= 1 && *stage <= opt->drag_steps) {
+        const int step = *stage - 1;
+        const uint64_t due = t_move0 + (uint64_t)step * 20u;
+        if (elapsed_ms >= due) {
+            const int x = opt->drag_x1 + (opt->drag_x2 - opt->drag_x1) * (step + 1) / opt->drag_steps;
+            const int y = opt->drag_y1 + (opt->drag_y2 - opt->drag_y1) * (step + 1) / opt->drag_steps;
+            push_mouse_event(SDL_MOUSEMOTION, x, y);
+            (*stage)++;
+        }
+        return;
+    }
+    if (*stage == opt->drag_steps + 1 && elapsed_ms >= t_release) {
+        push_mouse_event(SDL_MOUSEBUTTONUP, opt->drag_x2, opt->drag_y2);
+        *stage = opt->drag_steps + 2;
+    }
+}
+
 /*────────────────────────────────────────────────────────────────────────────
  * 演示应用层：把 UI 事件翻译成气泡/情绪变化（真机上换成状态机 + bridge）
  *──────────────────────────────────────────────────────────────────────────*/
@@ -355,7 +418,7 @@ static ui_settings_state_t s_demo_settings = {
     .muted = false,
     .dim_s = 45,
     .bright = 100,
-    .led_on = true,
+    .led_level = 2,
     .wifi_ps = false,
     .batt_div = 5000,
     .batt_valid = true,
@@ -373,10 +436,9 @@ static void demo_on_settings_action(ui_set_action_t action, int delta, void *use
     static const int dim_steps[][2] = {{0, 0}, {15, 30}, {30, 60}, {45, 90}, {60, 180}, {120, 300}};
     switch (action) {
         case UI_SET_VOLUME:
-            s_demo_settings.volume += delta * 5;
-            if (s_demo_settings.volume < 0) s_demo_settings.volume = 0;
-            if (s_demo_settings.volume > 100) s_demo_settings.volume = 100;
-            if (s_demo_settings.muted && s_demo_settings.volume > 0) s_demo_settings.muted = false;
+            /* 滑块给绝对值：0 = 自动静音，拖出 0 = 自动解除静音。 */
+            s_demo_settings.volume = delta < 0 ? 0 : (delta > 100 ? 100 : delta);
+            s_demo_settings.muted = (s_demo_settings.volume == 0);
             break;
         case UI_SET_MUTE:
             s_demo_settings.muted = !s_demo_settings.muted;
@@ -397,7 +459,9 @@ static void demo_on_settings_action(ui_set_action_t action, int delta, void *use
             if (s_demo_settings.bright < 20) s_demo_settings.bright = 20;
             if (s_demo_settings.bright > 100) s_demo_settings.bright = 100;
             break;
-        case UI_SET_LED: s_demo_settings.led_on = !s_demo_settings.led_on; break;
+        case UI_SET_LED:
+            s_demo_settings.led_level = (delta >= 0 && delta <= 3) ? delta : 2;
+            break;
         case UI_SET_WIFI_PS: s_demo_settings.wifi_ps = !s_demo_settings.wifi_ps; break;
         case UI_SET_BATT_DIV:
             s_demo_settings.batt_div += delta * 100;
@@ -407,7 +471,7 @@ static void demo_on_settings_action(ui_set_action_t action, int delta, void *use
         case UI_SET_REBOOT:
         case UI_SET_RESET:
             s_demo_settings = (ui_settings_state_t){ .volume = s_demo_settings.volume,
-                .dim_s = 45, .bright = 100, .led_on = true, .batt_div = 5000,
+                .dim_s = 45, .bright = 100, .led_level = 2, .batt_div = 5000,
                 .batt_valid = true, .batt_adc_mv = 771, .batt_mv = 3855, .batt_percent = 51,
                 .info = "固件 M7 | ready | IP 10.217.235.164 | RSSI -17 dBm | ps=0" };
             break;
@@ -457,11 +521,13 @@ static int run_headless(const sim_options_t *opt)
 
     int swipe_stage = 0;
     int tap_stage = 0;
+    int drag_stage = 0;
     for (uint32_t i = 0; i < opt->frames; i++) {
         if (opt->demo_swipe) {
             inject_demo_swipe(&swipe_stage, (uint64_t)i * 16u);
         }
         inject_demo_tap(opt, &tap_stage, (uint64_t)i * 16u);
+        inject_demo_drag(opt, &drag_stage, (uint64_t)i * 16u);
         (void)sim_display_pump_events(); /* 消费合成事件（headless 下队列照常工作） */
         dsh_hal_delay_ms(16);
         ui_app_tick();
@@ -501,12 +567,14 @@ static int run_windowed(const sim_options_t *opt)
     uint32_t window_frames = 0;
     int swipe_stage = 0;
     int tap_stage = 0;
+    int drag_stage = 0;
 
     for (;;) {
         if (opt->demo_swipe) {
             inject_demo_swipe(&swipe_stage, SDL_GetTicks64() - start_ms);
         }
         inject_demo_tap(opt, &tap_stage, SDL_GetTicks64() - start_ms);
+        inject_demo_drag(opt, &drag_stage, SDL_GetTicks64() - start_ms);
         if (!sim_display_pump_events()) {
             dsh_hal_log(DSH_HAL_LOG_INFO, "sim", "window closed by user");
             break;

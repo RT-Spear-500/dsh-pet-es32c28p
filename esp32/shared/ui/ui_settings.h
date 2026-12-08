@@ -31,11 +31,11 @@ extern "C" {
 
 /** 设置条目动作（回调里 delta 的含义见各枚举注释）。 */
 typedef enum ui_set_action {
-    UI_SET_VOLUME = 0, /**< delta = +5 / -5（音量百分比步进） */
+    UI_SET_VOLUME = 0, /**< delta = 目标音量绝对值 0..100（滑块；0 = 应用层自动静音） */
     UI_SET_MUTE,       /**< delta 无意义（切换） */
     UI_SET_DIM,        /**< delta = +1 / -1（息屏档位轮换） */
     UI_SET_BRIGHT,     /**< delta = +10 / -10（常亮亮度百分比） */
-    UI_SET_LED,        /**< delta 无意义（切换状态灯） */
+    UI_SET_LED,        /**< delta = 目标档位 0..3（关/低/中/高，点按轮换） */
     UI_SET_WIFI_PS,    /**< delta 无意义（切换 WiFi 省电） */
     UI_SET_BATT_DIV,   /**< delta = ±1（应用层按 ±0.10 调分压比，5000 = 5.00:1） */
     UI_SET_REBOOT,     /**< delta 无意义（立即重启） */
@@ -49,7 +49,7 @@ typedef struct ui_settings_state {
     bool muted;
     int dim_s;           /**< 息屏秒数：0 = 常亮（不降亮度也不熄屏） */
     int bright;          /**< 常亮亮度百分比 10..100 */
-    bool led_on;
+    int led_level;       /**< 状态灯亮度档位 0..3（关/低/中/高） */
     bool wifi_ps;
     int batt_div;        /**< 分压比分母（分子固定 1000：5000 = 5.00:1） */
     bool batt_valid;     /**< 电池读数是否有效（决定第二行显示什么） */

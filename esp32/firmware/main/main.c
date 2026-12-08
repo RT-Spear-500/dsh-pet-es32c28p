@@ -205,7 +205,7 @@ static void settings_fill_state(ui_settings_state_t *st)
 
     st->dim_s = (int)cfg->dim_after_s;
     st->bright = (int)cfg->awake_pct;
-    st->led_on = cfg->led_on != 0;
+    st->led_level = (int)cfg->led_level;
     st->wifi_ps = cfg->wifi_ps != 0;
     st->batt_div = (int)cfg->batt_div;
 
@@ -241,7 +241,7 @@ static void settings_apply(void)
     const app_settings_t *cfg = app_settings_get();
     power_mgr_set_profile(cfg->awake_pct, (uint32_t)cfg->dim_after_s * 1000u,
                           (uint32_t)cfg->off_after_s * 1000u);
-    led_status_set_enabled(cfg->led_on != 0);
+    led_status_set_level(cfg->led_level);
     bsp_battery_set_divider((int)cfg->batt_div);
     net_link_set_wifi_ps(cfg->wifi_ps != 0);
     ui_stage_refresh_audio(); /* 音量可能刚从 NVS 恢复：同步右上角声音胶囊 */
@@ -261,17 +261,18 @@ static void on_settings_action(ui_set_action_t action, int delta, void *user)
 
     switch (action) {
         case UI_SET_VOLUME: {
-            dsh_hal_audio_state_t aud = {0};
-            dsh_hal_audio_get_state(&aud);
-            int v = aud.volume + delta * 5;
+            /* 滑块给的是**绝对值**（0..100）：0 = 自动静音，拖出 0 = 自动解除静音。 */
+            int v = delta;
             if (v < 0) {
                 v = 0;
             } else if (v > 100) {
                 v = 100;
             }
             dsh_hal_audio_set_volume(v);
-            if (aud.muted && v > 0) {
-                dsh_hal_audio_set_muted(false); /* 调音量隐含"我要听见" */
+            if (v == 0) {
+                dsh_hal_audio_set_muted(true);
+            } else {
+                dsh_hal_audio_set_muted(false);
             }
             ui_stage_refresh_audio();
             break;
@@ -306,13 +307,17 @@ static void on_settings_action(ui_set_action_t action, int delta, void *user)
             }
             break;
         }
-        case UI_SET_LED:
-            if (app_settings_set_led_on(!cfg->led_on)) {
+        case UI_SET_LED: {
+            static const char *const names[] = {"关", "低", "中", "高"};
+            if (app_settings_set_led_level(delta)) {
                 changed = true;
-                led_status_set_enabled(cfg->led_on != 0);
-                bubble_show(cfg->led_on ? "状态灯已打开" : "状态灯已关闭", BUBBLE_SRC_LOCAL);
+                led_status_set_level(cfg->led_level);
+                char note[24];
+                snprintf(note, sizeof(note), "状态灯：%s", names[cfg->led_level]);
+                bubble_show(note, BUBBLE_SRC_LOCAL);
             }
             break;
+        }
         case UI_SET_WIFI_PS:
             if (app_settings_set_wifi_ps(!cfg->wifi_ps)) {
                 changed = true;
@@ -349,11 +354,12 @@ static void on_settings_action(ui_set_action_t action, int delta, void *user)
         app_settings_save();
         settings_refresh_ui();
     }
+    static const char *const kLedNames[] = {"关", "低", "中", "高"};
     ESP_LOGI(TAG, "[settings] 动作=%d delta=%d → 音量 %d%%（%s），息屏 %u/%u s，亮度 %u%%，灯 %s，"
                   "WiFi 省电 %s，分压比 %u/1000%s",
              (int)action, delta, audio_out_get_volume(), audio_out_is_muted() ? "静音" : "有声",
              (unsigned)cfg->dim_after_s, (unsigned)cfg->off_after_s, (unsigned)cfg->awake_pct,
-             cfg->led_on ? "开" : "关", cfg->wifi_ps ? "开" : "关", (unsigned)cfg->batt_div,
+             kLedNames[cfg->led_level], cfg->wifi_ps ? "开" : "关", (unsigned)cfg->batt_div,
              changed ? "，已保存" : "");
 }
 
@@ -791,7 +797,7 @@ static void power_off_graceful(void)
 
     vTaskDelay(pdMS_TO_TICKS(1200)); /* 让气泡至少显示出来（用户知道不是死机） */
     bsp_display_set_brightness(0);
-    led_status_set_enabled(false);
+    led_status_set_level(LED_LEVEL_OFF);
     dsh_hal_led_set(0, 0, 0);
     ESP_LOGW(TAG, "[bat] 关机完成 → deep sleep（按 EN/KEY1 复位重新开机）");
     esp_deep_sleep_start();

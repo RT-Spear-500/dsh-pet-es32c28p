@@ -33,6 +33,14 @@
 #define SET_BTN_PLUS_X (SET_CONTENT_W - SET_BTN_W - 4)
 #define SET_BTN_MINUS_X (SET_BTN_PLUS_X - SET_BTN_W - 4)
 #define SET_TOGGLE_X (SET_CONTENT_W - SET_TOGGLE_W - 4)
+#define SET_SLIDER_X 54
+#define SET_SLIDER_W 158
+#define SET_SLIDER_H 18        /* 控件高度 = 旋钮直径（LVGL 滑块按控件高度算旋钮） */
+#define SET_SLIDER_PAD 5       /* 上下留白，让轨道只有 8 px 粗 */
+#define SET_SLIDER_TRACK_H (SET_SLIDER_H - 2 * SET_SLIDER_PAD)
+#define SET_SLIDER_Y ((SET_ROW_H - SET_SLIDER_H) / 2)
+#define SET_VOL_VAL_X 222
+#define SET_VOL_VAL_W (SET_CONTENT_W - SET_VOL_VAL_X - 6)
 
 /** 内部字段 id（只用于找控件，不是业务状态）。 */
 typedef enum {
@@ -51,6 +59,8 @@ typedef enum {
 static lv_obj_t *s_root;
 static lv_obj_t *s_content;
 static lv_obj_t *s_val[F_COUNT];
+static lv_obj_t *s_vol_slider;
+static int s_vol_sent = -1; /**< 上一次回调出去的量化音量（避免每像素都打回调/NVS） */
 static ui_settings_state_t s_state;
 static bool s_created;
 static bool s_visible;
@@ -160,6 +170,66 @@ static void format_dim(char *buf, size_t len, int dim_s)
     }
 }
 
+/** 音量滑块：0..100，但只按 5 的整数倍上报；<=2 归 0（滑到最左 = 自动静音）。 */
+static int volume_quantize(int raw)
+{
+    if (raw <= 2) {
+        return 0;
+    }
+    const int q = ((raw + 2) / 5) * 5;
+    return q > 100 ? 100 : q;
+}
+
+static void vol_label_update(int q)
+{
+    char line[16];
+    if (q == 0) {
+        snprintf(line, sizeof(line), "静音");
+    } else {
+        snprintf(line, sizeof(line), "%d", q);
+    }
+    if (s_val[F_VOLUME] != NULL) {
+        lv_label_set_text(s_val[F_VOLUME], line);
+    }
+}
+
+static void vol_slider_changed_cb(lv_event_t *e)
+{
+    lv_obj_t *slider = lv_event_get_target(e);
+    const int q = volume_quantize(lv_slider_get_value(slider));
+    vol_label_update(q);
+    if (q != s_vol_sent) {
+        s_vol_sent = q;
+        if (s_action_cb != NULL) {
+            s_action_cb(UI_SET_VOLUME, q, s_action_user);
+        }
+    }
+}
+
+static void vol_slider_released_cb(lv_event_t *e)
+{
+    lv_obj_t *slider = lv_event_get_target(e);
+    const int q = volume_quantize(lv_slider_get_value(slider));
+    lv_slider_set_value(slider, q, LV_ANIM_OFF); /* 松手吸附到 5 的整数倍 */
+    vol_label_update(q);
+}
+
+/** 状态灯：点按在 关→低→中→高→关 之间轮换（不需要滑块）。 */
+static const char *const kLedLevelNames[] = {"关", "低", "中", "高"};
+
+static void led_level_clicked_cb(lv_event_t *e)
+{
+    (void)e;
+    int next = (s_state.led_level + 1) % 4;
+    s_state.led_level = next;
+    if (s_val[F_LED] != NULL) {
+        lv_label_set_text(s_val[F_LED], kLedLevelNames[next]);
+    }
+    if (s_action_cb != NULL) {
+        s_action_cb(UI_SET_LED, next, s_action_user);
+    }
+}
+
 static void refresh_labels(void)
 {
     char line[96];
@@ -167,9 +237,14 @@ static void refresh_labels(void)
         return;
     }
 
-    if (s_val[F_VOLUME] != NULL) {
-        snprintf(line, sizeof(line), "%d", s_state.volume);
-        lv_label_set_text(s_val[F_VOLUME], line);
+    /* 音量：拖动过程中不要用外部状态回填，否则滑块会被每 450 ms 的刷新拽回去 */
+    if (s_vol_slider != NULL && !lv_obj_has_state(s_vol_slider, LV_STATE_PRESSED)) {
+        const int q = s_state.volume;
+        if (lv_slider_get_value(s_vol_slider) != q) {
+            lv_slider_set_value(s_vol_slider, q, LV_ANIM_OFF);
+        }
+        s_vol_sent = q;
+        vol_label_update(q);
     }
     if (s_val[F_MUTE] != NULL) {
         lv_label_set_text(s_val[F_MUTE], s_state.muted ? "静音中" : "有声");
@@ -183,7 +258,11 @@ static void refresh_labels(void)
         lv_label_set_text(s_val[F_BRIGHT], line);
     }
     if (s_val[F_LED] != NULL) {
-        lv_label_set_text(s_val[F_LED], s_state.led_on ? "开" : "关");
+        int lv = s_state.led_level;
+        if (lv < 0 || lv > 3) {
+            lv = 2;
+        }
+        lv_label_set_text(s_val[F_LED], kLedLevelNames[lv]);
     }
     if (s_val[F_WIFI_PS] != NULL) {
         lv_label_set_text(s_val[F_WIFI_PS], s_state.wifi_ps ? "开" : "关");
@@ -271,12 +350,31 @@ void ui_settings_create(lv_obj_t *parent)
     lv_obj_set_scroll_dir(s_content, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(s_content, LV_SCROLLBAR_MODE_OFF);
 
-    /* 声音 / 静音 */
+    /* 声音（滑块：0 = 自动静音；松手吸附 5 的整数倍）/ 静音 */
     {
         lv_obj_t *row = make_row("声音");
-        make_value(row, F_VOLUME, SET_VAL_X, SET_VAL_W);
-        make_button(row, SET_BTN_MINUS_X, SET_BTN_W, "-", UI_SET_VOLUME, -1);
-        make_button(row, SET_BTN_PLUS_X, SET_BTN_W, "+", UI_SET_VOLUME, +1);
+        s_vol_slider = lv_slider_create(row);
+        lv_obj_set_pos(s_vol_slider, SET_SLIDER_X, SET_SLIDER_Y);
+        lv_obj_set_size(s_vol_slider, SET_SLIDER_W, SET_SLIDER_H);
+        lv_slider_set_range(s_vol_slider, 0, 100);
+        lv_slider_set_value(s_vol_slider, s_state.volume, LV_ANIM_OFF);
+        lv_obj_set_style_pad_top(s_vol_slider, SET_SLIDER_PAD, LV_PART_MAIN);
+        lv_obj_set_style_pad_bottom(s_vol_slider, SET_SLIDER_PAD, LV_PART_MAIN);
+        lv_obj_set_style_pad_left(s_vol_slider, 0, LV_PART_MAIN);
+        lv_obj_set_style_pad_right(s_vol_slider, 0, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(s_vol_slider, lv_color_hex(UI_COLOR_PANEL_HI_2), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(s_vol_slider, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_radius(s_vol_slider, SET_SLIDER_TRACK_H / 2, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(s_vol_slider, lv_color_hex(UI_COLOR_ACCENT), LV_PART_INDICATOR);
+        lv_obj_set_style_bg_opa(s_vol_slider, LV_OPA_COVER, LV_PART_INDICATOR);
+        lv_obj_set_style_radius(s_vol_slider, SET_SLIDER_TRACK_H / 2, LV_PART_INDICATOR);
+        lv_obj_set_style_bg_color(s_vol_slider, lv_color_hex(UI_COLOR_INK), LV_PART_KNOB);
+        lv_obj_set_style_bg_opa(s_vol_slider, LV_OPA_COVER, LV_PART_KNOB);
+        lv_obj_set_style_radius(s_vol_slider, SET_SLIDER_H / 2, LV_PART_KNOB);
+        lv_obj_set_ext_click_area(s_vol_slider, 10); /* 行高只有 30，扩大触摸命中 */
+        lv_obj_add_event_cb(s_vol_slider, vol_slider_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
+        lv_obj_add_event_cb(s_vol_slider, vol_slider_released_cb, LV_EVENT_RELEASED, NULL);
+        make_value(row, F_VOLUME, SET_VOL_VAL_X, SET_VOL_VAL_W);
     }
     {
         lv_obj_t *row = make_row("静音");
@@ -299,9 +397,25 @@ void ui_settings_create(lv_obj_t *parent)
     }
     {
         lv_obj_t *row = make_row("状态灯");
-        make_button(row, SET_TOGGLE_X, SET_TOGGLE_W, "开", UI_SET_LED, 0);
-        s_val[F_LED] = lv_obj_get_child(row, lv_obj_get_child_count(row) - 1);
-        s_val[F_LED] = lv_obj_get_child(s_val[F_LED], 0);
+        lv_obj_t *btn = lv_obj_create(row);
+        lv_obj_remove_style_all(btn);
+        lv_obj_set_pos(btn, SET_TOGGLE_X, SET_BTN_Y);
+        lv_obj_set_size(btn, SET_TOGGLE_W, SET_BTN_H);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(UI_COLOR_PANEL_HI_2), 0);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(btn, 8, 0);
+        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_set_style_border_color(btn, lv_color_hex(UI_COLOR_LINE), 0);
+        lv_obj_set_style_border_opa(btn, 140, 0);
+        lv_obj_set_style_pad_all(btn, 0, 0);
+        lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(btn, led_level_clicked_cb, LV_EVENT_CLICKED, NULL);
+        s_val[F_LED] = make_label(btn, ui_fonts.small, UI_COLOR_INK);
+        lv_obj_set_size(s_val[F_LED], SET_TOGGLE_W, SET_BTN_H);
+        lv_obj_set_style_text_align(s_val[F_LED], LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(s_val[F_LED], kLedLevelNames[s_state.led_level]);
+        lv_obj_center(s_val[F_LED]);
     }
     {
         lv_obj_t *row = make_row("WiFi 省电");

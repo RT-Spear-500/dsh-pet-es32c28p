@@ -31,7 +31,7 @@ typedef struct app_settings {
     uint8_t awake_pct;   /**< 常亮亮度 20..100（默认 100） */
     uint16_t dim_after_s; /**< 无操作多久降亮度（秒；0 = 不降） */
     uint16_t off_after_s; /**< 无操作多久全灭（秒；0 = 不灭；必须 >= dim_after_s） */
-    uint8_t led_on;      /**< 板载 RGB 状态灯开关 */
+    uint8_t led_level;   /**< 板载 RGB 状态灯亮度档位：0=关 1=低 2=中 3=高（默认 2） */
     uint8_t wifi_ps;     /**< WiFi 省电（1 = WIFI_PS_MIN_MODEM，0 = NONE） */
     uint16_t batt_div;   /**< 电池分压比分母（NUM=1000：5000 = 5.00:1） */
 } app_settings_t;
@@ -53,7 +53,7 @@ void app_settings_reset(void);
 bool app_settings_set_awake_pct(int pct);
 bool app_settings_set_dim_s(int seconds);
 bool app_settings_set_off_s(int seconds);
-bool app_settings_set_led_on(bool on);
+bool app_settings_set_led_level(int level);
 bool app_settings_set_wifi_ps(bool on);
 bool app_settings_set_batt_div(int divider);
 

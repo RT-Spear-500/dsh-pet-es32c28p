@@ -17,20 +17,23 @@ static const char *TAG = "cfg";
 #define CFG_KEY_AWAKE "awake"
 #define CFG_KEY_DIM "dim_s"
 #define CFG_KEY_OFF "off_s"
-#define CFG_KEY_LED "led"
+#define CFG_KEY_LED "led"        /* 旧键（bool 开关）：只用于迁移到 CFG_KEY_LEDLVL */
+#define CFG_KEY_LEDLVL "ledlvl" /* 新键：状态灯亮度档位 0..3 */
 #define CFG_KEY_WIPS "wips"
 #define CFG_KEY_BDIV "bdiv"
 #define CFG_KEY_VALID "ok"
 
-/** 默认值：与第 14 批的硬编码行为一致（100% / 45 s 暗 / 90 s 灭 / 灯开 / 省电关 / 5:1）。 */
+/** 默认值：与第 14 批的硬编码行为一致（100% / 45 s 暗 / 90 s 灭 / 灯中档 / 省电关 / 5:1）。 */
 static const app_settings_t kDefaults = {
     .awake_pct = 100,
     .dim_after_s = 45,
     .off_after_s = 90,
-    .led_on = 1,
+    .led_level = 2,
     .wifi_ps = 0,
     .batt_div = 5000,
 };
+
+static const char *const kLedLevelNames[] = {"关", "低", "中", "高"};
 
 /** 息屏档位：{dim_s, off_s}；0 = 该级不生效。90 s 全灭是默认（够看完一屏气泡）。 */
 static const int kDimSteps[APP_DIM_STEPS][2] = {
@@ -77,7 +80,9 @@ static void normalize(void)
         s_cfg.off_after_s < s_cfg.dim_after_s) {
         s_cfg.off_after_s = s_cfg.dim_after_s;
     }
-    s_cfg.led_on = (s_cfg.led_on != 0) ? 1 : 0;
+    if (s_cfg.led_level > 3) {
+        s_cfg.led_level = 3;
+    }
     s_cfg.wifi_ps = (s_cfg.wifi_ps != 0) ? 1 : 0;
     s_cfg.batt_div = clamp_u16(s_cfg.batt_div, 1000, 20000);
 }
@@ -106,7 +111,12 @@ const app_settings_t *app_settings_load(void)
         if (nvs_get_u8(h, CFG_KEY_AWAKE, &u8v) == ESP_OK) s_cfg.awake_pct = u8v;
         if (nvs_get_u16(h, CFG_KEY_DIM, &u16v) == ESP_OK) s_cfg.dim_after_s = u16v;
         if (nvs_get_u16(h, CFG_KEY_OFF, &u16v) == ESP_OK) s_cfg.off_after_s = u16v;
-        if (nvs_get_u8(h, CFG_KEY_LED, &u8v) == ESP_OK) s_cfg.led_on = u8v;
+        if (nvs_get_u8(h, CFG_KEY_LEDLVL, &u8v) == ESP_OK) {
+            s_cfg.led_level = u8v;
+        } else if (nvs_get_u8(h, CFG_KEY_LED, &u8v) == ESP_OK) {
+            /* 兼容第 15 批的 bool 键：以前"开"=满亮度，迁移成"高"；关仍是关。 */
+            s_cfg.led_level = (u8v != 0) ? 3 : 0;
+        }
         if (nvs_get_u8(h, CFG_KEY_WIPS, &u8v) == ESP_OK) s_cfg.wifi_ps = u8v;
         if (nvs_get_u16(h, CFG_KEY_BDIV, &u16v) == ESP_OK) s_cfg.batt_div = u16v;
     }
@@ -114,7 +124,7 @@ const app_settings_t *app_settings_load(void)
     normalize();
     ESP_LOGI(TAG, "设置已载入（%s）：亮度 %u%%，息屏 %u/%u s，灯 %s，WiFi 省电 %s，分压比 %u/1000",
              have_valid ? "已保存" : "默认", (unsigned)s_cfg.awake_pct, (unsigned)s_cfg.dim_after_s,
-             (unsigned)s_cfg.off_after_s, s_cfg.led_on ? "开" : "关", s_cfg.wifi_ps ? "开" : "关",
+             (unsigned)s_cfg.off_after_s, kLedLevelNames[s_cfg.led_level], s_cfg.wifi_ps ? "开" : "关",
              (unsigned)s_cfg.batt_div);
     return &s_cfg;
 }
@@ -132,7 +142,8 @@ void app_settings_save(void)
     nvs_set_u8(h, CFG_KEY_AWAKE, s_cfg.awake_pct);
     nvs_set_u16(h, CFG_KEY_DIM, s_cfg.dim_after_s);
     nvs_set_u16(h, CFG_KEY_OFF, s_cfg.off_after_s);
-    nvs_set_u8(h, CFG_KEY_LED, s_cfg.led_on);
+    nvs_set_u8(h, CFG_KEY_LEDLVL, s_cfg.led_level);
+    nvs_set_u8(h, CFG_KEY_LED, s_cfg.led_level != 0 ? 1 : 0); /* 旧固件回滚时仍能读 */
     nvs_set_u8(h, CFG_KEY_WIPS, s_cfg.wifi_ps);
     nvs_set_u16(h, CFG_KEY_BDIV, s_cfg.batt_div);
     const esp_err_t err = nvs_commit(h);
@@ -182,13 +193,16 @@ bool app_settings_set_off_s(int seconds)
     return true;
 }
 
-bool app_settings_set_led_on(bool on)
+bool app_settings_set_led_level(int level)
 {
-    const uint8_t v = on ? 1 : 0;
-    if (v == s_cfg.led_on) {
+    uint8_t v = (uint8_t)level;
+    if (v > 3) {
+        v = 3;
+    }
+    if (v == s_cfg.led_level) {
         return false;
     }
-    s_cfg.led_on = v;
+    s_cfg.led_level = v;
     return true;
 }
 

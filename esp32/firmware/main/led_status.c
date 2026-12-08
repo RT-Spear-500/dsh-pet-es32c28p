@@ -10,6 +10,8 @@
  *     "它现在开心吗"更重要。
  *   - **亮度上限 170**：单颗 WS2812B 满亮能到 20 mA/通道，贴着屏幕会晃眼；
  *     状态灯只要"能看见颜色"，不要"照亮桌面"。
+ *   - **亮度档位**：关/低(35%)/中(70%)/高(100%) 统一乘在峰值上，只改亮度不改色；
+ *     设置页点击切换，持久化在 app_settings（默认"中"）。
  *   - 呼吸用三角波（0→峰值→0），整数运算；周期/hi/lo 都在表里，改表即可调。
  */
 #include "led_status.h"
@@ -67,7 +69,10 @@ static const char *const kModeNames[LED_MODE_COUNT] = {
     "boot", "connecting", "idle", "thinking", "working", "happy", "listening", "speaking", "sleeping",
 };
 
-static bool s_enabled = true;
+/** 各档位对峰值的缩放（千分比）；OFF 用 0，且 tick 在 OFF 时直接早退。 */
+static const uint16_t kLevelScale[LED_LEVEL_COUNT] = {0, 350, 700, 1000};
+
+static uint8_t s_level = LED_LEVEL_MID;
 
 static struct {
     int64_t boot_us;
@@ -78,20 +83,26 @@ static struct {
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
-void led_status_set_enabled(bool on)
+void led_status_set_level(uint8_t level)
 {
-    if (s_enabled == on) {
+    if (level >= LED_LEVEL_COUNT) {
+        level = LED_LEVEL_MID;
+    }
+    if (s_level == level) {
         return;
     }
-    s_enabled = on;
-    s_led.mode_valid = false; /* 重新开灯时立刻刷一帧 */
-    if (!on) {
+    s_level = level;
+    s_led.mode_valid = false; /* 换档立刻刷一帧，不等节流 */
+    if (level == LED_LEVEL_OFF) {
         dsh_hal_led_set(0, 0, 0);
     }
-    ESP_LOGI(TAG, "状态灯 → %s", on ? "开" : "关");
+    static const char *const names[LED_LEVEL_COUNT] = {"关", "低", "中", "高"};
+    ESP_LOGI(TAG, "状态灯 → %s（峰值缩放 %u‰）", names[level], (unsigned)kLevelScale[level]);
 }
 
-bool led_status_enabled(void) { return s_enabled; }
+uint8_t led_status_get_level(void) { return s_level; }
+
+bool led_status_enabled(void) { return s_level != LED_LEVEL_OFF; }
 
 void led_status_init(void)
 {
@@ -164,7 +175,7 @@ static uint8_t scale_channel(uint8_t peak, uint16_t permille)
 
 void led_status_tick(const led_status_input_t *in)
 {
-    if (!s_enabled) {
+    if (s_level == LED_LEVEL_OFF) {
         return;
     }
     const uint32_t now = now_ms();
@@ -200,6 +211,8 @@ void led_status_tick(const led_status_input_t *in)
     } else {
         brightness = breathe_permille(now, st);
     }
+    const uint32_t level_scale = kLevelScale[s_level];
+    brightness = (uint16_t)(((uint32_t)brightness * level_scale) / 1000);
     dsh_hal_led_set(scale_channel(st->r, brightness), scale_channel(st->g, brightness),
                     scale_channel(st->b, brightness));
 }

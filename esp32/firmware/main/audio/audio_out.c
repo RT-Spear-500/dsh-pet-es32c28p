@@ -51,6 +51,16 @@ static const char *TAG = "audio";
 #define AUDIO_TARGET_PEAK 24000 /* 归一化目标峰值（约 -2.7 dBFS），响但不削顶 */
 #define AUDIO_DEFAULT_VOLUME 80 /* 音量：归一化后 80 比原来的 70 明显更清亮 */
 
+/* ─────────── 软件音量（v2） ───────────
+ * 之前音量直接写 ES8311 的 DAC 数字音量寄存器（REG32，0.5 dB/step）：
+ *   - 每次 ±5% 就是一次 2.5 dB 的硬台阶，正在出声时能听到"拉链/咔"；
+ *   - 拖动滑块会一秒内连写好几次 I2C，台阶更密。
+ * 现在改成：**codec DAC 固定在 0 dB（最大解析力），音量在 I2S 写之前用
+ * 32 位定点增益做**，并按块斜坡（~100 ms 到目标），拖动/点按都不会有台阶声。
+ * 0 档由应用层转成静音，这里增益为 0 兜底（不会漏音）。 */
+#define AUDIO_VOL_MIN_DB (-50.0f) /* 音量 0 档的 dB（100 档 = 0 dB）；0 档另有静音兜底 */
+#define AUDIO_VOL_RAMP_BLOCKS 6   /* 每块约 16 ms：6 块 ≈ 100 ms 平滑到位 */
+
 /** 音效数据（单声道 s16）。src 指向 PSRAM（卡里读的）或 flash（内嵌兜底）。 */
 typedef struct {
     const int16_t *pcm;
@@ -74,8 +84,13 @@ static volatile int s_want = -1;     /**< 可打断当前播放的请求（按�
 static volatile bool s_want_release; /**< 排队中的松手音：等当前音效播完再放，不打断 */
 static int64_t s_press_us;           /**< 按下音开播时刻（算"固定间隔"用，只给日志） */
 static TaskHandle_t s_task;
-static int s_volume = AUDIO_DEFAULT_VOLUME;
-static bool s_muted = false; /**< 用户静音开关（NVS 持久化在 hal_esp32.c） */
+static volatile int s_volume = AUDIO_DEFAULT_VOLUME; /**< 用户目标音量（0..100） */
+static bool s_muted = false;                    /**< 用户静音开关（NVS 持久化在 hal_esp32.c） */
+static int32_t s_gain_q15 = 32768;              /**< 当前生效的软件增益 Q15（1.0 = 32768） */
+static bool s_out_active;                       /**< 音频任务是否正在出声（起播吸附 / 中途斜坡） */
+
+/* 软件音量工具（定义在播放路径之前，init 里也要用） */
+static int32_t volume_to_gain_q15(int volume);
 
 /* ─────────── 流式 PCM 播放（TTS 下行，protocol.md §5 kind=0x02）───────────
  *
@@ -344,9 +359,67 @@ static esp_err_t codec_init(void)
         ESP_LOGE(TAG, "esp_codec_dev_open 失败：%d", err);
         return ESP_FAIL;
     }
-    esp_codec_dev_set_out_vol(s_dev, s_volume);
+    esp_codec_dev_set_out_vol(s_dev, 100); /* codec 固定 0 dB：音量全走软件增益 */
+    s_gain_q15 = volume_to_gain_q15(s_volume);
     esp_codec_dev_set_out_mute(s_dev, true); /* 空闲静音，出声前再解除（避免功放底噪） */
     return ESP_OK;
+}
+
+/*─────────────────────────── 软件音量（见文件顶部说明）───────────────────────────*/
+
+/** 音量百分比 → 线性增益 Q15（0..100 → -50..0 dB，线性 dB 曲线）。 */
+static int32_t volume_to_gain_q15(int volume)
+{
+    if (volume <= 0) {
+        return 0;
+    }
+    const float db = AUDIO_VOL_MIN_DB + (float)volume * (50.0f / 100.0f);
+    const float gain = powf(10.0f, db / 20.0f);
+    int32_t q = (int32_t)(gain * 32768.0f + 0.5f);
+    return q > 32768 ? 32768 : q;
+}
+
+/**
+ * @brief 把整块 PCM 乘上当前软件增益（原地）。
+ *
+ * 起播第一块直接吸附到目标增益（不然每个音效开头 100 ms 都是淡入，鸭子叫变轻）；
+ * 播放中途增益变化才走斜坡，拖动音量条听到的是平滑过渡，不是台阶。
+ */
+static void volume_apply_block(int16_t *buf, size_t samples)
+{
+    const int32_t target = volume_to_gain_q15(s_volume);
+    if (!s_out_active) {
+        s_gain_q15 = target;
+        s_out_active = true;
+    } else {
+        const int32_t diff = target - s_gain_q15;
+        if (diff != 0) {
+            int32_t step = diff / AUDIO_VOL_RAMP_BLOCKS;
+            if (step == 0) {
+                step = (diff > 0) ? 1 : -1;
+            }
+            s_gain_q15 += step;
+        }
+    }
+    const int32_t g = s_gain_q15;
+    if (g <= 0) {
+        memset(buf, 0, samples * sizeof(int16_t));
+        return;
+    }
+    if (g >= 32768) {
+        return;
+    }
+    for (size_t i = 0; i < samples; i++) {
+        const int32_t v = buf[i];
+        int32_t s = v * g + (v >= 0 ? 16384 : -16384); /* +0.5 LSB 四舍五入 */
+        s >>= 15;
+        if (s > 32767) {
+            s = 32767;
+        } else if (s < -32768) {
+            s = -32768;
+        }
+        buf[i] = (int16_t)s;
+    }
 }
 
 /**
@@ -375,6 +448,7 @@ static void play_one(const sound_t *s)
             buf[i * 2] = v;
             buf[i * 2 + 1] = v;
         }
+        volume_apply_block(buf, n * AUDIO_CHANNELS);
         const int bytes = (int)(n * AUDIO_CHANNELS * AUDIO_BYTES_PER_SAMPLE);
         const int wrote = esp_codec_dev_write(s_dev, buf, bytes);
         if (wrote < 0) {
@@ -456,6 +530,7 @@ static bool stream_write_block(void)
                (take - first) * AUDIO_CHANNELS * sizeof(int16_t));
     }
 
+    volume_apply_block(buf, take * AUDIO_CHANNELS);
     const int bytes = (int)(take * AUDIO_CHANNELS * AUDIO_BYTES_PER_SAMPLE);
     const int wrote = esp_codec_dev_write(s_dev, buf, bytes);
     if (wrote < 0) {
@@ -716,6 +791,7 @@ static void audio_task(void *arg)
         }
 
         /* 没活了：关功放（空闲底噪），并给这一段流式播放收尾打一行日志 */
+        s_out_active = false;
         if (output_on) {
             esp_codec_dev_set_out_mute(s_dev, true);
             output_on = false;
@@ -788,8 +864,8 @@ esp_err_t audio_out_init(void)
     }
     s_ready = true;
 
-    ESP_LOGI(TAG, "音频就绪：%d Hz / 立体声 / 音量 %d（ES8311 @0x18）%s", AUDIO_SAMPLE_RATE, s_volume,
-             s_stream_ring != NULL ? "，流式 PCM 环 512 ms" : "");
+    ESP_LOGI(TAG, "音频就绪：%d Hz / 立体声 / 音量 %d（软件增益，codec 固定 0 dB；ES8311 @0x18）%s",
+             AUDIO_SAMPLE_RATE, s_volume, s_stream_ring != NULL ? "，流式 PCM 环 512 ms" : "");
     return ESP_OK;
 }
 
@@ -836,11 +912,9 @@ void audio_out_set_volume(int volume)
         volume = 100;
     }
     s_volume = volume;
-    if (s_ready) {
-        /* 静音期间不动 codec 音量：避免"调音量顺带出声"的意外。 */
-        if (!s_muted) {
-            esp_codec_dev_set_out_vol(s_dev, s_volume);
-        }
+    /* 没在出声时直接吸附（下次起播第一块本来也会吸附，这里只是让状态一致）。 */
+    if (!s_out_active) {
+        s_gain_q15 = volume_to_gain_q15(volume);
     }
 }
 
@@ -854,11 +928,9 @@ void audio_out_set_muted(bool muted)
         return;
     }
     /* 硬件层面也压住：静音瞬间要立刻没声（软件丢弃只挡新的音效，
-     * 正在播的那一段还得靠 codec mute 截断）。 */
+     * 正在播的那一段还得靠 codec mute 截断）。
+     * 音量已改软件增益，codec 固定 0 dB，解除静音不需要再写音量寄存器。 */
     esp_codec_dev_set_out_mute(s_dev, muted);
-    if (!muted) {
-        esp_codec_dev_set_out_vol(s_dev, s_volume);
-    }
     ESP_LOGI(TAG, "静音：%s（音量 %d）", muted ? "开" : "关", s_volume);
 }
 
@@ -1062,8 +1134,8 @@ void audio_in_selftest_echo(int ms)
      *
      * 激励必须在**另一个任务**里放：录制这边读 I2S 是阻塞的，本任务放音会
      * 让 RX DMA 溢出（4×256 帧 ≈ 64 ms），录到的就不是同一时刻的声音了。 */
-    const int saved_volume = s_volume;
-    esp_codec_dev_set_out_vol(s_dev, 100);
+    const int saved_volume = audio_out_get_volume();
+    audio_out_set_volume(100);
     TaskHandle_t tone = NULL;
     xTaskCreatePinnedToCore(tone_task, "selftest_tone", 3072, NULL, 3, &tone, 0);
     int32_t peak_before_tone = 0;
@@ -1094,7 +1166,7 @@ void audio_in_selftest_echo(int ms)
     if (tone != NULL) {
         vTaskDelete(tone);
     }
-    esp_codec_dev_set_out_vol(s_dev, saved_volume);
+    audio_out_set_volume(saved_volume);
     const double rms = n_samples ? sqrt(sumsq / (double)n_samples) : 0.0;
     ESP_LOGI(TAG, "回声自检：录 %d 帧，音量 100 + 真实音效激励，左槽峰值 %d（前半段无激励时 %d），RMS %.0f",
              frames_done, (int)peak, (int)peak_before_tone, rms);
