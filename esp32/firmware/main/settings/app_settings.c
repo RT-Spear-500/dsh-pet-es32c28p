@@ -1,0 +1,243 @@
+/**
+ * @file app_settings.c
+ * @brief 板载设置持久化（NVS）：默认值、夹紧、读写。
+ */
+
+#include "app_settings.h"
+
+#include <stddef.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "nvs.h"
+
+static const char *TAG = "cfg";
+
+#define CFG_NS "pet_cfg"
+#define CFG_KEY_AWAKE "awake"
+#define CFG_KEY_DIM "dim_s"
+#define CFG_KEY_OFF "off_s"
+#define CFG_KEY_LED "led"
+#define CFG_KEY_WIPS "wips"
+#define CFG_KEY_BDIV "bdiv"
+#define CFG_KEY_VALID "ok"
+
+/** 默认值：与第 14 批的硬编码行为一致（100% / 45 s 暗 / 90 s 灭 / 灯开 / 省电关 / 5:1）。 */
+static const app_settings_t kDefaults = {
+    .awake_pct = 100,
+    .dim_after_s = 45,
+    .off_after_s = 90,
+    .led_on = 1,
+    .wifi_ps = 0,
+    .batt_div = 5000,
+};
+
+/** 息屏档位：{dim_s, off_s}；0 = 该级不生效。90 s 全灭是默认（够看完一屏气泡）。 */
+static const int kDimSteps[APP_DIM_STEPS][2] = {
+    {0, 0},   /* 常亮 */
+    {15, 30}, /* 快速省电 */
+    {30, 60}, /* 比默认略快 */
+    {45, 90}, /* 默认 */
+    {60, 180},
+    {120, 300},
+};
+
+static app_settings_t s_cfg;
+static bool s_loaded;
+
+static uint8_t clamp_u8(int v, int lo, int hi)
+{
+    if (v < lo) {
+        v = lo;
+    }
+    if (v > hi) {
+        v = hi;
+    }
+    return (uint8_t)v;
+}
+
+static uint16_t clamp_u16(int v, int lo, int hi)
+{
+    if (v < lo) {
+        v = lo;
+    }
+    if (v > hi) {
+        v = hi;
+    }
+    return (uint16_t)v;
+}
+
+/** dim/off 成对夹紧：off 为 0 表示不熄屏；否则 off 必须不小于 dim（允许 dim=0 + off>0 = 直接熄屏）。 */
+static void normalize(void)
+{
+    s_cfg.awake_pct = clamp_u8(s_cfg.awake_pct, 20, 100);
+    s_cfg.dim_after_s = clamp_u16(s_cfg.dim_after_s, 0, 3600);
+    s_cfg.off_after_s = clamp_u16(s_cfg.off_after_s, 0, 7200);
+    if (s_cfg.off_after_s != 0 && s_cfg.dim_after_s != 0 &&
+        s_cfg.off_after_s < s_cfg.dim_after_s) {
+        s_cfg.off_after_s = s_cfg.dim_after_s;
+    }
+    s_cfg.led_on = (s_cfg.led_on != 0) ? 1 : 0;
+    s_cfg.wifi_ps = (s_cfg.wifi_ps != 0) ? 1 : 0;
+    s_cfg.batt_div = clamp_u16(s_cfg.batt_div, 1000, 20000);
+}
+
+const app_settings_t *app_settings_load(void)
+{
+    if (s_loaded) {
+        return &s_cfg;
+    }
+    s_cfg = kDefaults;
+    s_loaded = true;
+
+    nvs_handle_t h;
+    if (nvs_open(CFG_NS, NVS_READONLY, &h) != ESP_OK) {
+        ESP_LOGI(TAG, "没有已保存的设置，使用默认值（亮度 %u%%，息屏 %u/%u s，分压比 %u/1000）",
+                 (unsigned)s_cfg.awake_pct, (unsigned)s_cfg.dim_after_s,
+                 (unsigned)s_cfg.off_after_s, (unsigned)s_cfg.batt_div);
+        return &s_cfg;
+    }
+
+    uint8_t valid = 0;
+    const bool have_valid = (nvs_get_u8(h, CFG_KEY_VALID, &valid) == ESP_OK && valid == 1);
+    if (have_valid) {
+        uint8_t u8v = 0;
+        uint16_t u16v = 0;
+        if (nvs_get_u8(h, CFG_KEY_AWAKE, &u8v) == ESP_OK) s_cfg.awake_pct = u8v;
+        if (nvs_get_u16(h, CFG_KEY_DIM, &u16v) == ESP_OK) s_cfg.dim_after_s = u16v;
+        if (nvs_get_u16(h, CFG_KEY_OFF, &u16v) == ESP_OK) s_cfg.off_after_s = u16v;
+        if (nvs_get_u8(h, CFG_KEY_LED, &u8v) == ESP_OK) s_cfg.led_on = u8v;
+        if (nvs_get_u8(h, CFG_KEY_WIPS, &u8v) == ESP_OK) s_cfg.wifi_ps = u8v;
+        if (nvs_get_u16(h, CFG_KEY_BDIV, &u16v) == ESP_OK) s_cfg.batt_div = u16v;
+    }
+    nvs_close(h);
+    normalize();
+    ESP_LOGI(TAG, "设置已载入（%s）：亮度 %u%%，息屏 %u/%u s，灯 %s，WiFi 省电 %s，分压比 %u/1000",
+             have_valid ? "已保存" : "默认", (unsigned)s_cfg.awake_pct, (unsigned)s_cfg.dim_after_s,
+             (unsigned)s_cfg.off_after_s, s_cfg.led_on ? "开" : "关", s_cfg.wifi_ps ? "开" : "关",
+             (unsigned)s_cfg.batt_div);
+    return &s_cfg;
+}
+
+const app_settings_t *app_settings_get(void) { return &s_cfg; }
+
+void app_settings_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(CFG_NS, NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGW(TAG, "打开 NVS 失败，设置只在本轮生效");
+        return;
+    }
+    nvs_set_u8(h, CFG_KEY_VALID, 1);
+    nvs_set_u8(h, CFG_KEY_AWAKE, s_cfg.awake_pct);
+    nvs_set_u16(h, CFG_KEY_DIM, s_cfg.dim_after_s);
+    nvs_set_u16(h, CFG_KEY_OFF, s_cfg.off_after_s);
+    nvs_set_u8(h, CFG_KEY_LED, s_cfg.led_on);
+    nvs_set_u8(h, CFG_KEY_WIPS, s_cfg.wifi_ps);
+    nvs_set_u16(h, CFG_KEY_BDIV, s_cfg.batt_div);
+    const esp_err_t err = nvs_commit(h);
+    nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "保存设置失败：%s", esp_err_to_name(err));
+    }
+}
+
+void app_settings_reset(void)
+{
+    s_cfg = kDefaults;
+    normalize();
+    app_settings_save();
+    ESP_LOGI(TAG, "设置已恢复默认");
+}
+
+bool app_settings_set_awake_pct(int pct)
+{
+    const uint8_t v = clamp_u8(pct, 20, 100);
+    if (v == s_cfg.awake_pct) {
+        return false;
+    }
+    s_cfg.awake_pct = v;
+    return true;
+}
+
+bool app_settings_set_dim_s(int seconds)
+{
+    const uint16_t v = clamp_u16(seconds, 0, 3600);
+    if (v == s_cfg.dim_after_s) {
+        return false;
+    }
+    s_cfg.dim_after_s = v;
+    normalize();
+    return true;
+}
+
+bool app_settings_set_off_s(int seconds)
+{
+    const uint16_t v = clamp_u16(seconds, 0, 7200);
+    if (v == s_cfg.off_after_s) {
+        return false;
+    }
+    s_cfg.off_after_s = v;
+    normalize();
+    return true;
+}
+
+bool app_settings_set_led_on(bool on)
+{
+    const uint8_t v = on ? 1 : 0;
+    if (v == s_cfg.led_on) {
+        return false;
+    }
+    s_cfg.led_on = v;
+    return true;
+}
+
+bool app_settings_set_wifi_ps(bool on)
+{
+    const uint8_t v = on ? 1 : 0;
+    if (v == s_cfg.wifi_ps) {
+        return false;
+    }
+    s_cfg.wifi_ps = v;
+    return true;
+}
+
+bool app_settings_set_batt_div(int divider)
+{
+    const uint16_t v = clamp_u16(divider, 1000, 20000);
+    if (v == s_cfg.batt_div) {
+        return false;
+    }
+    s_cfg.batt_div = v;
+    return true;
+}
+
+int app_settings_dim_step_count(void) { return APP_DIM_STEPS; }
+
+void app_settings_dim_step(int index, int *out_dim_s, int *out_off_s)
+{
+    const int n = APP_DIM_STEPS;
+    if (index < 0) {
+        index = 0;
+    }
+    if (index >= n) {
+        index = n - 1;
+    }
+    if (out_dim_s != NULL) {
+        *out_dim_s = kDimSteps[index][0];
+    }
+    if (out_off_s != NULL) {
+        *out_off_s = kDimSteps[index][1];
+    }
+}
+
+int app_settings_dim_step_find(void)
+{
+    for (int i = 0; i < APP_DIM_STEPS; i++) {
+        if (s_cfg.dim_after_s == (uint16_t)kDimSteps[i][0] &&
+            s_cfg.off_after_s == (uint16_t)kDimSteps[i][1]) {
+            return i;
+        }
+    }
+    return 0;
+}

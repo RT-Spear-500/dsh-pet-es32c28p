@@ -70,6 +70,28 @@ bool bsp_battery_read(int *out_mv, int *out_percent);
  */
 void bsp_battery_tick(void);
 
+/**
+ * @brief 运行期设置分压比分母（分子固定 1000）。
+ *
+ * 板子的 R14/R15(200K)、R11(100K) 分压比没有实测过，默认按 5.00:1（DEN=5000）。
+ * 用设置页的"电池分压比"一边调一边看"电池 xxx mV"是否与万用表一致即可，
+ * 不用改常量重烧。夹紧到 1000..20000，下一次采样生效。
+ */
+void bsp_battery_set_divider(int den);
+
+/** 当前分压比分母（1000 = 1:1，5000 = 5:1）。 */
+int bsp_battery_get_divider(void);
+
+/**
+ * @brief 读最近一次采样的**原始 ADC 引脚电压**与换算后的电池电压。
+ *
+ * 与 bsp_battery_read() 的区别：即使读数无效（无电池/浮空），也会返回最后一次
+ * 采到的 ADC mV（0 表示还没采过）—— 设置页标定分压比时正需要这个数。
+ *
+ * @return true = 至少采过一次（adc_mv 有意义）；false = 还没采样/未初始化。
+ */
+bool bsp_battery_read_raw(int *adc_mv, int *bat_mv);
+
 #ifdef __cplusplus
 }
 #endif

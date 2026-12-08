@@ -32,3 +32,9 @@ void led_status_init(void);
 
 /** 驱动状态灯：每拍调用，内部节流到 25 Hz；`in` 为 NULL 等价于"全部否"。 */
 void led_status_tick(const led_status_input_t *in);
+
+/** 开关板载指示灯（设置页可关）；关闭时立刻熄灭并跳过后续刷新。 */
+void led_status_set_enabled(bool on);
+
+/** 当前是否启用。 */
+bool led_status_enabled(void);

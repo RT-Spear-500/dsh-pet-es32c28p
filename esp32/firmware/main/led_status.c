@@ -67,6 +67,8 @@ static const char *const kModeNames[LED_MODE_COUNT] = {
     "boot", "connecting", "idle", "thinking", "working", "happy", "listening", "speaking", "sleeping",
 };
 
+static bool s_enabled = true;
+
 static struct {
     int64_t boot_us;
     uint32_t last_tick_ms;
@@ -75,6 +77,21 @@ static struct {
 } s_led;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+void led_status_set_enabled(bool on)
+{
+    if (s_enabled == on) {
+        return;
+    }
+    s_enabled = on;
+    s_led.mode_valid = false; /* 重新开灯时立刻刷一帧 */
+    if (!on) {
+        dsh_hal_led_set(0, 0, 0);
+    }
+    ESP_LOGI(TAG, "状态灯 → %s", on ? "开" : "关");
+}
+
+bool led_status_enabled(void) { return s_enabled; }
 
 void led_status_init(void)
 {
@@ -147,6 +164,9 @@ static uint8_t scale_channel(uint8_t peak, uint16_t permille)
 
 void led_status_tick(const led_status_input_t *in)
 {
+    if (!s_enabled) {
+        return;
+    }
     const uint32_t now = now_ms();
     const uint32_t uptime = now - (uint32_t)(s_led.boot_us / 1000);
     const led_mode_t mode = pick_mode(in, uptime);

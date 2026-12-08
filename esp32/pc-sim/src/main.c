@@ -19,6 +19,7 @@
 #include "ui/ui_app.h"
 #include "ui/ui_bubble.h" /* --page-hold / --page-per-char：分页停留时长自检 */
 #include "ui/fonts/dsh_pet_fonts.h"
+#include "ui/ui_settings.h"
 #include "ui/ui_stage.h" /* M5：--confirm 预览确认条 */
 #include "ui/ui_theme.h" /* 字库自检：extern 字体符号 */
 #include "ui/ui_dock.h" /* 仅演示用：把点中的条目名写进气泡 */
@@ -33,6 +34,8 @@ typedef struct sim_options {
     uint32_t seconds;      /**< --seconds：窗口模式跑多少秒后自动退出，0 = 手动关 */
     int scale;             /**< --scale：窗口放大倍数 */
     bool open_dock;        /**< --dock：截图前打开 Dock */
+    bool open_settings;    /**< --settings：截图前打开板载设置页（验证 M7 布局） */
+    bool menu_settings;    /**< --menu-tap：让 MENU 按钮打开设置页（验证 按钮→设置 接线），配合 --tap 292,220 */
     bool demo_swipe;       /**< --demo-swipe：注入一次「从底部上滑」合成事件 */
     bool ptt_pressed;      /**< --ptt：启动时把「按住说话」置为按下态（视觉验证） */
     bool has_tap;          /**< --tap：注入一次点按（面板坐标） */
@@ -99,6 +102,8 @@ static void print_usage(const char *argv0)
            "  --shot <path>        write a .png / .ppm of the panel and exit\n"
            "  --frames N           frames to render before capture (default 90, ~16ms each)\n"
            "  --dock               open the Dock before capturing\n"
+    "  --settings           open the on-board settings page before capturing\n"
+    "  --menu-tap           let the MENU button open the settings page (pair with --tap 292,220)\n"
            "  --bubble <text>      initial speech-bubble line (UTF-8; long text is auto-wrapped/paged)\n"
            "  --bubble-preset <n>  preset demo line for bubble layout: short|zh|long\n"
            "                       (zh = 40 chars -> two 14px lines; long = 164 chars -> 5 pages)\n"
@@ -185,6 +190,10 @@ static int parse_args(int argc, char **argv, sim_options_t *opt)
             opt->confirm = argv[++i];
         } else if (strcmp(arg, "--dock") == 0) {
             opt->open_dock = true;
+        } else if (strcmp(arg, "--settings") == 0) {
+            opt->open_settings = true;
+        } else if (strcmp(arg, "--menu-tap") == 0) {
+            opt->menu_settings = true;
         } else if (strcmp(arg, "--tap") == 0 && i + 1 < argc) {
             const char *spec = argv[++i];
             int tx = 0;
@@ -338,6 +347,89 @@ static void demo_on_ptt_release(void *user)
     ui_set_ptt_pressed(false);
     ui_set_status_ring(720);
     ui_set_bubble_text("Sending to dsh-pet...");
+}
+
+/** 演示用的设置状态：模拟器里没有 NVS/HAL，条目改动只落在这个结构里。 */
+static ui_settings_state_t s_demo_settings = {
+    .volume = 80,
+    .muted = false,
+    .dim_s = 45,
+    .bright = 100,
+    .led_on = true,
+    .wifi_ps = false,
+    .batt_div = 5000,
+    .batt_valid = true,
+    .batt_adc_mv = 771,
+    .batt_mv = 3855,
+    .batt_percent = 51,
+    .info = "固件 M7 | ready | IP 10.217.235.164 | RSSI -17 dBm | ps=0",
+};
+
+/** 设置条目回调的演示实现：验证 按钮→回调→状态回填 整条链路。 */
+static void demo_on_settings_action(ui_set_action_t action, int delta, void *user)
+{
+    (void)user;
+    dsh_hal_log(DSH_HAL_LOG_INFO, "sim.settings", "action=%d delta=%d", (int)action, delta);
+    static const int dim_steps[][2] = {{0, 0}, {15, 30}, {30, 60}, {45, 90}, {60, 180}, {120, 300}};
+    switch (action) {
+        case UI_SET_VOLUME:
+            s_demo_settings.volume += delta * 5;
+            if (s_demo_settings.volume < 0) s_demo_settings.volume = 0;
+            if (s_demo_settings.volume > 100) s_demo_settings.volume = 100;
+            if (s_demo_settings.muted && s_demo_settings.volume > 0) s_demo_settings.muted = false;
+            break;
+        case UI_SET_MUTE:
+            s_demo_settings.muted = !s_demo_settings.muted;
+            break;
+        case UI_SET_DIM: {
+            int idx = 3;
+            for (int i = 0; i < 6; i++) {
+                if (s_demo_settings.dim_s == dim_steps[i][0]) idx = i;
+            }
+            idx += delta;
+            if (idx < 0) idx = 0;
+            if (idx > 5) idx = 5;
+            s_demo_settings.dim_s = dim_steps[idx][0];
+            break;
+        }
+        case UI_SET_BRIGHT:
+            s_demo_settings.bright += delta * 10;
+            if (s_demo_settings.bright < 20) s_demo_settings.bright = 20;
+            if (s_demo_settings.bright > 100) s_demo_settings.bright = 100;
+            break;
+        case UI_SET_LED: s_demo_settings.led_on = !s_demo_settings.led_on; break;
+        case UI_SET_WIFI_PS: s_demo_settings.wifi_ps = !s_demo_settings.wifi_ps; break;
+        case UI_SET_BATT_DIV:
+            s_demo_settings.batt_div += delta * 100;
+            if (s_demo_settings.batt_div < 1000) s_demo_settings.batt_div = 1000;
+            if (s_demo_settings.batt_div > 20000) s_demo_settings.batt_div = 20000;
+            break;
+        case UI_SET_REBOOT:
+        case UI_SET_RESET:
+            s_demo_settings = (ui_settings_state_t){ .volume = s_demo_settings.volume,
+                .dim_s = 45, .bright = 100, .led_on = true, .batt_div = 5000,
+                .batt_valid = true, .batt_adc_mv = 771, .batt_mv = 3855, .batt_percent = 51,
+                .info = "固件 M7 | ready | IP 10.217.235.164 | RSSI -17 dBm | ps=0" };
+            break;
+        default:
+            break;
+    }
+    ui_settings_set_state(&s_demo_settings);
+}
+
+/** 填一组"有电池"的演示状态并打开设置页（--settings / --menu-tap 共用）。 */
+static void demo_open_settings(void)
+{
+    ui_settings_set_state(&s_demo_settings);
+    ui_settings_show();
+}
+
+/** --menu-tap：模拟"固件把 MENU/上滑接到设置页"的回调（返回 true = 不弹 Dock）。 */
+static bool demo_on_open_menu(void *user)
+{
+    (void)user;
+    demo_open_settings();
+    return true;
 }
 
 static void demo_on_menu_tap(void *user)
@@ -609,6 +701,7 @@ int main(int argc, char **argv)
     }
 
     ui_app_cbs_t cbs = {
+        .on_open_menu = opt.menu_settings ? demo_on_open_menu : NULL,
         .on_ptt_press = demo_on_ptt_press,
         .on_ptt_release = demo_on_ptt_release,
         .on_menu_tap = demo_on_menu_tap,
@@ -625,6 +718,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    ui_settings_set_action_cb(demo_on_settings_action, NULL);
+
     /* 分页停留时长：命令行优先，缺省与固件一致（10 s/页、500 ms/字）。
      * 必须在第一次 ui_set_bubble_text() 之前设好 —— page_begin() 里就按它算本页时长。 */
     ui_bubble_set_page_timing(opt.page_hold_ms, opt.page_per_char_ms);
@@ -638,6 +733,9 @@ int main(int argc, char **argv)
     }
     if (opt.open_dock) {
         ui_dock_open();
+    }
+    if (opt.open_settings) {
+        demo_open_settings();
     }
 
     const int rc = headless ? run_headless(&opt) : run_windowed(&opt);

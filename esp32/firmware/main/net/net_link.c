@@ -92,6 +92,11 @@ static net_link_status_t s_status;
  * 高功率发射会让 AP 收不到认证帧（reason=2）。 */
 static int s_tx_dbm4 = DSH_WIFI_MAX_TX_DBM4;
 
+/** 设置页请求的 WiFi 省电开关（默认关；WiFi 启动时应用）。 */
+static bool s_want_wifi_ps;
+/** esp_wifi_start() 是否已成功（运行期才能 set_ps）。 */
+static bool s_wifi_started;
+
 static void wifi_lower_tx_power(void)
 {
     if (s_tx_dbm4 <= 34) {
@@ -130,6 +135,24 @@ const char *net_link_state_name(net_link_state_t state) {
             return "?";
     }
 }
+
+void net_link_set_wifi_ps(bool enable)
+{
+    s_want_wifi_ps = enable;
+    if (!s_wifi_started) {
+        ESP_LOGI(TAG, "WiFi 省电请求：%s（WiFi 尚未启动，启动后生效）", enable ? "开" : "关");
+        return;
+    }
+    const wifi_ps_type_t want = enable ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE;
+    const esp_err_t err = esp_wifi_set_ps(want);
+    wifi_ps_type_t got = WIFI_PS_NONE;
+    esp_wifi_get_ps(&got);
+    s_status.ps_mode = (int8_t)got;
+    ESP_LOGI(TAG, "WiFi 省电 → %s（set_ps=%s，回读 ps=%d；推流/心跳 RTT 会受影响）",
+             enable ? "开" : "关", esp_err_to_name(err), (int)got);
+}
+
+bool net_link_wifi_ps_enabled(void) { return s_want_wifi_ps; }
 
 void net_link_get_status(net_link_status_t *out) {
     if (out == NULL) {
@@ -400,7 +423,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
          * 组装只要 9 ms、ack 只要 2 ms、解码 27 ms（数据都在串口日志里）。
          * 这个坑最坏的地方是：**看起来像板子算力不够**，实际是省电模式。
          * 关掉后 RTT 应当回到个位数毫秒。 */
-        ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+        /* 默认关省电；设置页选了"WiFi 省电"才用 MIN_MODEM（设置值在 wifi_start 前已记下）。 */
+        const wifi_ps_type_t want_ps = s_want_wifi_ps ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE;
+        ESP_ERROR_CHECK(esp_wifi_set_ps(want_ps));
         /* 发射功率：默认 8.5 dBm（34）。**实测功率与吞吐无关** —— 21 dBm 和
          * 8.5 dBm 的 ack 往返都是 ~90 ms（6 KB 一帧 ≈ 500 kbps），说明瓶颈在
          * AP 的调度/空口，不是本机 ACK 太弱。反过来高功率会让这块板子
@@ -414,6 +439,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         esp_wifi_get_max_tx_power(&tx_dbm4);
         s_status.ps_mode = (int8_t)ps;
         s_status.tx_dbm = (int8_t)(tx_dbm4 / 4);
+        s_wifi_started = true;
         ESP_LOGI(TAG, "WiFi 已启动（省电=%s，TX %d dBm），开始连接 \"%s\"",
                  ps == WIFI_PS_NONE ? "关" : (ps == WIFI_PS_MIN_MODEM ? "最小调制" : "最大调制"),
                  (int)tx_dbm4 / 4, DSH_WIFI_SSID);
@@ -637,6 +663,7 @@ static bool ws_send_json(cJSON *root); /* 定义在下面，先声明 */
  * 只留"最新一条"就够了 —— 连点两下摸头，合并成一次也合理。 */
 static volatile bool s_cmd_pending;
 static uint32_t s_pong_logged; /**< pong 日志节流计数（诊断用） */
+static int64_t s_ping_sent_us; /**< 最近一次 ping 发出时刻；0 = 没有在等 pong */
 static char s_cmd_op[16];
 
 bool net_link_send_cmd(const char *op)
@@ -1025,14 +1052,19 @@ static void send_ping(void) {
     cJSON_AddNumberToObject(root, "ts", (double)dsh_hal_ticks_ms());
     const bool ok = ws_send_json(root);
     cJSON_Delete(root);
+    if (ok) {
+        s_ping_sent_us = esp_timer_get_time();
+    }
     /* 心跳是"链路还活着"的唯一证据：把**发出去了没有**和**多久没收到下行**都打出来。
      * bridge 记录"设备心跳超时"时，必须能在这条日志里找到同一时刻的对应记录。 */
     /* 只在**每 12 次**（约 1 分钟）记一行：UART 115200 下一行日志要阻塞几毫秒，
      * 每秒都打会把 Core0 上的 local_play 帧率从 24.0 拉到 23.5（实测）。 */
     static uint32_t ping_logged;
     if (!ok || (++ping_logged % 12) == 0) {
-        ESP_LOGI(TAG, "ping：%s，距上次下行 %" PRId64 " ms", ok ? "已发" : "**发送失败**",
-                 (esp_timer_get_time() - s_last_rx_us) / 1000);
+        ESP_LOGI(TAG, "ping：%s，RTT 上次 %u ms（最大 %u），距上次下行 %" PRId64 " ms，ps=%d",
+                 ok ? "已发" : "**发送失败**", (unsigned)s_status.ping_rtt_ms,
+                 (unsigned)s_status.ping_rtt_max_ms, (esp_timer_get_time() - s_last_rx_us) / 1000,
+                 (int)s_status.ps_mode);
     }
 }
 
@@ -1224,7 +1256,16 @@ static void handle_text(const char *json, int len) {
         push_voice_event(NET_VOICE_TASK, p, tx);
         snprintf(s_status.last_msg, sizeof(s_status.last_msg), "task %s", ph);
     } else if (strcmp(type, "pong") == 0) {
-        /* 只用于刷新 s_last_rx_us，不用打印 */
+        /* 心跳往返：省电模式开/关的差别就看这个数（设置页也拿它做依据）。 */
+        if (s_ping_sent_us != 0) {
+            const int64_t rtt_us = esp_timer_get_time() - s_ping_sent_us;
+            s_ping_sent_us = 0;
+            const uint32_t rtt_ms = (uint32_t)((rtt_us > 0 ? rtt_us : 0) / 1000);
+            s_status.ping_rtt_ms = rtt_ms;
+            if (rtt_ms > s_status.ping_rtt_max_ms) {
+                s_status.ping_rtt_max_ms = rtt_ms;
+            }
+        }
     } else if (strcmp(type, "error") == 0) {
         const cJSON *code = cJSON_GetObjectItemCaseSensitive(root, "code");
         const cJSON *msg = cJSON_GetObjectItemCaseSensitive(root, "msg");

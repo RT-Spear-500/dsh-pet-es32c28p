@@ -44,7 +44,16 @@ typedef struct ui_app_cbs {
     void (*on_ptt_press)(void *user);
     /** 「按住说话」松开（真机：结束录音并上送）。 */
     void (*on_ptt_release)(void *user);
-    /** 菜单按钮点击（Dock 由 UI 自己打开，这里只是通知）。 */
+    /**
+     * 菜单入口（点底盘 MENU 按钮 / 从底部上滑）被请求。
+     *
+     * @return true = 上层已经处理（例如打开设置页），UI 不再弹 Dock；
+     *         false = UI 走旧行为（弹 Dock）。
+     *
+     * 为 NULL 时永远走 Dock —— PC 模拟器就是这样保留 Dock 演示的。
+     */
+    bool (*on_open_menu)(void *user);
+    /** 菜单按钮点击通知（Dock 仍会打开时用；只在 UI 没被 on_open_menu 接管时触发）。 */
     void (*on_menu_tap)(void *user);
     /** Dock 第 index 项被点击（0-based，顺序见 ui_dock.c 的条目表）；点击后 UI 自动收起 Dock。 */
     void (*on_dock_item)(int index, void *user);

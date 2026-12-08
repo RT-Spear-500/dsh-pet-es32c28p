@@ -48,6 +48,8 @@ typedef struct net_link_status {
     uint32_t last_ack_ms;     /**< 最近一次 frame_ack 的发送阻塞耗时（毫秒） */
     int8_t tx_dbm;            /**< 当前最大发射功率（dBm，-1 未知） */
     int8_t ps_mode;           /**< WiFi 省电模式：0=关，1=最小调制，2=最大调制 */
+    uint32_t ping_rtt_ms;     /**< 最近一次心跳 ping→pong 往返（毫秒） */
+    uint32_t ping_rtt_max_ms; /**< 本次开机以来最大心跳往返（毫秒） */
     uint32_t reconnects;      /**< 重连次数 */
     char last_msg[96];        /**< 最近一条下行消息的类型与摘要（调试用） */
 
@@ -73,6 +75,20 @@ esp_err_t net_link_start(void);
 
 /** @brief 拷一份当前链路状态（可从任意任务调用）。 */
 void net_link_get_status(net_link_status_t *out);
+
+/**
+ * @brief 运行期开关 WiFi 省电（`WIFI_PS_MIN_MODEM`）。
+ *
+ * 背景：省电打开后站点只在 beacon 周期醒来收缓存帧，推流/心跳的往返会变得很不稳定
+ * （见 docs/bring-up.md §14 的实测数据）。默认关闭；这里提供运行期开关，
+ * 供设置页做"省电优先"的取舍，也方便现场对比 RTT/帧率，不用重烧。
+ *
+ * 未启动/未连上时只记请求，WiFi 启动时自动应用。
+ */
+void net_link_set_wifi_ps(bool enable);
+
+/** 当前请求的省电开关（回读设置页用）。 */
+bool net_link_wifi_ps_enabled(void);
 
 /**
  * 请求向上游发送一条 `{"t":"cmd","op":...}`（菜单/摸摸头等设备发起的动作）。

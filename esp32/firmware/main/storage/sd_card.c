@@ -259,6 +259,39 @@ void sd_card_poll_hotplug(void)
     s_probe_fails = 0;
     s_blocked_count = 0;
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "TF 卡已拔出：FATFS 已卸载（本地资源包来自 flash，播放不受影响）；插回来自动重挂");
+        /* 立刻再探一次：用户换卡往往是"拔旧卡、插新卡"几秒内完成，
+         * 等 5 s 轮询再挂会让"换卡后不用重启"看起来像是没生效。 */
+        s_last_poll_us = 0;
+        if (mount_internal(true) == ESP_OK) {
+            ESP_LOGI(TAG, "TF 卡已拔出：旧 FATFS 已卸载；检测到新卡并已重挂：%s"
+                          "（应用层会在下一次状态投影里重扫资源包）",
+                     s_info);
+            s_probe_fails = 0;
+            s_blocked_count = 0;
+            s_probe_ok = true;
+        } else {
+            ESP_LOGI(TAG, "TF 卡已拔出：FATFS 已卸载（本地资源包来自 flash，播放不受影响）；插回来自动重挂");
+        }
     }
+}
+
+esp_err_t sd_card_unmount(void)
+{
+    if (!s_mounted) {
+        return ESP_OK;
+    }
+    const esp_err_t err = esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, s_card);
+    s_mounted = false;
+    s_probe_ok = false;
+    s_card = NULL;
+    s_info[0] = '\0';
+    s_probe_fails = 0;
+    s_blocked_count = 0;
+    s_last_poll_us = 0;
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "FATFS 已卸载（关机流程）");
+    } else {
+        ESP_LOGW(TAG, "FATFS 卸载返回 %s（关机流程继续）", esp_err_to_name(err));
+    }
+    return err;
 }

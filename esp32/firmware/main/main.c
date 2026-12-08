@@ -18,9 +18,11 @@
 
 #include "bsp/bsp_pins.h"
 #include "bsp/bsp_battery.h"
+#include "bsp/bsp_display.h"
 #include "driver/gpio.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_random.h"
@@ -39,6 +41,8 @@
 #include "nvs_flash.h"
 #include "ui/ui_app.h"
 #include "ui/ui_bubble.h"
+#include "settings/app_settings.h"
+#include "ui/ui_settings.h"
 #include "ui/ui_stage.h"
 
 static const char *TAG = "app";
@@ -181,6 +185,194 @@ static void bubble_tick(void) {
     }
 }
 
+/*────────────────────────────────────────────────────────────────────────────
+ * M7：板载设置页（声音、息屏、亮度、状态灯、WiFi 省电、电池分压比、系统）
+ *
+ * 设置值持久化在 app_settings（NVS "pet_cfg"）；音量/静音仍由 HAL 持久化。
+ * 设置页本身在共享 UI 里（ui_settings.c），这里只负责"值从哪来、改完怎么应用"。
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/** 设置页显示状态：把"当前真值"投影成 UI 要的字段（打开时 + 可见期间定时刷新）。 */
+static void settings_fill_state(ui_settings_state_t *st)
+{
+    memset(st, 0, sizeof(*st));
+    const app_settings_t *cfg = app_settings_get();
+
+    dsh_hal_audio_state_t aud = {0};
+    dsh_hal_audio_get_state(&aud);
+    st->volume = aud.volume;
+    st->muted = aud.muted;
+
+    st->dim_s = (int)cfg->dim_after_s;
+    st->bright = (int)cfg->awake_pct;
+    st->led_on = cfg->led_on != 0;
+    st->wifi_ps = cfg->wifi_ps != 0;
+    st->batt_div = (int)cfg->batt_div;
+
+    /* 电池信息：无电池时也把 ADC 原始电压给出来，方便用户按万用表标定分压比。 */
+    int adc_mv = 0;
+    int bat_mv_raw = 0;
+    const bool have_raw = bsp_battery_read_raw(&adc_mv, &bat_mv_raw);
+    int mv = 0;
+    int pct = 0;
+    const bool valid = bsp_battery_read(&mv, &pct);
+    st->batt_valid = valid;
+    st->batt_adc_mv = have_raw ? adc_mv : 0;
+    st->batt_mv = valid ? mv : (have_raw ? bat_mv_raw : 0);
+    st->batt_percent = valid ? pct : 0;
+
+    net_link_status_t ns = {0};
+    net_link_get_status(&ns);
+    snprintf(st->info, sizeof(st->info), "固件 M7 | %s | IP %s | RSSI %d dBm | ps=%d",
+             net_link_state_name(ns.state), ns.ip[0] != '\0' ? ns.ip : "-", (int)ns.rssi,
+             (int)ns.ps_mode);
+}
+
+static void settings_refresh_ui(void)
+{
+    ui_settings_state_t st;
+    settings_fill_state(&st);
+    ui_settings_set_state(&st);
+}
+
+/** 把设置应用到底层模块：启动时一次；恢复默认/重启前也会用到。 */
+static void settings_apply(void)
+{
+    const app_settings_t *cfg = app_settings_get();
+    power_mgr_set_profile(cfg->awake_pct, (uint32_t)cfg->dim_after_s * 1000u,
+                          (uint32_t)cfg->off_after_s * 1000u);
+    led_status_set_enabled(cfg->led_on != 0);
+    bsp_battery_set_divider((int)cfg->batt_div);
+    net_link_set_wifi_ps(cfg->wifi_ps != 0);
+    ui_stage_refresh_audio(); /* 音量可能刚从 NVS 恢复：同步右上角声音胶囊 */
+}
+
+/**
+ * 设置页条目回调。
+ *
+ * **所有范围夹紧/持久化都在这里**：UI 只发"加/减/切换"的意图，不持有真值。
+ * delta 的含义按动作定义（见 ui_settings.h），这里再乘上各自的步长。
+ */
+static void on_settings_action(ui_set_action_t action, int delta, void *user)
+{
+    (void)user;
+    const app_settings_t *cfg = app_settings_get();
+    bool changed = false;
+
+    switch (action) {
+        case UI_SET_VOLUME: {
+            dsh_hal_audio_state_t aud = {0};
+            dsh_hal_audio_get_state(&aud);
+            int v = aud.volume + delta * 5;
+            if (v < 0) {
+                v = 0;
+            } else if (v > 100) {
+                v = 100;
+            }
+            dsh_hal_audio_set_volume(v);
+            if (aud.muted && v > 0) {
+                dsh_hal_audio_set_muted(false); /* 调音量隐含"我要听见" */
+            }
+            ui_stage_refresh_audio();
+            break;
+        }
+        case UI_SET_MUTE: {
+            dsh_hal_audio_state_t aud = {0};
+            dsh_hal_audio_get_state(&aud);
+            dsh_hal_audio_set_muted(!aud.muted);
+            ui_stage_refresh_audio();
+            break;
+        }
+        case UI_SET_DIM: {
+            int idx = app_settings_dim_step_find() + delta;
+            if (idx < 0) {
+                idx = 0;
+            } else if (idx >= app_settings_dim_step_count()) {
+                idx = app_settings_dim_step_count() - 1;
+            }
+            int dim_s = 0;
+            int off_s = 0;
+            app_settings_dim_step(idx, &dim_s, &off_s);
+            changed |= app_settings_set_dim_s(dim_s);
+            changed |= app_settings_set_off_s(off_s);
+            power_mgr_set_profile(cfg->awake_pct, (uint32_t)dim_s * 1000u, (uint32_t)off_s * 1000u);
+            break;
+        }
+        case UI_SET_BRIGHT: {
+            if (app_settings_set_awake_pct(cfg->awake_pct + delta * 10)) {
+                changed = true;
+                power_mgr_set_profile(cfg->awake_pct, (uint32_t)cfg->dim_after_s * 1000u,
+                                      (uint32_t)cfg->off_after_s * 1000u);
+            }
+            break;
+        }
+        case UI_SET_LED:
+            if (app_settings_set_led_on(!cfg->led_on)) {
+                changed = true;
+                led_status_set_enabled(cfg->led_on != 0);
+                bubble_show(cfg->led_on ? "状态灯已打开" : "状态灯已关闭", BUBBLE_SRC_LOCAL);
+            }
+            break;
+        case UI_SET_WIFI_PS:
+            if (app_settings_set_wifi_ps(!cfg->wifi_ps)) {
+                changed = true;
+                net_link_set_wifi_ps(cfg->wifi_ps != 0);
+                bubble_show(cfg->wifi_ps ? "WiFi 省电已打开（推流可能变慢）" : "WiFi 省电已关闭",
+                            BUBBLE_SRC_LOCAL);
+            }
+            break;
+        case UI_SET_BATT_DIV:
+            if (app_settings_set_batt_div((int)cfg->batt_div + delta * 100)) {
+                changed = true;
+                bsp_battery_set_divider((int)cfg->batt_div);
+            }
+            break;
+        case UI_SET_REBOOT:
+            app_settings_save();
+            bubble_show("正在重启…", BUBBLE_SRC_LOCAL);
+            ESP_LOGW(TAG, "[cfg] 用户从设置页重启");
+            vTaskDelay(pdMS_TO_TICKS(200));
+            esp_restart();
+            break;
+        case UI_SET_RESET:
+            app_settings_reset();
+            settings_apply();
+            ui_stage_refresh_audio();
+            bubble_show("已恢复默认设置", BUBBLE_SRC_LOCAL);
+            changed = true;
+            break;
+        default:
+            break;
+    }
+
+    if (changed) {
+        app_settings_save();
+        settings_refresh_ui();
+    }
+    ESP_LOGI(TAG, "[settings] 动作=%d delta=%d → 音量 %d%%（%s），息屏 %u/%u s，亮度 %u%%，灯 %s，"
+                  "WiFi 省电 %s，分压比 %u/1000%s",
+             (int)action, delta, audio_out_get_volume(), audio_out_is_muted() ? "静音" : "有声",
+             (unsigned)cfg->dim_after_s, (unsigned)cfg->off_after_s, (unsigned)cfg->awake_pct,
+             cfg->led_on ? "开" : "关", cfg->wifi_ps ? "开" : "关", (unsigned)cfg->batt_div,
+             changed ? "，已保存" : "");
+}
+
+/** MENU 按钮 / 底部上滑：打开设置页。返回 true = 由我们接管，UI 不要弹 Dock。 */
+static bool on_open_menu(void *user)
+{
+    (void)user;
+    if (s_rec_active) {
+        bubble_show("先松开说话，再开设置", BUBBLE_SRC_LOCAL);
+        return true;
+    }
+    if (ui_stage_confirm_visible()) {
+        ui_stage_hide_confirm();
+    }
+    settings_refresh_ui();
+    ui_settings_show();
+    ESP_LOGI(TAG, "[settings] 打开设置页（MENU 按钮 / 底部上滑）");
+    return true;
+}
 /** 舞台提示（静音/音量切换等）转发到统一气泡：走 bubble_show 才有寿命/归属。
  *
  * 不注册这个回调时，`ui_app.c` 的默认实现直接调 `ui_set_bubble_text()` —— 绕过了
@@ -555,12 +747,55 @@ static void speech_face_tick(void) {
  * 出厂没装电池：读数无效是正常状态（USB 供电），所以"读不到"不报警、只在日志里说一句；
  * 只有"读到了且低于 15%"才弹一次气泡（10 分钟冷却，别一直催）。
  *──────────────────────────────────────────────────────────────────────────*/
-#define BATT_CHECK_MS (60 * 1000)
+/* 采样节流在 bsp_battery 内部（5 s 一次）；这里只决定"多久看一眼结果"。
+ * 60 s → 15 s：低电关机必须在几十秒内作出反应，等一分钟电池可能已经掉到 3.0 V 以下。 */
+#define BATT_CHECK_MS (15 * 1000)
+/** 电量日志间隔（15 s 检查、60 s 打一行，避免刷串口）。 */
+#define BATT_LOG_MS (60 * 1000)
 #define BATT_WARN_COOLDOWN_MS (10 * 60 * 1000)
 #define BATT_LOW_PERCENT 15
+/* 低电关机：单节锂电 3.25 V 以下、或曲线估算 ≤2%，连续 4 次（≈1 分钟）成立才动手 ——
+ * 充电时的瞬时抬升/功放电流造成的尖峰不应该触发关机。 */
+#define BATT_SHUTDOWN_MV 3250
+#define BATT_SHUTDOWN_PERCENT 2
+#define BATT_SHUTDOWN_STREAK 4
 
 static uint32_t s_batt_next_ms;
+static uint32_t s_batt_log_next_ms;
 static uint32_t s_batt_warned_ms;
+static uint8_t s_batt_low_streak;
+static bool s_power_off_started;
+
+/**
+ * 低电安全关机：**先落盘/释放资源，再深睡**。
+ *
+ * 为什么不是直接断背光/等它自己掉电：FATFS 还有脏数据、NVS 可能正在写，
+ * 突然断电会留下损坏的文件系统（下次插卡要格式化）。这里按顺序做：
+ *   停播放 → 释放资源包（关 FILE*）→ 卸载 FATFS → 保存设置 → 关背光/灯 → deep sleep。
+ * 唤醒方式：按 EN 或 KEY1 复位键（深睡不保留唤醒源，这是"真正关机"而不是"息屏"）。
+ */
+static void power_off_graceful(void)
+{
+    if (s_power_off_started) {
+        return;
+    }
+    s_power_off_started = true;
+    ESP_LOGW(TAG, "[bat] 电量过低 → 安全关机（先落盘再深睡）");
+
+    bubble_show_hold("电量过低，正在安全关机…", BUBBLE_SRC_LOCAL, 8000);
+    audio_out_stream_reset();
+    local_play_stop_wait(400);
+    local_assets_reload(); /* 释放可能开着的 TF 卡 FILE*；失败就回退 flash */
+    sd_card_unmount();     /* 卸载 FATFS，避免下次插卡时文件系统脏 */
+    app_settings_save();   /* NVS 落盘 */
+
+    vTaskDelay(pdMS_TO_TICKS(1200)); /* 让气泡至少显示出来（用户知道不是死机） */
+    bsp_display_set_brightness(0);
+    led_status_set_enabled(false);
+    dsh_hal_led_set(0, 0, 0);
+    ESP_LOGW(TAG, "[bat] 关机完成 → deep sleep（按 EN/KEY1 复位重新开机）");
+    esp_deep_sleep_start();
+}
 /*────────────────────────────────────────────────────────────────────────────
  * P1 · TF 卡热插拔（板子没有卡检测脚，只能软件轮询）
  *
@@ -618,7 +853,18 @@ static void sd_hotplug_tick(void) {
                                       : "TF 卡读不到了，内置动画也不可用",
                        BUBBLE_SRC_LOCAL);
         } else {
-            ESP_LOGI(TAG, "[sd] TF 卡恢复可读");
+            /* 卡从"读不到"恢复成"可读"：可能是同一张卡接触恢复，也可能是**换了一张卡**。
+             * 必须重扫资源包，否则播放器还在用旧索引（甚至旧卡的文件表）。 */
+            ESP_LOGI(TAG, "[sd] TF 卡恢复可读 → 重扫资源包（可能是换卡）");
+            local_play_stop_wait(300);
+            const esp_err_t err = local_assets_reload();
+            if (err == ESP_OK) {
+                local_play_start("待机呼吸休闲", 24, true);
+                bubble_show("TF 卡恢复可用，动画已重扫", BUBBLE_SRC_LOCAL);
+            } else {
+                ESP_LOGW(TAG, "[sd] 恢复可读后资源包仍不可用：%s", esp_err_to_name(err));
+                bubble_show("TF 卡可用，但资源包读取失败", BUBBLE_SRC_LOCAL);
+            }
         }
     }
 }
@@ -633,9 +879,25 @@ static void battery_tick(void) {
     int mv = 0;
     int percent = 0;
     if (!bsp_battery_read(&mv, &percent)) {
+        s_batt_low_streak = 0;
         return; /* 未装电池/读数无效：模块自己会节流打日志 */
     }
-    ESP_LOGI(TAG, "[bat] 电池 %d mV / %d%%", mv, percent);
+    if (mv < BATT_SHUTDOWN_MV || percent <= BATT_SHUTDOWN_PERCENT) {
+        if (s_batt_low_streak < UINT8_MAX) {
+            s_batt_low_streak++;
+        }
+    } else {
+        s_batt_low_streak = 0;
+    }
+    if (s_batt_low_streak >= BATT_SHUTDOWN_STREAK) {
+        power_off_graceful();
+        return;
+    }
+    if (s_batt_log_next_ms == 0 || (int32_t)(app_now_ms() - s_batt_log_next_ms) >= 0) {
+        s_batt_log_next_ms = app_now_ms() + BATT_LOG_MS;
+        ESP_LOGI(TAG, "[bat] 电池 %d mV / %d%%（低电计数 %u/%u）", mv, percent,
+                 (unsigned)s_batt_low_streak, (unsigned)BATT_SHUTDOWN_STREAK);
+    }
     if (percent <= BATT_LOW_PERCENT &&
         (s_batt_warned_ms == 0 || (uint32_t)(app_now_ms() - s_batt_warned_ms) >= BATT_WARN_COOLDOWN_MS)) {
         s_batt_warned_ms = app_now_ms();
@@ -699,8 +961,8 @@ static void lvgl_task(void *arg) {
         }
         /* 背光省电分级：无触摸 → 降亮度 → 关背光；触摸/语音自动唤醒（见 power_mgr）。 */
         power_mgr_tick();
-        /* 录音/朗读期间保持常亮：用户正在说话或听它说话，不该中途变暗。 */
-        if (s_rec_active || audio_out_stream_busy()) {
+        /* 录音/朗读/看设置页期间保持常亮：用户正在操作，不该中途变暗。 */
+        if (s_rec_active || audio_out_stream_busy() || ui_settings_visible()) {
             power_mgr_note_activity();
         }
 
@@ -709,6 +971,10 @@ static void lvgl_task(void *arg) {
         battery_tick(); /* 60 s 一次电量检查（读不到电池时静默） */
         sd_hotplug_tick(); /* TF 卡热插拔轮询（内部 5 s 节流） */
         happy_mood_tick();
+        /* 设置页可见时每 ~450 ms 刷新一次电池/网络信息（无电池时也能看到 ADC 原始电压）。 */
+        if (ui_settings_visible() && (ticks % 45) == 0) {
+            settings_refresh_ui();
+        }
 
         /* 有解好的帧就立刻换图。**每个 tick 都查**（30ms < 15fps 的 66ms 帧间隔），
          * 否则会积压成"一帧显示两次"。换图只是换 LVGL 的源指针，实际绘制在
@@ -895,6 +1161,8 @@ void app_main(void) {
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+    /* 板载设置（NVS "pet_cfg"）：log 里会打印最终生效值，便于确认上次改的东西还在。 */
+    (void)app_settings_load();
 
     /* bring-up 便利：开机时按住 BOOT(KEY2 / GPIO0) 进入触摸诊断模式：
      *   - 串口打印每次按下的 raw 与 8 种候选映射（用于重新标定）
@@ -915,6 +1183,7 @@ void app_main(void) {
     static const ui_app_cbs_t cbs = {
         .on_ptt_press = on_ptt_press,
         .on_ptt_release = on_ptt_release,
+        .on_open_menu = on_open_menu,
         .on_menu_tap = on_menu_tap,
         .on_dock_item = on_dock_item,
         .on_pet_tap = on_pet_tap,
@@ -926,6 +1195,8 @@ void app_main(void) {
         ESP_LOGE(TAG, "共享 UI 初始化失败");
         return;
     }
+    /* 设置页的条目回调：所有取值/夹紧/持久化在 on_settings_action 里做。 */
+    ui_settings_set_action_cb(on_settings_action, NULL);
 
     /* 板载 RGB 指示灯：上电白闪 → 之后按"在连网/待机/听/干活/说话"变色。
      * 放在 ui_app_init 之后：它要读 ui_get_mood()。 */
@@ -1032,6 +1303,9 @@ void app_main(void) {
     if (net_err != ESP_OK && net_err != ESP_ERR_NOT_FOUND) {
         ESP_LOGE(TAG, "网络启动失败：%s（界面继续运行）", esp_err_to_name(net_err));
     }
+
+    /* 设置应用顺序：网络模块已起来 → WiFi 省电开关立即生效；亮度/灯/分压比同时落地。 */
+    settings_apply();
 
     xTaskCreatePinnedToCore(lvgl_task, "lvgl", LVGL_TASK_STACK, NULL,
                             LVGL_TASK_PRIO, NULL, LVGL_TASK_CORE);

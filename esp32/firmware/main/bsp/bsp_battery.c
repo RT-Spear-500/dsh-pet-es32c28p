@@ -172,6 +172,9 @@ static bool s_ready;                    /**< ADC 配置完成（校准失败也�
 static bat_state_t s_state = BAT_STATE_UNKNOWN;
 static int64_t s_last_sample_us;    /**< 上一次采样时刻（0 = 还没采过） */
 static int s_last_bat_mv;           /**< 最近一次有效采样的电池电压（mV）；无效时为 0 */
+static int s_last_adc_mv;           /**< 最近一次采样的 ADC 引脚电压（mV）；0 = 还没采过 */
+/** 运行期分压比分母（默认 = BSP_BAT_DIVIDER_DEN；设置页可改，不用重烧）。 */
+static int s_div_den = BSP_BAT_DIVIDER_DEN;
 static int s_last_percent;          /**< 最近一次有效采样的电量（0..100）；无效时为 0 */
 static uint32_t s_bad_streak;       /**< 连续无效采样轮数（节流日志用） */
 static uint32_t s_read_errors;      /**< ADC 读取失败累计次数（节流日志用） */
@@ -224,7 +227,7 @@ static int raw_to_mv(int raw)
  */
 static int bat_mv_from_adc_mv(int adc_mv)
 {
-    const int32_t scaled = (int32_t)adc_mv * BSP_BAT_DIVIDER_DEN + BSP_BAT_DIVIDER_NUM / 2;
+    const int32_t scaled = (int32_t)adc_mv * s_div_den + BSP_BAT_DIVIDER_NUM / 2;
     return (int)(scaled / BSP_BAT_DIVIDER_NUM);
 }
 
@@ -293,7 +296,7 @@ static void report(bat_state_t st, bool verbose, int adc_mv, int bat_mv, int rip
             break;
         case BAT_STATE_OVER_RANGE:
             ESP_LOGW(TAG, "电池读数越界：ADC %d mV → %d mV，高于单节上限 %d mV —— 分压比常量（当前 %d/%d）未标定，或未装电池时 ADC 悬空；装电池后用万用表标定%s",
-                     adc_mv, bat_mv, BSP_BAT_VALID_MAX_MV, BSP_BAT_DIVIDER_DEN, BSP_BAT_DIVIDER_NUM,
+                     adc_mv, bat_mv, BSP_BAT_VALID_MAX_MV, s_div_den, BSP_BAT_DIVIDER_NUM,
                      adc_mv >= BSP_BAT_ADC_RANGE_MV ? "，且 ADC 已贴近满量程" : "");
             break;
         case BAT_STATE_ADC_ERROR:
@@ -352,6 +355,7 @@ static void do_sample(bool verbose)
         st = BAT_STATE_ADC_ERROR;
     } else {
         adc_mv = (mv_sum + mv_n / 2) / mv_n;
+        s_last_adc_mv = adc_mv;
         ripple_mv = mv_max - mv_min;
         bat_mv = bat_mv_from_adc_mv(adc_mv);
 
@@ -383,8 +387,8 @@ static void do_sample(bool verbose)
 
     if (verbose && st != BAT_STATE_ADC_ERROR) {
         /* 开机只打这一行"怎么做标定"，用户有万用表就能自己算，不需要看源码注释。 */
-        ESP_LOGI(TAG, "标定：万用表量 BAT+ 实测电压 Vbat_mV，则 BSP_BAT_DIVIDER_DEN = Vbat_mV × %d / %d（当前 %d/%d）",
-                 BSP_BAT_DIVIDER_NUM, adc_mv, BSP_BAT_DIVIDER_DEN, BSP_BAT_DIVIDER_NUM);
+        ESP_LOGI(TAG, "标定：万用表量 BAT+ 实测电压 Vbat_mV，则 分压比分母 DEN = Vbat_mV × %d / %d（当前 %d/%d）",
+                 BSP_BAT_DIVIDER_NUM, adc_mv, s_div_den, BSP_BAT_DIVIDER_NUM);
         if (st == BAT_STATE_ABSENT) {
             ESP_LOGI(TAG, "提示：本板出厂不配电池；未装电池时这次读数无意义（docs/hardware.md §2）");
         }
@@ -483,11 +487,50 @@ esp_err_t bsp_battery_init(void)
     ESP_LOGI(TAG, "电池 ADC 就绪：GPIO%d = ADC1_CH8，12 dB 衰减，%d 次采样平均，%d s 节流", BSP_BAT_ADC,
              BSP_BAT_SAMPLE_COUNT, BSP_BAT_SAMPLE_PERIOD_MS / 1000);
     ESP_LOGI(TAG, "分压比：电池 mV = ADC mV × %d / %d（按原理图 400K:100K 估的 5:1，未实测）",
-             BSP_BAT_DIVIDER_DEN, BSP_BAT_DIVIDER_NUM);
+             s_div_den, BSP_BAT_DIVIDER_NUM);
 
     /* 4) 开机立刻采一轮：既是自检，也是用户标定分压比要看的基线日志。 */
     battery_poll(true);
     return ESP_OK;
+}
+
+void bsp_battery_set_divider(int den)
+{
+    if (den < 1000) {
+        den = 1000;
+    } else if (den > 20000) {
+        den = 20000;
+    }
+    if (den == s_div_den) {
+        return;
+    }
+    s_div_den = den;
+    ESP_LOGI(TAG, "分压比 → %d/%d（%.2f:1），下次采样生效", s_div_den, BSP_BAT_DIVIDER_NUM,
+             (double)s_div_den / (double)BSP_BAT_DIVIDER_NUM);
+    /* 强制下一次 tick 立刻重采：设置页调一下就能看到"电池 mV"变化 */
+    s_last_sample_us = 0;
+}
+
+int bsp_battery_get_divider(void) { return s_div_den; }
+
+bool bsp_battery_read_raw(int *adc_mv, int *bat_mv)
+{
+    if (s_last_adc_mv <= 0) {
+        if (adc_mv != NULL) {
+            *adc_mv = 0;
+        }
+        if (bat_mv != NULL) {
+            *bat_mv = 0;
+        }
+        return false;
+    }
+    if (adc_mv != NULL) {
+        *adc_mv = s_last_adc_mv;
+    }
+    if (bat_mv != NULL) {
+        *bat_mv = (s_state == BAT_STATE_OK) ? s_last_bat_mv : bat_mv_from_adc_mv(s_last_adc_mv);
+    }
+    return true;
 }
 
 bool bsp_battery_read(int *out_mv, int *out_percent)

@@ -17,6 +17,7 @@ idf_component_register(
         "net/net_link.c"
         "storage/sd_card.c"
         "power/power_mgr.c"
+        "settings/app_settings.c"
     "audio/audio_out.c"
         # ── 共享 UI（与 esp32/pc-sim 编译同一份源码）──────────────────────────
         "../../shared/ui/ui_app.c"
@@ -24,6 +25,7 @@ idf_component_register(
         "../../shared/ui/ui_bubble.c"
         "../../shared/ui/ui_dock.c"
         "../../shared/ui/ui_stage.c"
+        "../../shared/ui/ui_settings.c"
         "../../shared/ui/ui_theme.c"
         # 自建中文字库（tools/fontgen/gen-fonts.ps1 生成，勿手改）
         "../../shared/ui/fonts/dsh_pet_font_16.c"

@@ -18,6 +18,7 @@
 #include "ui/ui_bar.h"
 #include "ui/ui_bubble.h"
 #include "ui/ui_dock.h"
+#include "ui/ui_settings.h"
 #include "ui/ui_layout.h"
 #include "ui/ui_stage.h"
 #include "ui/ui_theme.h"
@@ -60,6 +61,7 @@ static bool s_pointer_prev;
 static int16_t s_press_x;
 static int16_t s_press_y;
 static int8_t s_pending_dock; /**< 1 = 待展开，-1 = 待收起，由 ui_app_tick 消费 */
+static bool s_pending_menu;   /**< 1 = 菜单入口被请求（设置页/上层接管），由 tick 消费 */
 
 /* 触摸光标（bring-up 诊断用；默认关闭，产量固件里不创建任何对象） */
 static bool s_cursor_enabled;
@@ -124,12 +126,21 @@ static void handle_swipe_release(int16_t x, int16_t y)
     if (ui_bar_ptt_contains(s_press_x, s_press_y)) {
         return;
     }
+    /* 设置页打开时不响应全屏手势：页面内部要能自由上下滚动。 */
+    if (ui_settings_visible()) {
+        return;
+    }
 
     if (!ui_dock_visible()) {
         if (s_press_y >= HAL_DISPLAY_HEIGHT - SWIPE_BOTTOM_BAND && dy <= SWIPE_OPEN_DY &&
             adx <= SWIPE_MAX_DX) {
-            dsh_hal_log(DSH_HAL_LOG_DEBUG, "ui", "swipe up detected (dy=%d) -> open dock", (int)dy);
-            s_pending_dock = 1;
+            dsh_hal_log(DSH_HAL_LOG_DEBUG, "ui", "swipe up detected (dy=%d) -> menu", (int)dy);
+            /* 有 on_open_menu 就交给上层（设置页），否则保持旧行为弹 Dock。 */
+            if (s_cbs.on_open_menu != NULL) {
+                s_pending_menu = true;
+            } else {
+                s_pending_dock = 1;
+            }
         }
     } else if (dy >= SWIPE_CLOSE_DY && adx <= SWIPE_MAX_DX * 2) {
         dsh_hal_log(DSH_HAL_LOG_DEBUG, "ui", "swipe down detected (dy=%d) -> close dock", (int)dy);
@@ -229,7 +240,13 @@ static void bar_on_ptt_release(void *user)
 static void bar_on_menu_tap(void *user)
 {
     (void)user;
-    ui_dock_show(); /* UI 自己负责打开 */
+    bool handled = false;
+    if (s_cbs.on_open_menu != NULL) {
+        handled = s_cbs.on_open_menu(s_cbs.user);
+    }
+    if (!handled) {
+        ui_dock_show(); /* 旧行为：Dock 由 UI 打开 */
+    }
     if (s_cbs.on_menu_tap != NULL) {
         s_cbs.on_menu_tap(s_cbs.user);
     }
@@ -318,6 +335,8 @@ int ui_app_init(void)
         ui_bar_create(s_screen, &bar_cbs, NULL);
     }
     ui_dock_create(s_screen, dock_on_item, NULL);
+    /* 设置页最后创建 → 天然在 Dock 之上；默认隐藏。 */
+    ui_settings_create(s_screen);
 
     s_inited = true;
     dsh_hal_log(DSH_HAL_LOG_INFO, "ui", "LVGL %d.%d.%d ready: %dx%d RGB565, 2x %d-line partial buffers",
@@ -339,6 +358,12 @@ void ui_app_tick(void)
 {
     if (!s_inited) {
         return;
+    }
+    if (s_pending_menu) {
+        s_pending_menu = false;
+        if (s_cbs.on_open_menu != NULL) {
+            (void)s_cbs.on_open_menu(s_cbs.user);
+        }
     }
     if (s_pending_dock > 0) {
         s_pending_dock = 0;

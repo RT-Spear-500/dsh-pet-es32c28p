@@ -23,6 +23,21 @@
 void power_mgr_init(void);
 
 /**
+ * @brief 配置省电档位（启动时/设置页改动时调用）。
+ *
+ * @param awake_pct   常亮亮度百分比 20..100
+ * @param dim_after_ms 无操作多久降到暗屏；0 = 不降（仅当 off_after_ms 也 > 0 时用于直接熄屏）
+ * @param off_after_ms 无操作多久全灭；0 = 不熄屏（常亮）
+ *
+ * 两个 0 的组合：dim=0 & off=0 → 常亮；dim=0 & off>0 → 到点直接全灭。
+ * 档位生效后立刻按当前 idle 时长重算一次（改设置能马上看到效果）。
+ */
+void power_mgr_set_profile(uint8_t awake_pct, uint32_t dim_after_ms, uint32_t off_after_ms);
+
+/** 当前档位（给设置页/日志回读）：任一 out 可为 NULL。 */
+void power_mgr_get_profile(uint8_t *awake_pct, uint32_t *dim_after_ms, uint32_t *off_after_ms);
+
+/**
  * @brief LVGL 循环每拍调用：更新亮度分级。
  *
  * 内部自己处理"什么时候降/什么时候灭"，调用方不需要计时。

@@ -62,3 +62,12 @@ bool sd_card_mounted(void);
 
 /** 卡的容量与文件系统名（给日志用；未挂载时返回空串）。 */
 const char *sd_card_info(void);
+
+/**
+ * @brief 主动卸载 FATFS（关机/深睡前用）。
+ *
+ * **调用方必须先停机并释放资源包**（`local_play_stop_wait()` + `local_assets_reload()`），
+ * 否则 local_assets 的 FILE* 会留在已卸载的 VFS 上。本函数只负责卸载与清状态，
+ * 卸载失败也按"已卸载"处理并打日志（此时已准备关机，重启是唯一出路）。
+ */
+esp_err_t sd_card_unmount(void);

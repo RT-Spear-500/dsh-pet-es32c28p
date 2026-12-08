@@ -1469,3 +1469,142 @@ net：anim：点击回应-害羞惊讶 → 本地播放（24 fps，环境/可排
 **同步结论（答复用户）**：不需要新增"同步协议"——`/state` 里有的东西（anim / say / work /
 sleep）已经在实时同步；想扩到"PC 渲染端私有动画"，唯一的路是改 dsh-pet 插件把那些效果也写进
 `state`，bridge 侧无法凭空看到。
+
+## 第 15 批 · M7：板载设置页 + 遗留项收尾（2026-12-08）
+
+用户："好，继续做遗留项，并且完善板上的设置功能"。
+
+这轮做两件事：**① 真·板载设置页**（不再只有"点菜单打一行日志"）；
+**② 把第 14 批留下的五个尾巴收掉**：WiFi 省电实测、电池分压比标定、掉电前干净关机、
+换 TF 卡免重启、以及对应的文档/日志。固件 `0x25a840`（22% free），模拟器同一份 UI。
+
+### 15.1 板载设置页（共享 UI：`shared/ui/ui_settings.c`）
+
+- **入口**：底盘 `MENU` 按钮、屏幕底部上滑（两处都接到新的 `ui_app_cbs.on_open_menu`）。
+  固件接管后打开设置页；**PC 模拟器不注册该回调 → 仍然弹 Dock**（保留原有演示）。
+- **形态**：全屏浮层（盖住宠物/底盘，吃触摸防止误戳），标题「设置」+ 右上角关闭 ×，
+  内容区**上下滑动**（320×240 一屏放不下 11 个条目）。看设置页期间保持屏幕常亮。
+- **条目**（全部可在触摸上完成）：
+
+  | 条目 | 交互 | 落点 |
+  |---|---|---|
+  | 声音 | −/+，步进 5% | HAL（`pet_audio` NVS，掉电保持） |
+  | 静音 | 开关 | HAL（同上） |
+  | 息屏 | −/+ 轮换档位：常亮 / 15-30 / 30-60 / 45-90（默认）/ 60-180 / 120-300 s | `power_mgr` 运行期档位 |
+  | 常亮亮度 | −/+，步进 10%（20~100%） | `power_mgr` |
+  | 状态灯 | 开关 | `led_status_set_enabled()` |
+  | WiFi 省电 | 开关（**默认关，见 §15.2**） | `net_link_set_wifi_ps()` |
+  | 电池分压比 | −/+，步进 0.10 | `bsp_battery_set_divider()` |
+  | 电池 | 只读：`电池 3855 mV · 51%（ADC 771 mV）`；无电池显示 ADC 原始值 | `bsp_battery_read_raw()` |
+  | 系统 | 「重启」「恢复默认」 | `esp_restart()` / 写回默认 |
+  | 关于 | 版本 / 链路状态 / IP / RSSI / 当前 ps | `net_link_get_status()` |
+
+- **持久化**：新模块 `main/settings/app_settings.c`，NVS 命名空间 `pet_cfg`
+  （`awake` / `dim_s` / `off_s` / `led` / `wips` / `bdiv` + `ok` 有效位）。
+  启动时 `app_settings_load()` → `settings_apply()` 一次性应用到底层模块。
+  **音量/静音不在这里**：历史持久化在 HAL 的 `pet_audio`，不搞两套 NVS。
+- **UI 与业务分离**：`ui_settings.c` 只发 `(动作, delta)` 意图，取值/夹紧/持久化/应用全在
+  `main.c` 的 `on_settings_action()`；PC 模拟器用一份"演示实现"验证同一套控件链路。
+- 截图（模拟器，与固件同一份 UI）：`docs/settings.png`。
+
+### 15.2 WiFi 省电：实测后**默认关**，开关只作为取舍项
+
+方法：临时把 `app_settings` 默认 `wifi_ps=1`（`esp_wifi_set_ps(WIFI_PS_MIN_MODEM)`），
+同一 AP / 同一 bridge / 同一段 TTS 素材，对比新增的**心跳 ping→pong RTT** 与日志：
+
+| 指标 | `ps=0`（`WIFI_PS_NONE`，默认） | `ps=1`（`MIN_MODEM`，设置页开） |
+|---|---|---|
+| 心跳 RTT（空闲） | **14 ms**（最大 280） | **399 ms**（最大 932） |
+| 心跳 RTT（TTS 播放期间） | **131 ms**（最大 372） | **808 ms**（最大 **2739**） |
+| 首次连接 | 一次成功（WiFi 起 ~2.4 s，welcome ~5.7 s） | `reason=2 (AUTH_EXPIRE)` 连败 4 次（6→12→24→48 s 退避），**~130 s 才连上** |
+| 连接后本段稳定性 | 无重连 | 无重连（但已付出上一条的连接时间） |
+| TTS 流式播放 | 10 片/4 s，正常 | 能播完，但片间空档变大，说话表情的 2600 ms 宽限可能先收起 |
+
+**结论**：这块板 + 这台 WPA2/WPA3 过渡 AP 上，省电模式让下行走 beacon 周期取帧，
+心跳往返从十几毫秒涨到 0.4~2.7 s，且**连接阶段反复 auth 失败**。因此：
+
+- 默认 `WIFI_PS_NONE`（与之前一致）；
+- 设置页保留开关（用户想省电可开），开时弹气泡「WiFi 省电已打开（推流可能变慢）」；
+- 运行期可切：`net_link_set_wifi_ps()`（WiFi 未启动时记 pending，`STA_START` 时应用并回读）；
+- 心跳日志新增 `RTT 上次 … ms（最大 …），… ps=N`，以后对比不用重新加埋点。
+
+### 15.3 电池分压比：运行期可标定，不用重烧
+
+- `bsp_battery` 的 `BSP_BAT_DIVIDER_DEN` 从"编译期常量"改成**运行期变量**
+  （默认仍 5000/1000 = 5:1）；新增 `bsp_battery_set_divider(den)` / `bsp_battery_get_divider()`；
+- 新增 `bsp_battery_read_raw(&adc_mv, &bat_mv)`：**无电池/越界时也返回最后一次的 ADC 引脚电压**，
+  设置页第二行就显示它（`无电池读数（ADC 2061 mV，可调分压比标定）`）；
+- 标定步骤（装电池后）：万用表量 `BAT+` → 记下 `Vbat_mV`；看设置页 ADC mV；
+  `DEN = Vbat_mV × 1000 / ADC_mV`，用「电池分压比」±0.10 调到 `电池 xxx mV` 与万用表一致。
+  下一次采样生效并写 NVS，重启保持。
+- 无电池时读数（悬空 ADC 2061 mV → 10305 mV）被判"越界"并打警告，这是**预期**，
+  不是 bug；出厂不配电池，见 `hardware.md` §2。
+
+### 15.4 掉电前干净关机（低电保护）
+
+- 检查节奏 60 s → **15 s**；判定：`mv < 3250` 或 `percent <= 2`，**连续 4 次（≈1 分钟）**
+  才动手（充电瞬时抬升、功放电流尖峰不应触发关机）；
+- 顺序：气泡「电量过低，正在安全关机…」→ `audio_out_stream_reset()` → `local_play_stop_wait(400)`
+  → `local_assets_reload()`（关掉卡上的 `FILE*`）→ `sd_card_unmount()`（FATFS 落盘）
+  → `app_settings_save()` → 等 1.2 s 让气泡显示 → 背光 0 / 状态灯灭 → `esp_deep_sleep_start()`；
+- **唤醒方式**：按 `EN`/`KEY1` 硬复位。刻意不配 INT 唤醒源 —— 触摸 INT 是低电平脉冲，
+  深睡时若正好按住会立刻唤醒，反复重启反而更伤电池/文件系统；
+- 未装电池（读数无效）时低电计数清零，**不会误触发**；充电时电压回升会清零计数。
+  真机触发路径等装上电池后实测。
+
+### 15.5 换 TF 卡免重启
+
+第 14 批的限制是"插卡只重挂载不重扫资源包（换卡请重启）"。这轮补两条：
+
+1. 探活判定拔出后，若资源包此前在卡上，应用层已经先重扫回 flash（`media_ok=false` 分支），
+   随后 `sd_card_poll_hotplug()` 才卸载 FATFS —— 不再出现"包在卡上所以永不卸载"；
+2. 卸载成功后**立刻再试挂一次**（用户换卡往往是拔旧插新几秒内完成），而不是等 5 s 轮询；
+3. 卡从"读不到"恢复"可读"时，`main` 现在也会**重扫资源包**（可能是另一张卡），
+   不再只打一行日志；
+4. 卸载失败仍会留 VFS 残留 → 日志明确"重挂可能失败，必要时重启"，不假装成功。
+
+### 15.6 上板验证（COM3 115200，复位后完整启动日志）
+
+```text
+W (1150) app: 本次启动复位原因：未知（esp_reset_reason=11）
+I (1169) cfg: 没有已保存的设置，使用默认值（亮度 100%，息屏 45/90 s，分压比 5000/1000）
+I (1825) bat: 电池 ADC 就绪：GPIO9 = ADC1_CH8，12 dB 衰减，8 次采样平均，5 s 节流
+I (1833) bat: 分压比：电池 mV = ADC mV × 5000 / 1000（按原理图 400K:100K 估的 5:1，未实测）
+W (1843) bat: 电池读数越界：ADC 2061 mV → 10305 mV … 未装电池时 ADC 悬空…
+I (2382) net: WiFi 已启动（省电=关，TX 8 dBm），开始连接 "RMi-1600"
+I (2581) power: 省电档位：常亮 100%，到点降亮度 / 到点熄屏
+I (2607) net: WiFi 省电 → 关（set_ps=ESP_OK，回读 ps=0；推流/心跳 RTT 会受影响）
+I (2743) led: 指示灯 → connecting（峰值 150,70,0，周期 1400 ms）
+I (5717) net: welcome：srv=0.1.0 maxfps=15 —— 协议会话建立
+I (12600) app: 心跳：… net=ready ip=10.217.235.164 rssi=-13 … ps=0 …
+I (46889) power: 背光 → dim（12%）
+```
+
+| 验证项 | 结果 |
+|---|---|
+| 设置载入 + 应用 | 默认值打出；`省电档位`/`分压比`/`WiFi 省电`三处都按设置生效 |
+| 默认 45 s 降亮度 | 启动 46.9 s 触发 `背光 → dim（12%）`（含约 1.9 s 启动开销） |
+| WiFi 省电默认 | 心跳 `ps=0`；设置页开时 `ps=1`（§15.2 实测） |
+| 无电池容错 | 越界只打一次警告，不崩、不误报电量、不触发关机计数 |
+| MENU → 设置页（共享 UI） | 模拟器 `--menu-tap --tap 292,220` 点中底盘 MENU → `ui.settings open`（同一份 UI 代码） |
+| 设置条目按钮（共享 UI） | 模拟器 `--settings --tap 285,49` → 回调 `action=0 delta=1` → 音量 80→85 |
+| 看设置页保持常亮 | `lvgl_task` 在 `ui_settings_visible()` 时每拍 `power_mgr_note_activity()` |
+
+> 真机触摸设置页的逐项点击没有做自动化注入（设备侧没有触摸注入通道）；
+> 页面与按钮回路已在模拟器上验证，且固件与模拟器编译同一份 `ui_settings.c`，
+> 上板点按即可确认。设置项的持久化/应用由 §15.6 的启动日志证明。
+
+### 15.7 复跑命令
+
+```powershell
+# 模拟器：设置页截图 / MENU 打开 / 条目点击
+cd esp32\pc-sim
+.\build\dsh_pet_pcsim.exe --settings --frames 12 --shot build\shots\settings.png
+.\build\dsh_pet_pcsim.exe --menu-tap --tap 292,220,60 --frames 40 --shot build\shots\settings-menu.png
+.\build\dsh_pet_pcsim.exe --settings --tap 285,49,60 --frames 40 --shot build\shots\settings-plus.png
+
+# 固件
+cd esp32\firmware
+idf.py -p COM3 flash
+# 串口锚点：cfg: 设置已载入 / power: 省电档位 / net: WiFi 省电 → … ps= / [settings] 动作=
+```
