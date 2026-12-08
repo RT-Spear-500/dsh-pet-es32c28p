@@ -44,6 +44,12 @@ bool local_play_start(const char *name, uint8_t fps, bool loop);
  */
 void local_play_set_hold(bool hold);
 
+/**
+ * 环境动画（PC 桌宠的点击回应等）：当前若有一次**一次性动作**在播，只排队不打断，
+ * 等它播完再接上（只留最新一条）。语义状态动画用 `local_play_start()`（可立刻切）。
+ */
+bool local_play_start_ambient(const char *name, uint8_t fps, bool loop);
+
 /** 同 `local_play_start`，但**绕过 hold**（用户在说话表情期间戳宠物用）。 */
 bool local_play_start_override(const char *name, uint8_t fps, bool loop);
 

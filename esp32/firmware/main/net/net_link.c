@@ -194,6 +194,34 @@ static void push_say(const char *text) {
     strncpy(s_status.last_msg, "say", sizeof(s_status.last_msg) - 1);
 }
 
+/* state 每拍重发同一句 say 的去重：说出口的"刚刚那帧 state"才算上屏。 */
+static char s_state_say[192];
+/* say 叶子 counter 是毫秒级大数（~1.8e12），32 位 int 会饱和成 INT_MAX，
+ * 导致"同一句"判断失效 —— 必须用 double 比。 */
+static double s_state_say_counter = -1;
+
+static void apply_state_say(const cJSON *say, const cJSON *counter) {
+    const bool has_counter = (counter != NULL && cJSON_IsNumber(counter));
+    const double c = has_counter ? counter->valuedouble : -1;
+    if (has_counter) {
+        if (c == s_state_say_counter) {
+            return; /* 同一句，state 只是被动画变化带着重推 */
+        }
+        s_state_say_counter = c;
+    }
+    if (cJSON_IsString(say) && say->valuestring[0] != '\0') {
+        if (!has_counter && strcmp(s_state_say, say->valuestring) == 0) {
+            return; /* 没有 counter 时的退路：文本相同就不重复上屏 */
+        }
+        strncpy(s_state_say, say->valuestring, sizeof(s_state_say) - 1);
+        s_state_say[sizeof(s_state_say) - 1] = '\0';
+        push_say(say->valuestring);
+    } else {
+        s_state_say[0] = '\0';
+        push_say_clear();
+    }
+}
+
 /*────────────────────────────────────────────────────────────────────────────
  * M5：语音事件队列 / 上行录音环 / 派活请求
  *
@@ -1079,6 +1107,7 @@ static void handle_text(const char *json, int len) {
         if (pet != NULL) {
             const cJSON *name = cJSON_GetObjectItemCaseSensitive(pet, "name");
             const cJSON *say = cJSON_GetObjectItemCaseSensitive(pet, "say");
+            const cJSON *say_counter = cJSON_GetObjectItemCaseSensitive(pet, "sayCounter");
             const cJSON *anim = cJSON_GetObjectItemCaseSensitive(pet, "anim");
             const cJSON *work = cJSON_GetObjectItemCaseSensitive(pet, "work");
             const cJSON *sleep = cJSON_GetObjectItemCaseSensitive(pet, "sleep");
@@ -1096,12 +1125,12 @@ static void handle_text(const char *json, int len) {
                 s_status.work = (int8_t)work->valueint;
             }
             /* 冷启动对齐 + 后续变化：welcome/state 里的 say 直接上屏。
-             * say 为 null 是**有效信息**（bridge 说"这句的展示时长到了"）→ 收起气泡。 */
-            if (cJSON_IsString(say) && say->valuestring[0] != '\0') {
-                push_say(say->valuestring);
-            } else {
-                push_say_clear();
-            }
+             * say 为 null 是**有效信息**（bridge 说"这句的展示时长到了"）→ 收起气泡。
+             *
+             * **只在新的一句时上屏**：state 是整段投影，动画一变就会重推整段，
+             * 同一句 say 若每次重推送，气泡会重新打字、说话表情反复重启（用户实测的
+             * "动作被重置"）。优先用 sayCounter 判新旧，老 bridge 没有这个字段时退回文本比较。 */
+            apply_state_say(say, say_counter);
             ESP_LOGI(TAG, "state：pet=%s anim=%s work=%d sleep=%d net.ok=%d",
                      s_status.pet_name, s_status.pet_anim, (int)s_status.work, (int)s_status.sleeping,
                      (net && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(net, "ok"))) ? 1 : 0);
@@ -1127,6 +1156,10 @@ static void handle_text(const char *json, int len) {
         const cJSON *source = cJSON_GetObjectItemCaseSensitive(root, "source");
         const cJSON *fps_j = cJSON_GetObjectItemCaseSensitive(root, "fps");
         const cJSON *loop_j = cJSON_GetObjectItemCaseSensitive(root, "loop");
+        /* 环境动画（ambient）：PC 桌宠的点击回应常成串下发，设备侧要排队播、不打断
+         * 正在进行的一次性动作；语义状态（working/sleeping…）则允许立刻切。 */
+        const cJSON *prio_j = cJSON_GetObjectItemCaseSensitive(root, "priority");
+        const bool ambient = cJSON_IsString(prio_j) && strcmp(prio_j->valuestring, "ambient") == 0;
         const char *anim_name = cJSON_IsString(name) ? name->valuestring : "";
         const bool want_local = cJSON_IsString(source) && strcmp(source->valuestring, "local") == 0;
         const uint8_t fps = cJSON_IsNumber(fps_j) ? (uint8_t)fps_j->valueint : 0;
@@ -1145,9 +1178,12 @@ static void handle_text(const char *json, int len) {
         if (have_local) {
             const local_anim_t *la = local_assets_find(anim_name);
             const uint8_t use_fps = fps ? fps : (la ? la->fps : 24);
-            if (local_play_start(anim_name, use_fps, loop)) {
-                ESP_LOGI(TAG, "anim：%s → 本地播放（%u fps%s，bridge 说 source=%s）", anim_name, (unsigned)use_fps,
-                         loop ? " 循环" : "", want_local ? "local" : "stream");
+            const bool started = ambient ? local_play_start_ambient(anim_name, use_fps, loop)
+                                         : local_play_start(anim_name, use_fps, loop);
+            if (started) {
+                ESP_LOGI(TAG, "anim：%s → 本地播放（%u fps%s，%s，bridge 说 source=%s）", anim_name, (unsigned)use_fps,
+                         loop ? " 循环" : "", ambient ? "环境/可排队" : "状态/可立刻切",
+                         want_local ? "local" : "stream");
             } else {
                 ESP_LOGW(TAG, "anim：%s 本地播放启动失败", anim_name);
             }

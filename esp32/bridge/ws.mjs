@@ -806,6 +806,16 @@ export function createBridgeWsServer(opts) {
    * @param {object} [o]
    * @param {boolean} [o.force] - 同名也重推（hello 冷启动用）。
    */
+  /**
+   * 动画优先级：点击回应是渲染端本地行为（PC 上点一下会连发几个），对设备来说是
+   * "环境动画"—— 不该打断设备上正在播的一次性动作；工作/睡觉等状态动画则是
+   * "语义动画"，允许立刻切。
+   */
+  function animPriority(name) {
+    const clicks = getConfig()?.main?.animations?.clicks;
+    return Array.isArray(clicks) && clicks.includes(name) ? 'ambient' : 'state';
+  }
+
   function applyAnim(session, name, o = {}) {
     if (!session.helloDone) return;
     if (name === session.lastAnimName && o.force !== true) return;
@@ -823,6 +833,7 @@ export function createBridgeWsServer(opts) {
         fps: manifest?.fps ?? session.maxFps(),
         loop: isLoopAnimation(name),
         source: 'local',
+        priority: animPriority(name),
       });
       log.info('动画走本地', { session: session.id, name });
       return;
@@ -837,6 +848,7 @@ export function createBridgeWsServer(opts) {
         fps: Math.min(manifest?.fps ?? session.maxFps(), session.maxFps()),
         loop: isLoopAnimation(name),
         source: 'stream',
+        priority: animPriority(name),
       });
       const pump = frames.createPump({
         name,

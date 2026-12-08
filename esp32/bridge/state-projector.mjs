@@ -212,6 +212,10 @@ export function projectState(pollState, o) {
     pet: {
       name: typeof o.petName === 'string' && o.petName.trim() !== '' ? o.petName.trim() : petId,
       say,
+      /* say 的计数器：设备用它判"是不是同一句台词被 state 每拍重发"。
+       * state 是整段投影，动画一变就会重推整段；没有这个字段的话设备会把同一句
+       * 气泡重新打字、说话表情也跟着重启（用户实测的"动作被重置"来源之一）。 */
+      sayCounter: leaves?.say?.counter ?? 0,
       anim,
       sleep: sleeping,
       work,

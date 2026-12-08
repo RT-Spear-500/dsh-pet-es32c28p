@@ -157,6 +157,7 @@ bridge → 设备的**二进制**消息：
   "pet": {
     "name": "蓝毛小女仆",
     "say": "主人的活干完了",          // 当前气泡文字，可能为 null
+    "sayCounter": 1796706938778,       // say 叶子的 counter（新增，用于去重；老设备忽略即可）
     "anim": "工作状态-忙碌点按",       // 当前动画名
     "sleep": false,
     "work": "working"                  // thinking|working|result|waiting|success|error|null
@@ -177,6 +178,12 @@ dsh-pet 的 `say` 叶子**不会自己过期**：它只记"最近说过什么"�
 - 台词停留时长取 say 叶子的 `duration`（ms），缺省 **10 s**，钳制在 3 s~120 s；`duration: 0` = 不显示；
 - 到点后 bridge 在 `state.pet.say` 里发 **`null`**，设备据此**收起气泡**；
 - 换新台词（文本或 `counter` 变化）重新计时。
+
+`state.pet.sayCounter`（新增，可选的向后兼容字段）= `say` 叶子的 `counter`。`state` 是整段投影，
+**动画一变就会把同一句 `say` 连同整段 state 重推一次**；设备若只看文本，会把同一句气泡重新打字、
+说话表情也跟着重启（用户实测的"动作定时重置"来源之一）。设备用它判"这是不是新的一句"。
+注意 counter 是毫秒级大数（~1.8e12），**32 位 `int` 会饱和成 `INT_MAX`**，设备侧必须用
+`double`（cJSON 的 `valuedouble`）比较，否则所有台词会被当成同一句。
 
 设备侧语义：`state.pet.say` 为空/`null` = "收起气泡"，**不是"没有变化"**。
 如果把空值当"无事发生"，最后一句会永远挂在屏幕上（空闲时气泡一直被占用）。

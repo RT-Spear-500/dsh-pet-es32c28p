@@ -480,11 +480,16 @@ static void stress_task(void *arg) {
 static const char *const SPEECH_FACE_ANIM_THINK = "工作状态-思考冒泡";
 static const char *const SPEECH_FACE_ANIM_HAPPY = "点击回应-开心跃动";
 /** 说话结束后多久才收表情：覆盖 TTS 分片/气泡分页之间的空档（毫秒） */
-#define SPEECH_FACE_GRACE_MS 1200u
+/* 说完之后表情再撑一会儿：TTS 是从 state 到达后才开始合成/下发的（实测桥接侧
+ * 合成+首片约 1.7~2 s），1200 ms 会在"气泡先打完字、语音还没开口"的缝里把表情
+ * 收掉又重启 —— 用户看到的就是动作被重置。2600 ms 覆盖这段流水线延迟。 */
+#define SPEECH_FACE_GRACE_MS 2600u
 /** 最近一次"正在说话"的时刻（app_now_ms） */
 static uint32_t s_speech_last_ms;
 static bool s_speech_face_active;
 static char s_speech_restore_anim[48];
+/** 说话前的动画是不是循环：一次性动作恢复时就别按循环播（会变成永不落地） */
+static bool s_speech_restore_loop;
 static ui_mood_t s_speech_restore_mood;
 
 /** 当前动画是否"可以被说话表情临时覆盖"（待机/呼吸/点击回应 或 没在播）。 */
@@ -511,9 +516,11 @@ static void speech_face_tick(void) {
         s_speech_face_active = true;
         s_speech_restore_mood = ui_get_mood();
         snprintf(s_speech_restore_anim, sizeof(s_speech_restore_anim), "%s", (cur != NULL) ? cur : "");
+        s_speech_restore_loop = local_play_is_looping();
         const bool happy = (s_speech_restore_mood == UI_MOOD_HAPPY);
         const char *face = happy ? SPEECH_FACE_ANIM_HAPPY : SPEECH_FACE_ANIM_THINK;
-        if (!local_play_start(face, 24, true)) {
+        /* 说话表情优先于环境动画（PC 点击回应）：用 override 立刻切过来，再由 hold 守住舞台 */
+        if (!local_play_start_override(face, 24, true)) {
             s_speech_face_active = false;
             return;
         }
@@ -531,13 +538,14 @@ static void speech_face_tick(void) {
             ui_set_mood(s_speech_restore_mood);
         }
         local_play_set_hold(false);
-        if (s_speech_restore_anim[0] != '\0') {
-            local_play_start(s_speech_restore_anim, 24, true);
-        } else {
-            local_play_start("待机呼吸休闲", 24, true);
-        }
-        ESP_LOGI(TAG, "[face] 说话结束，恢复：%s",
-                 s_speech_restore_anim[0] ? s_speech_restore_anim : "待机呼吸休闲");
+        /* 恢复也走 override：别被排队的旧环境动画拖延（过期的点击回应已经没意义）。
+         * 说话前若是一次性动作，它现在已经过期了 —— 回待机循环，别把它当循环重播。 */
+        const char *restore = (s_speech_restore_anim[0] != '\0' && s_speech_restore_loop)
+                                   ? s_speech_restore_anim
+                                   : "待机呼吸休闲";
+        local_play_start_override(restore, 24, true);
+        ESP_LOGI(TAG, "[face] 说话结束，恢复：%s%s", restore,
+                 (s_speech_restore_anim[0] != '\0' && !s_speech_restore_loop) ? "（原动作是一次性，已过期→回待机）" : "");
     }
 }
 

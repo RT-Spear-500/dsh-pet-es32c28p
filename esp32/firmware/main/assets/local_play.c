@@ -43,6 +43,15 @@ static bool s_pending;
 static bool s_active;
 /** 说话表情等"舞台持有者"：置位时外部换动画请求一律忽略（见 local_play_set_hold） */
 static volatile bool s_hold;
+
+/**
+ * 一次性动作的"排队位"：bridge 推来的环境动画（PC 桌宠的点击回应等）在当前一次性动作播完前
+ * 不立刻切换，只留最新一条。用户自己的点击走 override（force），不受这里影响。
+ */
+static char s_deferred_name[48];
+static uint8_t s_deferred_fps;
+static bool s_deferred_loop;
+static bool s_deferred;
 static char s_current[48];
 
 /* 帧数据**双缓冲**：一帧正在解码上屏，下一帧已经在读了。
@@ -205,6 +214,22 @@ static void play_task(void *arg)
             s_active = false;
             s_current[0] = '\0';
             if (!interrupted) {
+                /* 有排队的环境动画：先接上它（PC 桌宠的一次性动作），不回落待机 */
+                if (s_deferred) {
+                    const local_anim_t *queued = local_assets_find(s_deferred_name);
+                    const uint8_t queued_fps = s_deferred_fps;
+                    const bool queued_loop = s_deferred_loop;
+                    s_deferred = false;
+                    if (queued != NULL) {
+                        xSemaphoreTake(s_lock, portMAX_DELAY);
+                        s_cmd.anim = queued;
+                        s_cmd.fps = queued_fps;
+                        s_cmd.loop = queued_loop;
+                        xSemaphoreGive(s_lock);
+                        ESP_LOGI(TAG, "排队动画接上：%s", queued->name);
+                        continue;
+                    }
+                }
                 /* 一次性动作播完：停 350 ms 让动作"落地"，然后自动回落到待机循环。
                  * 期间如果来了新命令（用户又点了），就让位给新命令。 */
                 const local_anim_t *idle = find_idle_anim();
@@ -260,7 +285,7 @@ esp_err_t local_play_init(void)
     return ESP_OK;
 }
 
-static bool start_ex(const char *name, uint8_t fps, bool loop, bool force)
+static bool start_ex(const char *name, uint8_t fps, bool loop, bool force, bool ambient)
 {
     if (!s_ready || name == NULL) {
         return false;
@@ -275,9 +300,27 @@ static bool start_ex(const char *name, uint8_t fps, bool loop, bool force)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     /* 同一个循环动画再请求一次 = 继续播，不要从头开始（bridge 会周期性重发 anim） */
     const bool same_loop = loop && (s_cmd.anim == anim) && !s_cmd.stop;
+    const bool one_shot_busy = s_active && !s_cmd.loop;
     xSemaphoreGive(s_lock);
     if (same_loop) {
+        if (force) {
+            s_deferred = false; /* 用户自己点了：丢掉过期的环境动画 */
+        }
         return true;
+    }
+
+    if (!force && ambient && one_shot_busy) {
+        /* 环境动画不打断正在进行的一次性动作（PC 桌宠点击回应常成串下发）：
+         * 只记最新一条，等当前动作播完再接上。 */
+        snprintf(s_deferred_name, sizeof(s_deferred_name), "%s", name);
+        s_deferred_fps = fps;
+        s_deferred_loop = loop;
+        s_deferred = true;
+        ESP_LOGI(TAG, "播放中：%s 排队（不打断 %s）", name, s_current);
+        return true;
+    }
+    if (force) {
+        s_deferred = false; /* 用户动作优先，过期的环境动画不再补播 */
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_cmd.anim = anim;
@@ -295,6 +338,7 @@ void local_play_stop(void)
     if (!s_ready) {
         return;
     }
+    s_deferred = false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_cmd.anim = NULL;
     s_cmd.stop = true;
@@ -303,12 +347,22 @@ void local_play_stop(void)
     xSemaphoreGive(s_signal);
 }
 
-bool local_play_start(const char *name, uint8_t fps, bool loop) { return start_ex(name, fps, loop, false); }
+/** 语义状态动画（工作/睡觉/待机等）：可以立刻切，不等一次性动作播完。 */
+bool local_play_start(const char *name, uint8_t fps, bool loop) { return start_ex(name, fps, loop, false, false); }
+
+/** 环境动画（PC 桌宠的点击回应等）：当前一次性动作没播完时只排队，不打断。 */
+bool local_play_start_ambient(const char *name, uint8_t fps, bool loop) { return start_ex(name, fps, loop, false, true); }
 
 /** 用户在说话表情期间戳宠物：绕开 hold，保证点击回应不被表情占用吞掉。 */
-bool local_play_start_override(const char *name, uint8_t fps, bool loop) { return start_ex(name, fps, loop, true); }
+bool local_play_start_override(const char *name, uint8_t fps, bool loop) { return start_ex(name, fps, loop, true, false); }
 
-void local_play_set_hold(bool hold) { s_hold = hold; }
+void local_play_set_hold(bool hold)
+{
+    s_hold = hold;
+    if (hold) {
+        s_deferred = false; /* 说话表情接管舞台，排队的环境动画作废 */
+    }
+}
 
 bool local_play_stop_wait(uint32_t timeout_ms)
 {
