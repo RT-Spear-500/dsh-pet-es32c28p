@@ -290,6 +290,9 @@ static void snd_chip_refresh(void)
 }
 
 /** 提示回调：静音/音量变化时弹一条气泡，让操作有明确反馈。 */
+static void (*s_blank_cb)(void *user); /**< 点空白处（非宠物、非控件）的回调：唤醒/招呼用 */
+static void *s_blank_user;
+
 static void (*s_notice_cb)(const char *text, void *user);
 static void *s_notice_user;
 
@@ -404,8 +407,12 @@ static void pet_hit_clicked_cb(lv_event_t *e)
 {
     (void)e;
 
-    /* 点空白处不是"戳到宠物"：不做回弹、不通知上层（否则会满屏乱触发）。 */
+    /* 点空白处不是"戳到宠物"：不做回弹/不播戳宠物的音效，但会通知上层一次
+     * （唤醒息屏 / 宠物"在呢"招呼这种低风险反馈 —— 完全不响应会让人觉得屏幕死了）。 */
     if (!touch_on_pet()) {
+        if (s_blank_cb != NULL) {
+            s_blank_cb(s_blank_user);
+        }
         return;
     }
     /* 被戳一下的快速回弹（纯位移） */
@@ -821,3 +828,10 @@ void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc, int16_t anchor_x, int16_t
 
 /** 当前情绪（给指示灯/日志等外部消费者读，不改变任何 UI）。 */
 ui_mood_t ui_stage_get_mood(void) { return s_mood_current; }
+
+/** 注册"点空白处"回调（应用层用它做唤醒/招呼）。传 NULL 取消。 */
+void ui_stage_set_blank_tap_cb(void (*cb)(void *user), void *user)
+{
+    s_blank_cb = cb;
+    s_blank_user = user;
+}

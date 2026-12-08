@@ -10,11 +10,13 @@ idf_component_register(
         "assets/local_play.c"
         "bsp/bsp_display.c"
         "bsp/bsp_touch.c"
+        "bsp/bsp_battery.c"
         "hal/hal_esp32.c"
         "led_status.c"
         "frame/frame_decode.c"
         "net/net_link.c"
         "storage/sd_card.c"
+        "power/power_mgr.c"
     "audio/audio_out.c"
         # ── 共享 UI（与 esp32/pc-sim 编译同一份源码）──────────────────────────
         "../../shared/ui/ui_app.c"
@@ -40,6 +42,8 @@ idf_component_register(
         esp_driver_gpio
         esp_driver_i2c
         esp_driver_i2s
+        esp_driver_ledc
+        esp_adc
         esp_timer
         esp_wifi
         esp_netif

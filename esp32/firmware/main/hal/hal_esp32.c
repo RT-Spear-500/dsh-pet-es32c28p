@@ -23,6 +23,7 @@
 #include "bsp/bsp_display.h"
 #include "bsp/bsp_pins.h"
 #include "bsp/bsp_touch.h"
+#include "power/power_mgr.h"
 #include "esp_log.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -45,6 +46,7 @@ static struct {
     int64_t base_uptime_ms;   /**< 校准时对应的 uptime，用于算差值 */
     bool touch_ready;
     bool touch_debug;
+    bool touch_swallow;       /**< 息屏唤醒的"那一下"触摸：吞掉，不传给 LVGL */
     bool last_pressed;
     int16_t last_x;
     int16_t last_y;
@@ -283,15 +285,25 @@ bool dsh_hal_pointer_read(dsh_hal_pointer_t *out) {
     }
 
     if (raw.pressed) {
+        power_mgr_note_activity(); /* 手指在屏上（含滑动/长按）都算活动 */
         int16_t x = 0;
         int16_t y = 0;
         bsp_touch_apply_transform(raw.raw_x, raw.raw_y, bsp_touch_get_transform(), &x, &y);
         s_hal.last_x = x;
         s_hal.last_y = y;
     }
+
+    /* 息屏时"第一下触摸"只用来点亮屏幕：吞掉它，别让用户盲点一下顺手戳到宠物。
+     * 暗屏（还看得见画面）不吞 —— 这一下应该正常响应，同时亮度恢复。 */
+    if (raw.pressed && !s_hal.last_pressed) {
+        s_hal.touch_swallow = power_mgr_touch_wake();
+    }
+    if (!raw.pressed) {
+        s_hal.touch_swallow = false;
+    }
     s_hal.last_pressed = raw.pressed;
 
-    out->pressed = s_hal.last_pressed;
+    out->pressed = s_hal.last_pressed && !s_hal.touch_swallow;
     out->x = s_hal.last_x;
     out->y = s_hal.last_y;
     return true;

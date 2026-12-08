@@ -36,6 +36,9 @@ void ui_stage_set_mood(ui_mood_t mood);
 /** 当前情绪（只读；指示灯等外部状态消费者用）。 */
 ui_mood_t ui_stage_get_mood(void);
 
+/** 注册"点空白处"回调（非宠物/非控件的点按）：应用层用来做息屏唤醒、宠物招呼。 */
+void ui_stage_set_blank_tap_cb(void (*cb)(void *user), void *user);
+
 /**
  * 状态环进度。
  * @param permille 0..1000（千分比）。真机用来表示「工作进度 / 按住说话的录音时长」。

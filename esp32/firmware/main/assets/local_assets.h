@@ -40,6 +40,23 @@ typedef struct {
  */
 esp_err_t local_assets_init(void);
 
+/**
+ * 启动时是否遇到了**资源包版本不符**（给 main 弹启动气泡用，别在播放路径里调用）。
+ *
+ * 为什么需要它：`local_assets_init()` 只会返回一个笼统的错误码 —— 卡上/分区里的包
+ * 旧了、根本没包、分区没烧，对用户来说都是"没有本地动画"。版本号在 init 读 header
+ * 时已经看到过，这里直接取记下来的值（**不会**再去读一遍分区/卡）。
+ *
+ * 语义（刻意保守，避免误报）：只有 **最终没有装载到任何可用资源包**、且过程中见过
+ * 版本不符时才返回 true。卡上包旧但 flash 包新并成功兜底的情况不算 —— 那时播放在
+ * 正常跑（只是少了几十个动画），不该弹"错误"气泡去打扰用户，日志里已有记录。
+ *
+ * @param got    输出：看到的不符版本号（可为 NULL）
+ * @param expect 输出：固件期望的版本号（可为 NULL）
+ * @return true 表示"提示用户重新打包/拷贝资源"是有意义的
+ */
+bool local_assets_version_mismatch(uint16_t *got, uint16_t *expect);
+
 /** 资源来自哪里："sd" / "flash" / "none"（日志与心跳用）。 */
 const char *local_assets_source(void);
 

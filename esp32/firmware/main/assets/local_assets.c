@@ -61,6 +61,12 @@ static int s_count;
 static uint32_t s_pack_bytes;
 static char s_desc[80];
 
+/* 版本校验结果：init 读 header 时记下来，给 main 的启动提示用。
+ * 为什么不在查询函数里重读 header：那要再碰一次分区/文件，启动路径上没必要；
+ * 而且 init 之后 s_fp 可能还开着，重读会把播放器的读偏移搅乱。 */
+static bool s_version_seen;     /**< init 过程中见过版本不符 */
+static uint16_t s_seen_version; /**< 看到的那个不符版本号（SD 与 flash 都有时取后一个） */
+
 /** 当前已读帧表的动画（同一时间只有一个在播） */
 static const local_anim_t *s_prepared;
 static frame_entry_t *s_frame_table;
@@ -112,6 +118,10 @@ static esp_err_t load_pack(void)
     }
     if (version != PACK_VERSION) {
         ESP_LOGE(TAG, "资源包版本 %u 与固件期望 %u 不符（重新打包并烧写/拷贝）", version, PACK_VERSION);
+        /* 记下来：最终可能因为"另一个源压根没有包"而返回 ESP_ERR_NOT_FOUND，
+         * main 只能靠这个把"版本旧了"和"根本没资源"区分开（否则用户看不到提示）。 */
+        s_version_seen = true;
+        s_seen_version = version;
         return ESP_ERR_INVALID_VERSION;
     }
     if (count <= 0 || count > PACK_MAX_ANIMS) {
@@ -228,6 +238,22 @@ esp_err_t local_assets_init(void)
         return ESP_OK;
     }
     return try_flash();
+}
+
+bool local_assets_version_mismatch(uint16_t *got, uint16_t *expect)
+{
+    /* s_src != SRC_NONE 说明最终有可用资源包：哪怕过程中见过旧版本（例如卡上包旧、
+     * flash 包新并成功兜底），播放也是正常的，不该报给用户。 */
+    if (!s_version_seen || s_src != SRC_NONE) {
+        return false;
+    }
+    if (got != NULL) {
+        *got = s_seen_version;
+    }
+    if (expect != NULL) {
+        *expect = PACK_VERSION;
+    }
+    return true;
 }
 
 int local_assets_count(void) { return s_count; }

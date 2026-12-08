@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "bsp/bsp_pins.h"
+#include "bsp/bsp_battery.h"
 #include "driver/gpio.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -31,6 +32,7 @@
 #include "storage/sd_card.h"
 #include "audio/audio_out.h"
 #include "led_status.h"
+#include "power/power_mgr.h"
 #include "assets/local_play.h"
 #include "frame/frame_decode.h"
 #include "net/net_link.h"
@@ -41,6 +43,9 @@
 
 static const char *TAG = "app";
 
+
+/** 资源包版本不符等启动期问题：UI 就绪后弹一条气泡告诉用户怎么修。 */
+static char s_assets_note[96];
 /** BOOT 键按住开机 → 触摸诊断模式（串口打印候选映射 + 屏幕触摸光标）。 */
 static bool s_bringup_touch;
 
@@ -115,18 +120,26 @@ static uint32_t s_page_per_char_ms;
 
 static uint32_t app_now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
-/** 上屏一条气泡，并记下来源与寿命。 */
-static void bubble_show(const char *text, bubble_src_t src) {
+/** 上屏一条气泡并**指定停留时长**（0 = 按来源规则，本地提示用默认 15 s）。 */
+static void bubble_show_hold(const char *text, bubble_src_t src, uint32_t hold_ms) {
     if (text == NULL || text[0] == '\0') {
         return;
     }
     s_bubble_src = src;
     s_bubble_clear_pending = false;
-    s_bubble_until_ms = (src == BUBBLE_SRC_LOCAL) ? (app_now_ms() + BUBBLE_LOCAL_HOLD_MS) : 0;
+    uint32_t ms = hold_ms;
+    if (ms == 0 && src == BUBBLE_SRC_LOCAL) {
+        ms = BUBBLE_LOCAL_HOLD_MS;
+    }
+    s_bubble_until_ms = (ms != 0) ? (app_now_ms() + ms) : 0;
     ui_set_bubble_text(text);
     /* 一行一条：上板后能直接看出"气泡是被谁占用/什么时候收的"，比截图快。 */
-    ESP_LOGI(TAG, "[bubble] %s %u B", (src == BUBBLE_SRC_NET) ? "net" : "local", (unsigned)strlen(text));
+    ESP_LOGI(TAG, "[bubble] %s %u B（停 %u ms）", (src == BUBBLE_SRC_NET) ? "net" : "local",
+             (unsigned)strlen(text), (unsigned)ms);
 }
+
+/** 上屏一条气泡（停留时长按来源规则）。 */
+static void bubble_show(const char *text, bubble_src_t src) { bubble_show_hold(text, src, 0); }
 
 /** 真正收起气泡（调用方保证不是打字中）。 */
 static void bubble_clear_now(void) {
@@ -297,6 +310,7 @@ static void voice_task(void *arg) {
 
 /** 处理一条语音事件（LVGL 上下文）。 */
 static void handle_voice_event(const net_voice_event_t *ev) {
+    power_mgr_note_activity(); /* 语音事件=用户在操作，屏幕不该正巧变暗 */
     if (ev->type == NET_VOICE_ASR_TEXT) {
         strncpy(s_pending_asr, ev->text, sizeof(s_pending_asr) - 1);
         s_pending_asr[sizeof(s_pending_asr) - 1] = '\0';
@@ -453,6 +467,165 @@ static void stress_task(void *arg) {
  * LVGL 任务
  *──────────────────────────────────────────────────────────────────────────*/
 
+/*────────────────────────────────────────────────────────────────────────────
+ * P0 · 说话时做表情
+ *
+ * TTS 朗读时如果表情还是"待机呼吸"，看起来就是一块在放录音的屏幕。做法：
+ * 说话期间把动画切成"思考冒泡"并循环、情绪切 THINKING；说完恢复原动画与情绪。
+ *
+ * 只在"当前是待机/点击回应这类可被覆盖的动画"时接管 —— 干活/睡觉有明确语义的
+ * 动画不抢（用户更关心它在干嘛，而不是它嘴在动）。
+ *──────────────────────────────────────────────────────────────────────────*/
+/** 说话表情用的两个动画：默认"思考冒泡"；高兴时用"开心跃动"（任务刚做完的朗读）。 */
+static const char *const SPEECH_FACE_ANIM_THINK = "工作状态-思考冒泡";
+static const char *const SPEECH_FACE_ANIM_HAPPY = "点击回应-开心跃动";
+static bool s_speech_face_active;
+static char s_speech_restore_anim[48];
+static ui_mood_t s_speech_restore_mood;
+
+/** 当前动画是否"可以被说话表情临时覆盖"（待机/呼吸/点击回应 或 没在播）。 */
+static bool anim_takeoverable(const char *name) {
+    if (name == NULL || name[0] == '\0') {
+        return true;
+    }
+    return strstr(name, "待机") != NULL || strstr(name, "呼吸") != NULL ||
+           strstr(name, "点击回应") != NULL;
+}
+
+/** LVGL 每拍调用：说话开始/结束时切换表情（边沿触发，稳定期零开销）。 */
+static void speech_face_tick(void) {
+    const bool speaking = audio_out_stream_busy() || ui_bubble_is_typing();
+    if (speaking && !s_speech_face_active) {
+        const char *cur = local_play_current();
+        if (!anim_takeoverable(cur)) {
+            return;
+        }
+        s_speech_face_active = true;
+        s_speech_restore_mood = ui_get_mood();
+        snprintf(s_speech_restore_anim, sizeof(s_speech_restore_anim), "%s", (cur != NULL) ? cur : "");
+        const bool happy = (s_speech_restore_mood == UI_MOOD_HAPPY);
+        const char *face = happy ? SPEECH_FACE_ANIM_HAPPY : SPEECH_FACE_ANIM_THINK;
+        if (!local_play_start(face, 24, true)) {
+            s_speech_face_active = false; /* 资源包里没这个动画：保持原样 */
+            return;
+        }
+        if (!happy) {
+            ui_set_mood(UI_MOOD_THINKING);
+        }
+        ESP_LOGI(TAG, "[face] 说话表情：%s（循环，%s）", face, happy ? "开心" : "思考");
+    } else if (!speaking && s_speech_face_active) {
+        s_speech_face_active = false;
+        if (ui_get_mood() == UI_MOOD_THINKING) {
+            ui_set_mood(s_speech_restore_mood);
+        }
+        if (s_speech_restore_anim[0] != '\0') {
+            local_play_start(s_speech_restore_anim, 24, true);
+        } else {
+            local_play_start("待机呼吸休闲", 24, true);
+        }
+        ESP_LOGI(TAG, "[face] 说话结束，恢复：%s",
+                 s_speech_restore_anim[0] ? s_speech_restore_anim : "待机呼吸休闲");
+    }
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * P1 · 电池电量（TP4054 + GPIO9 分压，无电量计 IC）
+ *
+ * 出厂没装电池：读数无效是正常状态（USB 供电），所以"读不到"不报警、只在日志里说一句；
+ * 只有"读到了且低于 15%"才弹一次气泡（10 分钟冷却，别一直催）。
+ *──────────────────────────────────────────────────────────────────────────*/
+#define BATT_CHECK_MS (60 * 1000)
+#define BATT_WARN_COOLDOWN_MS (10 * 60 * 1000)
+#define BATT_LOW_PERCENT 15
+
+static uint32_t s_batt_next_ms;
+static uint32_t s_batt_warned_ms;
+/*────────────────────────────────────────────────────────────────────────────
+ * P1 · TF 卡热插拔（板子没有卡检测脚，只能软件轮询）
+ *
+ * 1) 没挂载：每 5 s 试挂一次，插上卡就能自己活过来；
+ * 2) 已挂载：模块内部探活，连续失败 3 次才认为拔出（并且只在资源包不是来自卡时
+ *    才敢卸载，否则会拆掉正在读的文件系统 —— 见 sd_card.c 里的安全约束）。
+ * 这里只负责把状态变化翻译成一句气泡提示。
+ *──────────────────────────────────────────────────────────────────────────*/
+static bool s_sd_was_mounted;
+
+static void sd_hotplug_tick(void) {
+    sd_card_poll_hotplug();
+    const bool mounted = sd_card_mounted();
+    if (mounted == s_sd_was_mounted) {
+        return;
+    }
+    s_sd_was_mounted = mounted;
+    ESP_LOGI(TAG, "[sd] TF 卡%s", mounted ? "已重新挂载（重启后使用卡上动画）" : "已拔出（继续用内置动画）");
+    bubble_show(mounted ? "TF 卡接上了（重启后用它）" : "TF 卡拔出了，用内置动画", BUBBLE_SRC_LOCAL);
+}
+
+
+static void battery_tick(void) {
+    bsp_battery_tick(); /* 采样节流在模块内部（5 s 一次） */
+    if (s_batt_next_ms != 0 && (int32_t)(app_now_ms() - s_batt_next_ms) < 0) {
+        return;
+    }
+    s_batt_next_ms = app_now_ms() + BATT_CHECK_MS;
+    int mv = 0;
+    int percent = 0;
+    if (!bsp_battery_read(&mv, &percent)) {
+        return; /* 未装电池/读数无效：模块自己会节流打日志 */
+    }
+    ESP_LOGI(TAG, "[bat] 电池 %d mV / %d%%", mv, percent);
+    if (percent <= BATT_LOW_PERCENT &&
+        (s_batt_warned_ms == 0 || (uint32_t)(app_now_ms() - s_batt_warned_ms) >= BATT_WARN_COOLDOWN_MS)) {
+        s_batt_warned_ms = app_now_ms();
+        char line[64];
+        snprintf(line, sizeof(line), "电量低（%d%%），该充电了", percent);
+        bubble_show(line, BUBBLE_SRC_LOCAL);
+        ESP_LOGW(TAG, "[bat] 电量低：%d%%（%d mV）", percent, mv);
+    }
+}
+/* 点空白处的"在呢"回应：情绪高兴一小会儿再回待机（别把派活/录音的情绪盖掉）。 */
+static uint32_t s_happy_until_ms;
+static void happy_mood_tick(void) {
+    if (s_happy_until_ms == 0) {
+        return;
+    }
+    if ((int32_t)(app_now_ms() - s_happy_until_ms) < 0) {
+        return;
+    }
+    s_happy_until_ms = 0;
+    if (!s_speech_face_active && ui_get_mood() == UI_MOOD_HAPPY) {
+        ui_set_mood(UI_MOOD_IDLE);
+    }
+}
+
+/**
+ * 点空白处（非宠物、非控件）：低风险反馈。
+ *
+ * 以前完全没反应（怕误触），但"点哪都没动静"会让人觉得屏幕死了。现在给一个
+ * 最小回应：气泡"在呢" + 高兴情绪 1.2 s + 一次点击回应动画；录音/确认/正在打字时
+ * 不打断（那都是用户正在操作的界面）。
+ */
+static void on_blank_tap(void *user) {
+    (void)user;
+    power_mgr_note_activity();
+    if (s_rec_active || ui_stage_confirm_visible()) {
+        return;
+    }
+    if (ui_bubble_is_typing()) {
+        return;
+    }
+    if (power_mgr_screen_off()) {
+        return; /* 兜底：息屏那一下 HAL 已吞掉，正常不会走到这里 */
+    }
+    bubble_show_hold("在呢", BUBBLE_SRC_LOCAL, 1500);
+    ui_set_mood(UI_MOOD_HAPPY);
+    s_happy_until_ms = app_now_ms() + 1200;
+    const char *name = pick_local_click_anim();
+    if (name != NULL) {
+        local_play_start(name, 0, false);
+    }
+    ESP_LOGI(TAG, "[tap] 点空白处 → 在呢");
+}
 static void lvgl_task(void *arg) {
     (void)arg;
     const TickType_t period = pdMS_TO_TICKS(LVGL_TASK_PERIOD_MS);
@@ -478,6 +651,18 @@ static void lvgl_task(void *arg) {
             };
             led_status_tick(&lin);
         }
+        /* 背光省电分级：无触摸 → 降亮度 → 关背光；触摸/语音自动唤醒（见 power_mgr）。 */
+        power_mgr_tick();
+        /* 录音/朗读期间保持常亮：用户正在说话或听它说话，不该中途变暗。 */
+        if (s_rec_active || audio_out_stream_busy()) {
+            power_mgr_note_activity();
+        }
+
+        /* P0 说话表情：TTS/打字期间切"思考冒泡"，说完恢复。 */
+        speech_face_tick();
+        battery_tick(); /* 60 s 一次电量检查（读不到电池时静默） */
+        sd_hotplug_tick(); /* TF 卡热插拔轮询（内部 5 s 节流） */
+        happy_mood_tick();
 
         /* 有解好的帧就立刻换图。**每个 tick 都查**（30ms < 15fps 的 66ms 帧间隔），
          * 否则会积压成"一帧显示两次"。换图只是换 LVGL 的源指针，实际绘制在
@@ -531,6 +716,7 @@ static void lvgl_task(void *arg) {
                         bubble_request_clear();
                     }
                 } else {
+            power_mgr_note_activity(); /* 有台词=它要说话，先点亮屏幕 */
                     bubble_show(say, BUBBLE_SRC_NET);
                 }
             } else if (st.state != last_state) {
@@ -698,6 +884,10 @@ void app_main(void) {
     /* 板载 RGB 指示灯：上电白闪 → 之后按"在连网/待机/听/干活/说话"变色。
      * 放在 ui_app_init 之后：它要读 ui_get_mood()。 */
     led_status_init();
+    /* 屏幕省电：AWAKE 100% → DIM 12% → OFF；触摸/语音唤醒（P1 息屏省电）。 */
+    /* 电池电量：读不到（未装电池）不算错误，只影响"低电提醒"。 */
+    bsp_battery_init();
+    power_mgr_init();
 
     /* 气泡分页停留时长：先按默认值（10 s/页、500 ms/字）定下来，bridge 的 welcome.ui
      * 稍后会下发真正的配置（在下面每 15 拍的状态投影里应用）；没下发就一直用默认值。 */
@@ -726,6 +916,7 @@ void app_main(void) {
     /* 先挂 TF 卡（不阻塞：没插卡就回退 flash）。卡上是 140 宽全量动画，
      * flash 是 100 宽热点集，读取层对上层完全透明。 */
     sd_card_mount();
+    s_sd_was_mounted = sd_card_mounted();
 
     const esp_err_t assets_err = local_assets_init();
     if (assets_err == ESP_OK) {
@@ -740,6 +931,18 @@ void app_main(void) {
         }
     } else if (assets_err == ESP_ERR_NOT_FOUND || assets_err == ESP_ERR_INVALID_STATE) {
         ESP_LOGW(TAG, "没有本地资源包：热点动画走推流（烧 assets.pack 可显著省带宽）");
+    } else {
+        /* 其它错误（典型：资源包版本跟固件不匹配）。能装包时上面已回退成功，
+         * 走到这里说明最终没有可用资源包 —— 给用户一条能照做的提示。 */
+        uint16_t got = 0;
+        uint16_t expect = 0;
+        if (local_assets_version_mismatch(&got, &expect)) {
+            snprintf(s_assets_note, sizeof(s_assets_note), "资源包 v%u 与固件 v%u 不符，已跳过动画",
+                     (unsigned)got, (unsigned)expect);
+            ESP_LOGW(TAG, "%s（重新 bake 并烧写/拷贝 assets.pack）", s_assets_note);
+        } else {
+            ESP_LOGW(TAG, "本地资源包不可用：%s（热点动画走推流）", esp_err_to_name(assets_err));
+        }
     }
 
     /* 音频：ES8311 + I2S 喇叭，触摸反馈的小黄鸭音效。
@@ -761,6 +964,12 @@ void app_main(void) {
     ui_stage_set_confirm_cb(on_confirm, NULL);
     /* 覆盖 ui_app_init 里注册的默认提示回调：默认实现直接改气泡，绕过了气泡寿命管理。 */
     ui_stage_set_notice_cb(on_stage_notice, NULL);
+    /* 点空白处 → 宠物"在呢"（低风险反馈；息屏唤醒在 HAL 层，不会走到这里）。 */
+    ui_stage_set_blank_tap_cb(on_blank_tap, NULL);
+    /* 启动期发现的资源包问题，等 UI 就绪后再说（气泡此时才可用）。 */
+    if (s_assets_note[0] != '\0') {
+        bubble_show(s_assets_note, BUBBLE_SRC_LOCAL);
+    }
 
     /* M5 录音任务：等 PTT 通知，读到 PCM 就塞上行环（Core0，和网络同核）。 */
     if (audio_in_ready()) {

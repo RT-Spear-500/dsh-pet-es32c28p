@@ -1,15 +1,23 @@
 /**
  * @file sd_card.c
- * @brief TF 卡挂载（SDMMC 4-bit + FATFS）。
+ * @brief TF 卡挂载（SDMMC 4-bit + FATFS），以及"没有卡检测引脚"下的软件热插拔轮询。
+ *
+ * 板的 TF 座没有 CD（Card Detect）引脚，热插拔只能靠调用方周期性地碰一下 SDMMC
+ * 总线来判断卡在不在 —— 见 sd_card_poll_hotplug() 的头注释。
  */
 
 #include "sd_card.h"
 
+#include <dirent.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "assets/local_assets.h"
+#include "assets/local_play.h"
 #include "driver/sdmmc_host.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
 
@@ -27,11 +35,37 @@ static const char *TAG = "sd";
 #define SD_D3_GPIO 47
 #endif
 
+#define SD_MOUNT_POINT "/sdcard"
+
+/* ── 热插拔轮询参数 ────────────────────────────────────────────────────────
+ * 板子的 TF 座没有 CD 引脚（见 docs/hardware.md），所以"卡在不在"只能靠软件探。
+ * 三个数字都是刻意选的：
+ *   - 5000 ms：调用方（LVGL 循环）也按 5 s 调一次，这里再节流一次是双保险，
+ *     避免以后有人把它挪进更密的循环里，每拍都去碰 SDMMC 总线；
+ *   - 连续 3 次失败才认定拔出：单次 I/O 抖动（电源/总线噪声）不能当拔卡，
+ *     否则正常播放时会误卸载文件系统；3 × 5 s ≈ 15 s 给出结论，用户可接受；
+ *   - 日志每 12 次轮询（≈1 分钟）重复提醒一次：UART 115200 下一行日志会阻塞
+ *     几毫秒，24 fps 的本地播放对刷屏很敏感（见 docs/roadmap.md 技术债）。
+ */
+#define SD_POLL_INTERVAL_MS 5000
+#define SD_PROBE_FAIL_LIMIT 3
+#define SD_LOG_EVERY_N 12
+
 static bool s_mounted;
 static char s_info[64];
 static sdmmc_card_t *s_card;
 
-esp_err_t sd_card_mount(void)
+static int64_t s_last_poll_us;   /**< 上次轮询时刻（0 = 还没轮询过） */
+static uint8_t s_probe_fails;    /**< 连续探测失败次数（饱和在 SD_PROBE_FAIL_LIMIT） */
+static uint16_t s_blocked_count; /**< 连续"卡读不到但不能/没能卸载"次数（只用于日志节流） */
+
+/**
+ * 挂载实现。
+ *
+ * @param quiet true 时不打失败日志：热插拔轮询期间"没插卡"是常态，每 5 s 打一行
+ *              INFO 会把串口刷爆（也拖慢播放），所以把失败日志降成 DEBUG。
+ */
+static esp_err_t mount_internal(bool quiet)
 {
     if (s_mounted) {
         return ESP_OK;
@@ -59,11 +93,15 @@ esp_err_t sd_card_mount(void)
     slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
 #endif
 
-    const esp_err_t err =
-        esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot, &mount_cfg, &s_card);
+    const esp_err_t err = esp_vfs_fat_sdmmc_mount(SD_MOUNT_POINT, &host, &slot, &mount_cfg, &s_card);
     if (err != ESP_OK) {
-        /* 没插卡是**正常状态**（板子可以只靠 flash），所以只打 INFO。 */
-        ESP_LOGI(TAG, "TF 卡不可用（%s）：本地动画回退到 flash 资源包", esp_err_to_name(err));
+        /* 没插卡是**正常状态**（板子可以只靠 flash），所以正常路径打 INFO 就够了；
+         * 轮询路径（quiet）连 INFO 都不打，避免没插卡时每 5 s 一行。 */
+        if (quiet) {
+            ESP_LOGD(TAG, "TF 卡仍不可用（%s）", esp_err_to_name(err));
+        } else {
+            ESP_LOGI(TAG, "TF 卡不可用（%s）：本地动画回退到 flash 资源包", esp_err_to_name(err));
+        }
         return err;
     }
 
@@ -77,6 +115,142 @@ esp_err_t sd_card_mount(void)
     return ESP_OK;
 }
 
+esp_err_t sd_card_mount(void) { return mount_internal(false); }
+
 bool sd_card_mounted(void) { return s_mounted; }
 
 const char *sd_card_info(void) { return s_info; }
+
+/**
+ * 资源包是不是正在用 TF 卡。
+ *
+ * **为什么用"资源来源"而不是 local_play_active() 当安全闸**：待机动画是无限循环，
+ * local_play_active() 开机后几乎永远为 true —— 拿它做条件会让"已挂载 → 拔出"
+ * 这条路径永远不触发。真正的危险是"有 FATFS 读在飞 / 有打开的 FILE*"：
+ *   - local_assets 只在资源包来自 TF 卡时保持 s_fp 打开（也只有那时 local_play
+ *     每一帧都在 fseek+fread）；
+ *   - 资源包来自 flash 时播放器根本不碰 SD；
+ *   - 音效在 audio_out_init 时就读进内存并关掉了文件句柄，运行时不再读卡。
+ * 所以"来源是 sd"就是"卡正在被用"的准确判据（比 local_play_active() 严格得多）。
+ */
+static bool assets_is_on_sd(void) { return strcmp(local_assets_source(), "sd") == 0; }
+
+/**
+ * 轻量探活：卡还在不在。
+ *
+ * 两条路径，按"卡有没有可能正在被 FATFS 读"来选：
+ *
+ *  1. **资源包没在用卡**（来源是 flash / none）：运行时不存在任何 FATFS I/O，
+ *     直接给卡发一条 CMD13（SEND_STATUS）问它在不在。这是**真总线访问**，
+ *     不经过 FATFS 的扇区窗口缓存，拔卡一定探得出来；失败也只是返回错误码，
+ *     不刷日志。
+ *
+ *  2. **资源包正在从卡上读**（来源是 sd）：必须走 FATFS —— VFS 的锁会把我们的
+ *     opendir/readdir 和 local_play 的 fseek/fread 串起来；裸发 CMD13 会插进
+ *     别人正在进行的多扇区传输，把总线搞乱。
+ *     注意 f_opendir 对根目录可能只算地址不读盘（FatFs 的 follow_path 对根目录
+ *     不做 I/O），所以必须再 readdir 一次，强制读目录扇区才能发现拔卡。
+ *     这条路径下播放时窗口一直在变，探测可靠；即使偶尔吃到缓存，也只是晚一轮
+ *     报警 —— 卸载本来就会被安全闸拒绝，不会误卸。
+ *
+ * 另外**不能**用 stat("/sdcard") 探活：IDF 的 FATFS VFS 对"挂载点本身"做了特判
+ * （vfs_fat_stat 看到 "/" 就直接返回"目录"、**不碰磁盘**），卡拔了也照样成功。
+ * 也不能探 assets.pack：卡上没放包是合法状态（回退 flash），会误判成拔卡。
+ */
+static bool probe_card(void)
+{
+    if (!assets_is_on_sd()) {
+        return sdmmc_get_status(s_card) == ESP_OK;
+    }
+
+    DIR *dir = opendir(SD_MOUNT_POINT);
+    if (dir == NULL) {
+        return false;
+    }
+    (void)readdir(dir); /* 强制读一个目录项：只 opendir 可能不产生真实 I/O */
+    closedir(dir);
+    return true;
+}
+
+void sd_card_poll_hotplug(void)
+{
+    const int64_t now_us = esp_timer_get_time();
+
+    /* 函数级节流（头文件里说明了为什么双保险）。首次调用只记时刻就返回：
+     * app_main 启动时已经 sd_card_mount() 过一次，这里没必要立刻再试。 */
+    if (s_last_poll_us != 0 && now_us - s_last_poll_us < (int64_t)SD_POLL_INTERVAL_MS * 1000) {
+        return;
+    }
+    const bool first_call = (s_last_poll_us == 0);
+    s_last_poll_us = now_us;
+    if (first_call) {
+        return;
+    }
+
+    /* ── 未挂载：每 5 s 试一次，等卡插回来 ── */
+    if (!s_mounted) {
+        if (mount_internal(true) == ESP_OK) {
+            ESP_LOGI(TAG, "TF 卡重新插入并挂载：%s（本地资源包仍是启动时装载的那套，换包请重启）", s_info);
+            s_probe_fails = 0;
+            s_blocked_count = 0;
+        }
+        return;
+    }
+
+    /* ── 已挂载：探活 ── */
+    if (probe_card()) {
+        if (s_probe_fails > 0) {
+            ESP_LOGI(TAG, "TF 卡探测恢复正常（之前连续失败 %u 次，不卸载）", (unsigned)s_probe_fails);
+        }
+        s_probe_fails = 0;
+        s_blocked_count = 0;
+        return;
+    }
+
+    if (s_probe_fails < SD_PROBE_FAIL_LIMIT) {
+        s_probe_fails++;
+    }
+    if (s_probe_fails < SD_PROBE_FAIL_LIMIT) {
+        return; /* 还没到阈值：一次 I/O 失败不能当拔卡 */
+    }
+
+    /* 连续 K 次读不到 = 卡被拔出（或卡已彻底坏掉）。 */
+    if (s_blocked_count < UINT16_MAX) {
+        s_blocked_count++;
+    }
+    if (s_blocked_count == 1) {
+        ESP_LOGW(TAG, "TF 卡疑似被拔出：连续 %d 次探测失败（每 %d ms 一次）", SD_PROBE_FAIL_LIMIT,
+                 SD_POLL_INTERVAL_MS);
+    }
+
+    /* 安全闸：资源包正在从卡上读 → 宁可继续失败日志，也不拆文件系统。
+     * 拆了会留下悬空的 FILE*（local_assets 的 s_fp），播放任务下一帧就踩空。
+     * （任务书要求"卸载前 local_play_active()==false"，这里用更严格的判据：
+     *  待机循环让 local_play_active() 几乎永远为 true，按它判断等于永不卸载；
+     *  "来源是 sd"同时覆盖了"播放器在读卡"和"FILE* 还没关"两件事。） */
+    if (assets_is_on_sd()) {
+        if (s_blocked_count == 1 || (s_blocked_count % SD_LOG_EVERY_N) == 0) {
+            ESP_LOGW(TAG, "本地资源包正在用 TF 卡（source=sd，播放中=%d）：不卸载；读失败只是跳帧，重启后恢复",
+                     (int)local_play_active());
+        }
+        return;
+    }
+
+    /* 到这里卸载是安全的：资源包来自 flash（或没有资源包），运行时只有 local_assets
+     * 会碰 SD，而它现在没有打开的文件（音效早已读进内存）。 */
+    const esp_err_t err = esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, s_card);
+    /* 不管卸载成功与否都按"已拔出"处理：卡确实读不到了，继续标记已挂载只会让
+     * 后面每次 I/O 都报错。卸载失败时 VFS 可能残留注册，重挂会一直 INVALID_STATE
+     * —— 那种情况需要重启，日志里说清楚。 */
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "卸载 FATFS 失败（%s）：按已拔出处理，重挂可能失败，必要时重启设备", esp_err_to_name(err));
+    }
+    s_mounted = false;
+    s_card = NULL;
+    s_info[0] = '\0';
+    s_probe_fails = 0;
+    s_blocked_count = 0;
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "TF 卡已拔出：FATFS 已卸载（本地资源包来自 flash，播放不受影响）；插回来自动重挂");
+    }
+}

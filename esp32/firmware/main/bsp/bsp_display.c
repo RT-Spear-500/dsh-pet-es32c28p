@@ -14,6 +14,7 @@
 #include <string.h>
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
+#include "driver/ledc.h"
 #include "esp_check.h"
 #include "esp_lcd_io_spi.h"
 #include "esp_lcd_panel_io.h"
@@ -22,6 +23,9 @@
 #include "freertos/task.h"
 
 static const char *TAG = "bsp_disp";
+
+/** 当前背光百分比（0 = 关，100 = 全亮）。 */
+static uint8_t s_backlight_percent;
 
 /* 颜色反相。ILI9341 的 IPS 屏常见需要 INVON，厂商 demo 也是这么做的。
  * 上板若发现"黑底变白底"，把这里改 0 即可（见 docs/bring-up.md）。 */
@@ -92,12 +96,30 @@ static esp_err_t lcd_set_window(int x1, int y1, int x2, int y2)
 
 esp_err_t bsp_display_init(void)
 {
-    /* 1) 背光先关 —— 先开背光会在初始化序列跑完前显示一段随机花屏 */
-    gpio_config_t bl = {
-        .pin_bit_mask = 1ULL << BSP_LCD_BL,
-        .mode = GPIO_MODE_OUTPUT,
+    /* 1) 背光先关 —— 先开背光会在初始化序列跑完前显示一段随机花屏。
+     *
+     * 【为什么用 LEDC 而不是普通 GPIO】M6 要"无触摸 → 降亮度 → 关背光"省电；
+     * BSS138 这级 MOSFET 就是开关，栅极上给 PWM 就能调平均电流（20 kHz，人眼看不到闪、
+     * 也在音频带外）。纯 GPIO 只能全开/全关，"降到 10%"做不到。
+     * 初始化时 duty=0（关），等面板初始化序列跑完再开。 */
+    ledc_timer_config_t bl_timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_8_BIT,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = 20000,
+        .clk_cfg = LEDC_AUTO_CLK,
     };
-    ESP_RETURN_ON_ERROR(gpio_config(&bl), TAG, "bl gpio");
+    ESP_RETURN_ON_ERROR(ledc_timer_config(&bl_timer), TAG, "ledc timer");
+    ledc_channel_config_t bl_ch = {
+        .gpio_num = BSP_LCD_BL,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 0,
+        .hpoint = 0,
+        .intr_type = LEDC_INTR_DISABLE,
+    };
+    ESP_RETURN_ON_ERROR(ledc_channel_config(&bl_ch), TAG, "ledc channel");
     bsp_display_backlight(false);
 
     /* 2) SPI2 总线 */
@@ -156,11 +178,21 @@ esp_err_t bsp_display_init(void)
     return ESP_OK;
 }
 
-void bsp_display_backlight(bool on)
+void bsp_display_set_brightness(uint8_t percent)
 {
-    /* 高电平点亮：Q4(BSS138) 导通后把 LEDK 拉到地 */
-    gpio_set_level(BSP_LCD_BL, on ? 1 : 0);
+    if (percent > 100) {
+        percent = 100;
+    }
+    /* 8 bit duty：0 = 全灭，255 = 全亮。百分数→duty 用四舍五入，10% ≈ 26/255 */
+    const uint32_t duty = ((uint32_t)percent * 255u + 50u) / 100u;
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+    s_backlight_percent = percent;
 }
+
+uint8_t bsp_display_get_brightness(void) { return s_backlight_percent; }
+
+void bsp_display_backlight(bool on) { bsp_display_set_brightness(on ? 100 : 0); }
 
 esp_err_t bsp_display_flush(int x1, int y1, int x2, int y2, const void *pixels)
 {

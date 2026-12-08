@@ -24,7 +24,18 @@ extern "C" {
  */
 esp_err_t bsp_display_init(void);
 
-/** @brief 背光开关（板上只有 MOSFET 开关，没有 PWM 调光能力）。 */
+/**
+ * @brief 背光亮度 0~100（PWM，20 kHz）。
+ *
+ * 板上背光是 BSS138 MOSFET 开关 —— 栅极给 PWM 就能调平均电流，这也是 P1
+ * "无触摸降亮度→关背光"省电的前提。0 = 全灭，100 = 全亮。
+ */
+void bsp_display_set_brightness(uint8_t percent);
+
+/** 当前背光百分比（0~100）。 */
+uint8_t bsp_display_get_brightness(void);
+
+/** @brief 背光开关（等价于 set_brightness(100) / set_brightness(0)）。 */
 void bsp_display_backlight(bool on);
 
 /**
