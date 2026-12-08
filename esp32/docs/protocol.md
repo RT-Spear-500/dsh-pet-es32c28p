@@ -27,7 +27,7 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
 设备                                          bridge
  │── TCP/WS 连接（带 token）──────────────────▶│
  │── {"t":"hello","fw":"0.1.0","w":320,"h":240,"caps":["frame","pcm","asr"]} ▶│
- │◀──────────── {"t":"welcome","srv":"0.1.0","tick":30,"maxfps":15,
+ │◀──────────── {"t":"welcome","srv":"0.1.0","tick":30,"maxfps":15,"time":1796731449465,
  │              "ui":{"pageHoldMs":10000,"pageHoldPerCharMs":500},"state":{…}} │
  │◀──────────── {"t":"state", …}   （之后每次 DSH 状态变化推一条）              │
  │── {"t":"ping","ts":123} ──────────────────▶│
@@ -43,6 +43,8 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
   - 设备可用 `pageHoldMs + pageHoldPerCharMs × 字数` 估算一页应停留多久；两个字段名是跨端契约，不要改名；
   - 旧固件忽略该对象即可（§3 的前向兼容）。
 - 心跳：设备每 **5 秒**发 `ping`；bridge 连续 **15 秒**收不到任何消息即判死并关闭。设备侧同样在 15 秒无下行时主动重连（用于发现半开连接）。
+- `welcome.time` 是 PC 侧墙钟（Unix epoch 毫秒）。设备没有 RTC/NTP，靠它在每次握手时校准一次，
+  之后用 `esp_timer` 走时；没有该字段的旧 bridge 直接跳过（UI 继续显示 `--:--`，不会显示 1970）。
 
 ---
 
@@ -78,7 +80,7 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
 
 | t | 字段 | 说明 |
 |---|---|---|
-| `welcome` | `srv`, `tick`, `maxfps`, `ui`, `state` | §2。`ui: {pageHoldMs, pageHoldPerCharMs}` 是设备端 UI 节奏（钳制后的值，见 §2） |
+| `welcome` | `srv`, `tick`, `maxfps`, `ui`, `time`, `state` | §2。`ui: {pageHoldMs, pageHoldPerCharMs}` 是设备端 UI 节奏（钳制后的值，见 §2）；`time` 是 PC 墙钟 Unix ms，用于校准设备时钟（可选，见 §2） |
 | `pong` | `ts` | 心跳回应 |
 | `state` | `state` | 完整状态快照（结构见 §7）。**变化即推，不限频率**，设备自行丢弃过期的 |
 | `anim` | `name`, `fps`, `loop`(bool), `source` | 指示设备播某个动画。`source:"local"` = 本地已有帧，直接从 TF 卡播；`source:"stream"` = bridge 随后会推帧 |

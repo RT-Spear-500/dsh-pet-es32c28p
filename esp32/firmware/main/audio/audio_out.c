@@ -112,6 +112,13 @@ static int32_t volume_to_gain_q15(int volume);
 #define AUDIO_STREAM_RING_MASK (AUDIO_STREAM_RING_FRAMES - 1)
 #define AUDIO_STREAM_DESC_MAX 16      /* 每分片一条描述（seq + 帧数）；环最多 6 片，16 足够 */
 #define AUDIO_STREAM_ACK_MAX 16       /* 已播完待上报的 seq 队列（net_task 每轮来取） */
+/** 环里暂时没数据时不立刻收尾：等这么久（期间有新分片到达就继续同一段）。
+ *
+ * 为什么必须等：bridge 的 5 片是"一次性"发过来的，但设备 WS 读循环是一条一条
+ * 收消息，头几片可能先到 —— 旧逻辑环一空就判本段结束、关功放、打"播放结束"，
+ * 下一片到了就再开一段。听感上就是每句话开头被切成几截、接缝处还有咔哒声。
+ * 120 ms 覆盖 WS 分片间隔；真播完了也只是晚 120 ms 收尾（尾巴落在 TTS 的静音里）。 */
+#define AUDIO_STREAM_EMPTY_WAIT_MS 120
 #define AUDIO_STREAM_BLOCK_FRAMES 256 /* 一次写 I2S 的帧数 = 16 ms，也就是插播音效的响应粒度 */
 
 _Static_assert((AUDIO_STREAM_RING_FRAMES & AUDIO_STREAM_RING_MASK) == 0,
@@ -269,8 +276,13 @@ static void normalize_peak(int16_t *pcm, size_t samples, int16_t target)
 static esp_err_t i2s_init(void)
 {
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 4;
+    /* DMA 缓冲 4×256 帧 = 64 ms 太薄：WiFi 中断/日志/解码把音频任务压一下，
+     * I2S 就欠载 —— 旧缓冲会被反复重发，听感是"断断续续 + 电音"。
+     * 8×256 帧 = 128 ms：是原来的两倍余量，又不会让"最后一段还在 DMA 里"拖太久。
+     * auto_clear：真的供不上时发静音（清 DMA），而不是把上一段重复播成电音。 */
+    chan_cfg.dma_desc_num = 8;
     chan_cfg.dma_frame_num = 256;
+    chan_cfg.auto_clear = true;
     /* 同时要 TX 和 RX：ES8311 的 DSDIN（放）与 ASDOUT（录）是两条独立数据线，
      * 但共用 BCLK/LRCK/MCLK —— I2S0 全双工，一次配置两个方向。 */
     ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &s_tx, &s_rx), TAG, "i2s_new_channel 失败");
@@ -782,7 +794,19 @@ static void audio_task(void *arg)
              *    功放的解除静音由 stream_write_block 在**开播第一块之前**做，
              *    这里只记"输出已经打开"，收尾时统一关。 */
             if (!stream_write_block()) {
-                break;
+                if (s_stream_reset_req) {
+                    break; /* 交给外层清空，别在旧数据上继续循环 */
+                }
+                /* 从没开播过（纯音效唤醒/环本来就空）→ 直接收尾，别白等 120 ms */
+                if (!s_stream_active) {
+                    break;
+                }
+                /* 环空 ≠ 本段播完：等下一个分片（net_task 入环会 notify）。
+                 * 等不到才真的收尾 —— 见 AUDIO_STREAM_EMPTY_WAIT_MS 的说明。 */
+                if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(AUDIO_STREAM_EMPTY_WAIT_MS)) == 0) {
+                    break;
+                }
+                continue;
             }
             output_on = true;
             if (s_stream_reset_req) {

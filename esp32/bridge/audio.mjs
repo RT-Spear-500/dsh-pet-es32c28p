@@ -305,6 +305,49 @@ export function createAudioService(opts) {
   }
 
   /**
+   * 调 DSH `/voice/speak`，对**可重试**的上游失败重试两次（0.4 s / 0.9 s 退避）。
+   *
+   * 为什么需要：DSH 的语音服务是单飞/单槽（同一时刻只合成一条），而桌宠的 Web 端
+   * 也会自动朗读同一句 say —— 两边同时请求时，其中一边会拿到 `voice synthesis
+   * failed`。真实日志里这类失败约占 1/3，表现就是"某句话没念、直接跳到下一句"，
+   * 听感上像台词断了。等一下再试一般就能拿到（实测能救回）。
+   *
+   * `provider-missing`（没配语音服务）这类确定性失败不重试，否则只是白等。
+   *
+   * @param {string} text
+   * @param {{voice?: string, rate?: string}} o
+   * @returns {Promise<{bytes: Buffer, contentType: string}>}
+   */
+  async function speakWithRetry(text, o) {
+    const backoffMs = [0, 400, 900];
+    let lastError;
+    for (let attempt = 0; attempt < backoffMs.length; attempt += 1) {
+      if (backoffMs[attempt] > 0) {
+        await new Promise((resolve) => setTimeout(resolve, backoffMs[attempt]));
+      }
+      try {
+        return await dsh.speak(text, o);
+      } catch (error) {
+        lastError = error;
+        const reason = error && typeof error === 'object' ? error.reason : undefined;
+        if (reason === 'provider-missing' || reason === 'bad-request') throw error;
+        const retryable =
+          reason === 'voice-busy' ||
+          reason === 'voice-failed' ||
+          reason === 'generate-error' || /* 实测 DSH 在抢槽失败时回的就是这个 reason */
+          /synthesis|busy|timeout|temporar/i.test(String(error?.message ?? ''));
+        if (!retryable || attempt === backoffMs.length - 1) throw error;
+        logger.warn('TTS 合成失败，退避重试', {
+          attempt: attempt + 1,
+          reason,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    throw lastError;
+  }
+
+  /**
    * 合成一段文本并转成设备可直接播放的 PCM（磁盘缓存按 text+voice+rate 哈希）。
    *
    * @param {string} text - 文本；超过 dsh-pet 的 500 字符上限时截断（设备气泡本来就短）。
@@ -339,7 +382,7 @@ export function createAudioService(opts) {
         /* 缓存不存在：继续合成 */
       }
       const startedAt = Date.now();
-      const audio = await dsh.speak(clipped, { voice: voice || undefined, rate });
+      const audio = await speakWithRetry(clipped, { voice: voice || undefined, rate });
       const pcm = await ffmpegToPcm(audio.bytes);
       const durationMs = Math.round((pcm.length / (SAMPLE_RATE * 2)) * 1000);
       logger.info('TTS 合成完成', {

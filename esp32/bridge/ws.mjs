@@ -39,8 +39,14 @@ export const DEAD_AFTER_MS = 15_000;
 const MAX_PAYLOAD_BYTES = 64 * 1024;
 /** 下行缓冲高水位：超过就丢帧（帧不值钱，内存才值钱）。 */
 const OUTBOUND_HIGH_WATER_BYTES = 256 * 1024;
-/** 音频播放滑动窗口：最多几片未 ack。 */
-const AUDIO_WINDOW = 3;
+/**
+ * 音频播放滑动窗口：最多几片未 ack（每片 100 ms）。
+ *
+ * 3 片只有 300 ms 余量：WiFi 一抖设备环就供不上，声音会断断续续；DMA 欠载时
+ * I2S 还会重发上一段缓冲，听起来像"电音/破音"。5 片 = 500 ms，正好填满设备
+ * 512 ms 的 PCM 环（再多会把环灌满，分片只能被丢掉）。
+ */
+const AUDIO_WINDOW = 5;
 /** 音频分片等 ack 的上限：超过就当设备播不出来，中止本段。 */
 const AUDIO_ACK_TIMEOUT_MS = 5000;
 
@@ -159,6 +165,9 @@ export function createBridgeWsServer(opts) {
       audioSeq: 0,
       /** 最近一次已念过的 say counter（防止重连/重放时重复念）。 */
       lastSayCounter: 0,
+      /** 朗读队列：合成与播放并行，连续台词之间不留"等 ffmpeg"的空档。 */
+      speechQueue: [],
+      speechRunning: false,
       /** TTS 连续失败次数（>=3 后本会话关闭自动朗读）。 */
       ttsFailures: 0,
       ttsDisabled: false,
@@ -243,6 +252,8 @@ export function createBridgeWsServer(opts) {
       session.playback.finish('closed');
       session.playback = null;
     }
+    session.speechQueue.length = 0;
+    session.speechRunning = false;
     sessions.delete(session);
   }
 
@@ -292,6 +303,8 @@ export function createBridgeWsServer(opts) {
       srv: SRV_VERSION,
       tick: TICK_MS,
       maxfps: session.maxFps(),
+      /* PC 侧墙钟（Unix ms）：设备没有 RTC/NTP，用它校准 UI 时钟（未校准会显示 "--:--"）。 */
+      time: Date.now(),
       // 设备端 UI 节奏：字段名是**固件契约**（固件同事正在解析这两个字段，改名先对齐）。
       // 值已在 config.mjs 里钳制：pageHoldMs [1500,60000]、pageHoldPerCharMs [0,2000]。
       ui: {
@@ -498,30 +511,7 @@ export function createBridgeWsServer(opts) {
   function speakTaskSummary(session, text) {
     if (!audio.enabled || config.audio.autoSpeak !== true) return;
     if (session.ttsDisabled) return;
-    const say = typeof text === 'string' ? text.trim() : '';
-    if (say === '') return;
-    void (async () => {
-      try {
-        const { pcm, durationMs } = await audio.speakToPcm(say);
-        if (session.ws.readyState !== WebSocket.OPEN) return;
-        const outcome = await streamPcm(session, pcm);
-        log.info('朗读完成', { session: session.id, durationMs, outcome, source: 'dispatch' });
-        session.ttsFailures = 0;
-      } catch (error) {
-        session.ttsFailures += 1;
-        log.warn('朗读失败', {
-          session: session.id,
-          failures: session.ttsFailures,
-          error: error instanceof Error ? error.message : String(error),
-          source: 'dispatch',
-        });
-        if (session.ttsFailures === 1) session.fail('tts_failed', audio.summarizeError(error));
-        if (session.ttsFailures >= 3) {
-          session.ttsDisabled = true;
-          log.warn('本会话关闭自动朗读（连续失败 3 次）', { session: session.id });
-        }
-      }
-    })();
+    queueSpeech(session, typeof text === 'string' ? text.trim() : '', 'dispatch');
   }
 
   /** 处理 dispatch：确认闸 → 子进程 → task{phase}。 */
@@ -919,6 +909,7 @@ export function createBridgeWsServer(opts) {
           const index = seq - baseSeq;
           if (index < 0 || index >= chunks.length) return;
           state.acked = Math.max(state.acked, index + 1);
+          log.debug('TTS 收 ack', { session: session.id, seq, index, acked: state.acked, sent: state.sent });
           resetTimer();
           if (state.acked >= chunks.length) {
             state.finish('ok');
@@ -942,6 +933,7 @@ export function createBridgeWsServer(opts) {
             return;
           }
           state.sent += 1;
+          log.debug('TTS 发片', { session: session.id, seq, sent: state.sent, acked: state.acked });
         }
         resetTimer();
         if (state.acked >= chunks.length) state.finish('ok');
@@ -949,6 +941,75 @@ export function createBridgeWsServer(opts) {
       session.playback = state;
       pump();
     });
+  }
+
+  /**
+   * 把一段文本排进会话的朗读队列。
+   *
+   * **为什么不是"合成完立刻播"**：TTS 合成要 1.5~2 s（上游 + ffmpeg），而一句话只播
+   * 2~4 s。旧实现每收到一句都从合成开始等，前一句播完到下一句开口之间就有 1~2 s
+   * 空档 —— 连续几句听起来就是"断断续续"。现在合成**立即开始、与当前播放并行**，
+   * 播完上一段时下一段的 PCM 已经在队列里，切段基本无缝。
+   *
+   * 队列只留最新 2 段：语音比状态慢太多时，更早的台词已经过期，念出来反而更乱。
+   *
+   * @param {object} session
+   * @param {string} text - 要念的文本。
+   * @param {string} source - 'say'（状态气泡）| 'dispatch'（派活结果），只用于日志。
+   */
+  function queueSpeech(session, text, source) {
+    if (!audio.enabled || config.audio.autoSpeak !== true) return;
+    if (session.ttsDisabled) return;
+    const say = typeof text === 'string' ? text.trim() : '';
+    if (say === '') return;
+    void (async () => {
+      try {
+        const { pcm, durationMs } = await audio.speakToPcm(say);
+        if (session.ttsDisabled || session.ws.readyState !== WebSocket.OPEN) return;
+        session.speechQueue.push({ pcm, durationMs, source });
+        while (session.speechQueue.length > 2) {
+          const dropped = session.speechQueue.shift();
+          log.info('朗读排队丢弃旧段', { session: session.id, durationMs: dropped.durationMs, source: dropped.source });
+        }
+        pumpSpeech(session);
+      } catch (error) {
+        session.ttsFailures += 1;
+        log.warn('朗读失败', {
+          session: session.id,
+          failures: session.ttsFailures,
+          error: error instanceof Error ? error.message : String(error),
+          source,
+        });
+        if (session.ttsFailures === 1) session.fail('tts_failed', audio.summarizeError(error));
+        if (session.ttsFailures >= 3) {
+          session.ttsDisabled = true;
+          log.warn('本会话关闭自动朗读（连续失败 3 次）', { session: session.id });
+        }
+      }
+    })();
+  }
+
+  /** 队列泵：同一时刻只播一段，播完立刻接下一段（不重新合成）。 */
+  function pumpSpeech(session) {
+    if (session.speechRunning || session.speechQueue.length === 0) return;
+    const item = session.speechQueue.shift();
+    session.speechRunning = true;
+    void (async () => {
+      try {
+        const outcome = await streamPcm(session, item.pcm);
+        log.info('朗读完成', {
+          session: session.id,
+          durationMs: item.durationMs,
+          outcome,
+          source: item.source,
+          queued: session.speechQueue.length,
+        });
+        if (outcome === 'ok') session.ttsFailures = 0;
+      } finally {
+        session.speechRunning = false;
+        pumpSpeech(session);
+      }
+    })();
   }
 
   /**
@@ -964,26 +1025,7 @@ export function createBridgeWsServer(opts) {
       if (!session.helloDone || session.ttsDisabled) continue;
       if (sayCounter <= session.lastSayCounter) continue;
       session.lastSayCounter = sayCounter;
-      void (async () => {
-        try {
-          const { pcm, durationMs } = await audio.speakToPcm(sayText);
-          const outcome = await streamPcm(session, pcm);
-          log.info('朗读完成', { session: session.id, durationMs, outcome });
-          session.ttsFailures = 0;
-        } catch (error) {
-          session.ttsFailures += 1;
-          log.warn('朗读失败', {
-            session: session.id,
-            failures: session.ttsFailures,
-            error: error instanceof Error ? error.message : String(error),
-          });
-          if (session.ttsFailures === 1) session.fail('tts_failed', audio.summarizeError(error));
-          if (session.ttsFailures >= 3) {
-            session.ttsDisabled = true;
-            log.warn('本会话关闭自动朗读（连续失败 3 次）', { session: session.id });
-          }
-        }
-      })();
+      queueSpeech(session, sayText, 'say');
     }
   }
 

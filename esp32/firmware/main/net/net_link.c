@@ -39,6 +39,7 @@
 #include "esp_heap_caps.h"
 #include "esp_mac.h"
 #include "hal/hal.h"
+#include "hal/hal_esp32.h" /* dsh_hal_esp32_set_unix_ms：bridge welcome 校时 */
 #include "assets/local_assets.h"
 #include "assets/local_play.h"
 #include "audio/audio_out.h"
@@ -1101,6 +1102,12 @@ static void handle_text(const char *json, int len) {
         /* welcome.ui：气泡分页停留策略（bridge 契约：pageHoldMs / pageHoldPerCharMs）。
          * 只解析、不钳制 —— 钳制/兜底在 ui_bubble_set_page_timing() 里做，
          * 设备侧 0 表示"bridge 没配这个字段"，由 main 决定是否覆盖默认值。 */
+        /* welcome.time：PC 侧 Unix 毫秒。设备没有 RTC/NTP，用它把墙钟校准一次；
+         * 之后靠 esp_timer 走时。没有这个字段的老 bridge 直接跳过（UI 继续 "--:--"）。 */
+        const cJSON *time_ms = cJSON_GetObjectItemCaseSensitive(root, "time");
+        if (cJSON_IsNumber(time_ms) && time_ms->valuedouble > 1.6e12) {
+            dsh_hal_esp32_set_unix_ms((int64_t)time_ms->valuedouble);
+        }
         const cJSON *ui = cJSON_GetObjectItemCaseSensitive(root, "ui");
         const cJSON *hold = (ui != NULL) ? cJSON_GetObjectItemCaseSensitive(ui, "pageHoldMs") : NULL;
         const cJSON *per_char =

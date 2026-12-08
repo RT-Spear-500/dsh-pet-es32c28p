@@ -1221,8 +1221,8 @@ void app_main(void) {
         ui_debug_set_touch_cursor(true);
     }
 
-    /* 时间未校准：共享 UI 会显示 "--:--" 而不是 1970 年。M2 接网络后校时。 */
-    ESP_LOGI(TAG, "时间%s（M2 接 SNTP / bridge 校时后才会显示时钟）",
+    /* 时间未校准：共享 UI 会显示 "--:--" 而不是 1970 年。bridge 握手时下发 PC 时间后自动显示。 */
+    ESP_LOGI(TAG, "时间%s（bridge 握手时下发 PC 时间；未校准时 UI 显示 --:--）",
              dsh_hal_esp32_time_valid() ? "已校准" : "未校准");
 
 
