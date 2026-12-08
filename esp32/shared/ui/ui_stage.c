@@ -68,6 +68,7 @@ static lv_obj_t *s_pet;      /**< 占位块（真帧到达后隐藏） */
 static lv_obj_t *s_pet_img; /**< 真帧图层（lv_image） */
 static lv_obj_t *s_hit;     /**< 舞台触摸命中层（透明，仅收事件） */
 static bool s_nudge_busy;   /**< 触摸位移动画进行中（换帧兜底时不打架） */
+static ui_mood_t s_mood_current;     /**< 当前情绪：给板载指示灯等外部消费者读 */
 static lv_obj_t *s_mood_dot;
 static lv_obj_t *s_mood_label;
 static lv_obj_t *s_snd_chip;  /**< 右上角声音胶囊（点击静音 / 长按调音量） */
@@ -716,6 +717,7 @@ void ui_stage_set_mood(ui_mood_t mood)
     if (mood < 0 || mood >= UI_MOOD_COUNT) {
         mood = UI_MOOD_IDLE;
     }
+    s_mood_current = mood;
     if (s_mood_dot != NULL) {
         lv_obj_set_style_bg_color(s_mood_dot, lv_color_hex(mood_color(mood)), 0);
         lv_obj_set_style_shadow_width(s_mood_dot, 8, 0);
@@ -816,3 +818,6 @@ void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc, int16_t anchor_x, int16_t
         }
     }
 }
+
+/** 当前情绪（给指示灯/日志等外部消费者读，不改变任何 UI）。 */
+ui_mood_t ui_stage_get_mood(void) { return s_mood_current; }

@@ -21,11 +21,14 @@
 #include <string.h>
 
 #include "bsp/bsp_display.h"
+#include "bsp/bsp_pins.h"
 #include "bsp/bsp_touch.h"
 #include "esp_log.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "esp_timer.h"
+#include "led_strip.h"
+#include "led_strip_rmt.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hal/hal_esp32.h"
@@ -402,4 +405,68 @@ void dsh_hal_audio_restore(void)
     ESP_LOGI(TAG, "音频偏好已恢复：音量=%d(%s) 静音=%d(%s)", (int)volume,
              vol_err == ESP_OK ? "从 NVS 读到" : "未存过", (int)muted,
              mute_err == ESP_OK ? "从 NVS 读到" : "未存过");
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 板载 RGB 指示灯（单颗 WS2812B，GRB，GPIO42）
+ *
+ * 为什么挂在 HAL：共享 UI 不该知道板上有几颗灯，但应用层（led_status.c）需要
+ * 一个"设置颜色"的原语。RMT 发送本身是异步的，`led_strip_refresh()` 只把数据
+ * 塞给驱动（1 颗灯 = 24 bit ≈ 30 µs），25 Hz 刷新对 CPU 没有可感知开销。
+ *
+ * 失败策略：初始化失败（RMT 被占/无灯）只打一行日志，之后所有调用静默返回 ——
+ * 一颗装饰灯绝不能影响桌宠本体。
+ *──────────────────────────────────────────────────────────────────────────*/
+static struct {
+    led_strip_handle_t strip;
+    bool init_tried;
+    bool failed;
+    uint8_t last_r;
+    uint8_t last_g;
+    uint8_t last_b;
+} s_led;
+
+static void led_init_once(void)
+{
+    if (s_led.init_tried) {
+        return;
+    }
+    s_led.init_tried = true;
+    const led_strip_config_t cfg = {
+        .strip_gpio_num = BSP_LED_WS2812,
+        .max_leds = BSP_LED_COUNT,
+        .led_model = LED_MODEL_WS2812,
+        .color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB, /* 板载 XL-5050RGBC 是 GRB */
+    };
+    const led_strip_rmt_config_t rmt = {
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = 10 * 1000 * 1000, /* 10 MHz：WS2812 的 0.4/0.8 µs 正好是 4/8 个 tick */
+        .mem_block_symbols = 0,
+    };
+    const esp_err_t err = led_strip_new_rmt_device(&cfg, &rmt, &s_led.strip);
+    if (err != ESP_OK) {
+        s_led.failed = true;
+        ESP_LOGW(TAG, "板载 RGB 灯初始化失败（GPIO%d，%s）：指示灯关闭，其它功能不受影响", BSP_LED_WS2812,
+                 esp_err_to_name(err));
+        return;
+    }
+    led_strip_clear(s_led.strip);
+    ESP_LOGI(TAG, "板载 RGB 灯就绪：1 颗 WS2812B @GPIO%d（GRB）", BSP_LED_WS2812);
+}
+
+void dsh_hal_led_set(uint8_t r, uint8_t g, uint8_t b)
+{
+    led_init_once();
+    if (s_led.failed || s_led.strip == NULL) {
+        return;
+    }
+    if (r == s_led.last_r && g == s_led.last_g && b == s_led.last_b) {
+        return;
+    }
+    s_led.last_r = r;
+    s_led.last_g = g;
+    s_led.last_b = b;
+    if (led_strip_set_pixel(s_led.strip, 0, r, g, b) == ESP_OK) {
+        led_strip_refresh(s_led.strip); /* 失败通常只是 RMT 忙，下一帧还会刷 */
+    }
 }

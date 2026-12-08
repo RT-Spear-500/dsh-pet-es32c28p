@@ -249,13 +249,25 @@ void dsh_hal_audio_set_muted(bool muted);
 /** 设置音量 0~100（越界实现方自行夹紧）；0 等价静音但保留音量值。 */
 void dsh_hal_audio_set_volume(int volume);
 
+/**
+ * @brief 设置板载 RGB 指示灯（单颗 WS2812B，GRB 顺序，GPIO42）。
+ *
+ * 语义：**环境状态灯** —— 屏幕关掉/没点亮时也能一眼看出设备在干嘛：
+ * 待机暖白呼吸、连网中琥珀、录音红、干活蓝、说话青、出错闪红。
+ * 具体动画在应用层（`led_status.c`），HAL 只负责"现在亮这个颜色"。
+ *
+ * @param r,g,b 0~255；`(0,0,0)` = 熄灭。实现方应自行限流（别对着脸照），
+ *              并且**必须允许高频调用**（25 Hz 呼吸动画会一直刷）。
+ *              失败（无灯/初始化失败）时静默降级，不影响任何其它功能。
+ */
+void dsh_hal_led_set(uint8_t r, uint8_t g, uint8_t b);
+
 /*────────────────────────────────────────────────────────────────────────────
  * 后续里程碑会扩展的 HAL（此处只记录契约走向，M0 不实现）：
  *
  *   - 音频：`hal_mic_start()/hal_mic_read()/hal_mic_stop()` + `hal_speaker_*`
  *     （ES8311 + I2S 全双工，AUDIO_EN 低有效），供「按住说话」用；
  *   - 电量：`hal_battery_read(&volts, &percent)`（GPIO9 分压，无电量计 IC）；
- *   - 指示灯：`hal_led_set(r,g,b)`（单颗 WS2812B，GPIO42）；
  *   - 存储：TF 卡（SDIO）文件读取，供烘焙帧序列使用；
  *   - 连接：`hal_net_*` 或由 bridge 模块自己封装 Wi-Fi。
  * 这些都等 UI/协议定型后再加，避免现在猜错接口形状。

@@ -1,0 +1,34 @@
+/**
+ * @file led_status.h
+ * @brief 板载 RGB 指示灯的环境状态机（单颗 WS2812B，GPIO42）。
+ *
+ * 屏幕是"主界面"，但它是**单向**的：你不看屏幕的时候（尤其是以后息屏省电），
+ * 一颗小灯能把"设备在干嘛"传达出来，还不刺眼。
+ *
+ * 语义（一眼记）：暖白=待机、琥珀=连网中、红=正在听、蓝=干活中、青=在说话、绿=开心、灭=睡觉。
+ * 亮度全部压到很低（峰值 ≤ 170/255）：它是环境灯，不是手电筒。
+ *
+ * 用法：`ui_app_init()` 之后调一次 `led_status_init()`；LVGL 任务每拍调 `led_status_tick()`
+ * （内部 25 Hz 节流，重复调用无开销）。动画全部是软件呼吸，不需要定时器/任务。
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "ui/ui_types.h"
+
+/** 一拍输入（应用层每拍从现有状态里取，指示灯本身不碰业务）。 */
+typedef struct {
+    bool net_ready;      /**< 已连上 bridge（NET_LINK_READY） */
+    bool net_connecting; /**< 正在连 WiFi / WebSocket */
+    ui_mood_t mood;      /**< 当前情绪（ui_get_mood） */
+    bool recording;      /**< 正在录音（按住说话） */
+    bool speaking;       /**< 正在放 TTS（audio_out_stream_busy） */
+} led_status_input_t;
+
+/** 记录启动时刻（上电白闪用）。 */
+void led_status_init(void);
+
+/** 驱动状态灯：每拍调用，内部节流到 25 Hz；`in` 为 NULL 等价于"全部否"。 */
+void led_status_tick(const led_status_input_t *in);

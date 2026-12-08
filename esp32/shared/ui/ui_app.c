@@ -379,6 +379,8 @@ void ui_clear_bubble(void)
     ui_bubble_clear();
 }
 
+ui_mood_t ui_get_mood(void) { return ui_stage_get_mood(); }
+
 void ui_set_mood(ui_mood_t mood)
 {
     if (!s_inited) {

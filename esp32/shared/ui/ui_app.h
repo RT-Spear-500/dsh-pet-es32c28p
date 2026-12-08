@@ -72,6 +72,9 @@ void ui_clear_bubble(void);
 /** 切换宠物情绪（状态点颜色 + 状态文字 + 状态环颜色）。 */
 void ui_set_mood(ui_mood_t mood);
 
+/** 读当前情绪（指示灯等外部状态消费者用）。 */
+ui_mood_t ui_get_mood(void);
+
 /** 状态环进度，0..1000 千分比（工作进度 / 录音时长）。 */
 void ui_set_status_ring(int32_t permille);
 

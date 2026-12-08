@@ -11,6 +11,7 @@ idf_component_register(
         "bsp/bsp_display.c"
         "bsp/bsp_touch.c"
         "hal/hal_esp32.c"
+        "led_status.c"
         "frame/frame_decode.c"
         "net/net_link.c"
         "storage/sd_card.c"
@@ -33,6 +34,7 @@ idf_component_register(
         # 所以 include 根是 esp32/shared，而不是 esp32/shared/ui。
         "../../shared"
     REQUIRES esp_codec_dev
+        led_strip
         esp_lcd
         esp_driver_spi
         esp_driver_gpio

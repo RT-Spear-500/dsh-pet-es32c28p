@@ -30,6 +30,7 @@
 #include "assets/local_assets.h"
 #include "storage/sd_card.h"
 #include "audio/audio_out.h"
+#include "led_status.h"
 #include "assets/local_play.h"
 #include "frame/frame_decode.h"
 #include "net/net_link.h"
@@ -463,6 +464,21 @@ static void lvgl_task(void *arg) {
     for (;;) {
         ui_app_tick();
 
+        /* 板载指示灯：把"当前在干嘛"投影成颜色。状态灯是环境反馈，屏幕关了也看得见。
+         * 内部 25 Hz 节流，这里每拍调用没有额外开销。 */
+        {
+            net_link_status_t leds = {0};
+            net_link_get_status(&leds);
+            const led_status_input_t lin = {
+                .net_ready = leds.state == NET_LINK_READY,
+                .net_connecting = leds.state == NET_LINK_WIFI || leds.state == NET_LINK_WS,
+                .mood = ui_get_mood(),
+                .recording = s_rec_active,
+                .speaking = audio_out_stream_busy(),
+            };
+            led_status_tick(&lin);
+        }
+
         /* 有解好的帧就立刻换图。**每个 tick 都查**（30ms < 15fps 的 66ms 帧间隔），
          * 否则会积压成"一帧显示两次"。换图只是换 LVGL 的源指针，实际绘制在
          * ui_app_tick 内部触发。 */
@@ -678,6 +694,10 @@ void app_main(void) {
         ESP_LOGE(TAG, "共享 UI 初始化失败");
         return;
     }
+
+    /* 板载 RGB 指示灯：上电白闪 → 之后按"在连网/待机/听/干活/说话"变色。
+     * 放在 ui_app_init 之后：它要读 ui_get_mood()。 */
+    led_status_init();
 
     /* 气泡分页停留时长：先按默认值（10 s/页、500 ms/字）定下来，bridge 的 welcome.ui
      * 稍后会下发真正的配置（在下面每 15 拍的状态投影里应用）；没下发就一直用默认值。 */

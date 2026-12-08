@@ -33,6 +33,9 @@ void ui_stage_set_notice_cb(void (*cb)(const char *text, void *user), void *user
 /** 切换情绪：状态点颜色 + 状态文字 + 状态环颜色。 */
 void ui_stage_set_mood(ui_mood_t mood);
 
+/** 当前情绪（只读；指示灯等外部状态消费者用）。 */
+ui_mood_t ui_stage_get_mood(void);
+
 /**
  * 状态环进度。
  * @param permille 0..1000（千分比）。真机用来表示「工作进度 / 按住说话的录音时长」。

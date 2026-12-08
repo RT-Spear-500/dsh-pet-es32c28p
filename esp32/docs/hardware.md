@@ -25,7 +25,7 @@
 | JP3 | 2 脚 | 功放输出 `SP+` / `SP-`（接喇叭） | [原理图] |
 | U7 | **ES8311** | 音频 codec，I2C **0x18** | [原理图] |
 | MIC1 | **LMA2718B381-OA7** | 模拟 MEMS 麦克风，差分进 ES8311 `MIC1P/MIC1N` | [原理图] |
-| LED2 | **XL-5050RGBC-WS2812B** | **1 颗** RGB 灯，单线 GRB | [原理图] |
+| LED2 | **XL-5050RGBC-WS2812B** | **1 颗** RGB 灯，单线 GRB，数据脚 GPIO42（已由 `led_strip`/RMT 驱动，见 bring-up §13） | [原理图] |
 | P1 | MicroSD 卡槽 | SDIO 4-bit | [原理图] |
 | Q3/Q5 | SL2305 | 电平/电源开关 | [原理图] |
 | KEY1 / KEY2 | 轻触按键 | `RESET`（低有效，接 CHIP_PU）/ `IO0`（BOOT） | [原理图] |

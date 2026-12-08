@@ -128,7 +128,7 @@ static volatile bool s_stream_reset_req; /**< 会话重建：请音频任务清�
 static uint32_t s_stream_overflow;    /**< 环满/描述表满被丢弃的分片数 */
 static uint32_t s_stream_muted_drops; /**< 静音期间丢弃的分片数（和短音效一致：静音就丢） */
 static uint32_t s_stream_played_frames; /**< 本段已写进 I2S 的帧数（音频任务侧） */
-static bool s_stream_active; /**< 当前是否处于"一段流式播放"中途（只用于打开始/结束日志） */
+static volatile bool s_stream_active; /**< 当前是否处于"一段流式播放"中途（日志 + 指示灯读） */
 
 /**
  * @brief 解析 WAV（只支持 PCM s16le / 单声道 / 16 kHz），把 PCM 拷进 PSRAM。
@@ -1101,3 +1101,11 @@ void audio_in_selftest_echo(int ms)
     ESP_LOGI(TAG, "  判读：峰值 >> 前半段基线（例如 >1500）→ 喇叭与麦克风都通；"
                   "两者接近 → 喇叭没响或麦克风没听到，可对着麦克风说话再验证");
 }
+
+/**
+ * @brief 当前是否在放流式 PCM（TTS 朗读）。
+ *
+ * 给板载指示灯用：朗读时青色暗脉冲，一眼能看出"它正在说话"（屏幕暗着也行）。
+ * 只读一个 volatile 标志，不加锁、不阻塞音频任务。
+ */
+bool audio_out_stream_busy(void) { return s_stream_active; }

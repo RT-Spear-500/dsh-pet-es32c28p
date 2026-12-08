@@ -193,3 +193,21 @@ void dsh_hal_audio_set_volume(int volume)
     }
     s_audio_volume = volume;
 }
+
+/* 板载 RGB 灯：模拟器没有灯，只记下最后一次颜色（调试/截图时能看出来状态机跑没跑）。 */
+void dsh_hal_led_set(uint8_t r, uint8_t g, uint8_t b)
+{
+    static uint8_t last_r = 0xFF, last_g = 0xFF, last_b = 0xFF;
+    static uint32_t changes;
+    if (r == last_r && g == last_g && b == last_b) {
+        return;
+    }
+    last_r = r;
+    last_g = g;
+    last_b = b;
+    changes++;
+    /* 呼吸动画 25 Hz，不能每帧都打：只在 RGB 有明显跳变时记一行 */
+    if (changes <= 8 || (r > 60 && g == 0 && b == 0)) {
+        fprintf(stderr, "[sim] led (%3u,%3u,%3u)\n", (unsigned)r, (unsigned)g, (unsigned)b);
+    }
+}
