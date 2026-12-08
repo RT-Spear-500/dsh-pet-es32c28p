@@ -34,6 +34,7 @@
 #include "storage/sd_card.h"
 #include "audio/audio_out.h"
 #include "led_status.h"
+#include "idle_anim.h"
 #include "power/power_mgr.h"
 #include "assets/local_play.h"
 #include "frame/frame_decode.h"
@@ -220,6 +221,7 @@ static void settings_fill_state(ui_settings_state_t *st)
     st->batt_adc_mv = have_raw ? adc_mv : 0;
     st->batt_mv = valid ? mv : (have_raw ? bat_mv_raw : 0);
     st->batt_percent = valid ? pct : 0;
+    st->idle_anim = cfg->idle_anim != 0;
 
     net_link_status_t ns = {0};
     net_link_get_status(&ns);
@@ -244,6 +246,7 @@ static void settings_apply(void)
     led_status_set_level(cfg->led_level);
     bsp_battery_set_divider((int)cfg->batt_div);
     net_link_set_wifi_ps(cfg->wifi_ps != 0);
+    idle_anim_set_enabled(cfg->idle_anim != 0); /* 闲时随机彩蛋动画开关 */
     ui_stage_refresh_audio(); /* 音量可能刚从 NVS 恢复：同步右上角声音胶囊 */
 }
 
@@ -332,6 +335,14 @@ static void on_settings_action(ui_set_action_t action, int delta, void *user)
                 bsp_battery_set_divider((int)cfg->batt_div);
             }
             break;
+        case UI_SET_IDLE_ANIM:
+            if (app_settings_set_idle_anim(!cfg->idle_anim)) {
+                changed = true;
+                idle_anim_set_enabled(cfg->idle_anim != 0);
+                bubble_show(cfg->idle_anim ? "待机小动作：开（闲着会自己玩）" : "待机小动作：关",
+                            BUBBLE_SRC_LOCAL);
+            }
+            break;
         case UI_SET_REBOOT:
             app_settings_save();
             bubble_show("正在重启…", BUBBLE_SRC_LOCAL);
@@ -356,11 +367,11 @@ static void on_settings_action(ui_set_action_t action, int delta, void *user)
     }
     static const char *const kLedNames[] = {"关", "低", "中", "高"};
     ESP_LOGI(TAG, "[settings] 动作=%d delta=%d → 音量 %d%%（%s），息屏 %u/%u s，亮度 %u%%，灯 %s，"
-                  "WiFi 省电 %s，分压比 %u/1000%s",
+                  "WiFi 省电 %s，分压比 %u/1000，待机小动作 %s%s",
              (int)action, delta, audio_out_get_volume(), audio_out_is_muted() ? "静音" : "有声",
              (unsigned)cfg->dim_after_s, (unsigned)cfg->off_after_s, (unsigned)cfg->awake_pct,
              kLedNames[cfg->led_level], cfg->wifi_ps ? "开" : "关", (unsigned)cfg->batt_div,
-             changed ? "，已保存" : "");
+             cfg->idle_anim ? "开" : "关", changed ? "，已保存" : "");
 }
 
 /** MENU 按钮 / 底部上滑：打开设置页。返回 true = 由我们接管，UI 不要弹 Dock。 */
@@ -696,7 +707,7 @@ static bool anim_takeoverable(const char *name) {
         return true;
     }
     return strstr(name, "待机") != NULL || strstr(name, "呼吸") != NULL ||
-           strstr(name, "点击回应") != NULL;
+           strstr(name, "点击回应") != NULL || idle_anim_is_active();
 }
 
 /** LVGL 每拍调用：说话开始/结束时切换表情（边沿触发，稳定期零开销）。 */
@@ -974,6 +985,22 @@ static void lvgl_task(void *arg) {
 
         /* P0 说话表情：TTS/打字期间切"思考冒泡"，说完恢复。 */
         speech_face_tick();
+        /* 待机小动作：完全空闲时随机播资源包里的彩蛋动画（设置页可关；暗屏/息屏不播）。 */
+        {
+            net_link_status_t nst = {0};
+            net_link_get_status(&nst);
+            const idle_anim_ctx_t idle_ctx = {
+                .sleeping = nst.sleeping,
+                .working = nst.work > 0,
+                .speaking = audio_out_stream_busy() || ui_bubble_is_typing(),
+                .speech_face_active = s_speech_face_active,
+                .recording = s_rec_active,
+                .settings_visible = ui_settings_visible(),
+                .screen_awake = power_mgr_awake(),
+                .one_shot_busy = local_play_active() && !local_play_is_looping(),
+            };
+            idle_anim_tick(app_now_ms(), &idle_ctx);
+        }
         battery_tick(); /* 60 s 一次电量检查（读不到电池时静默） */
         sd_hotplug_tick(); /* TF 卡热插拔轮询（内部 5 s 节流） */
         happy_mood_tick();
@@ -1268,6 +1295,9 @@ void app_main(void) {
             ESP_LOGW(TAG, "本地资源包不可用：%s（热点动画走推流）", esp_err_to_name(assets_err));
         }
     }
+
+    /* 待机小动作：资源包/播放器就绪后初始化（它自己统计候选；没资源包就休眠）。 */
+    idle_anim_init();
 
     /* 音频：ES8311 + I2S 喇叭，触摸反馈的小黄鸭音效。
      * 放在网络之前是因为它只依赖 I2C0/GPIO，初始化 ~50 ms；失败也不影响其他模块。 */

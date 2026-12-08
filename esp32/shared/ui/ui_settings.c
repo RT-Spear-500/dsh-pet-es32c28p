@@ -52,6 +52,7 @@ typedef enum {
     F_WIFI_PS,
     F_BATT_DIV,
     F_BATT_INFO,
+    F_IDLE_ANIM,
     F_ABOUT,
     F_COUNT
 } field_id_t;
@@ -285,6 +286,9 @@ static void refresh_labels(void)
     if (s_val[F_ABOUT] != NULL) {
         lv_label_set_text(s_val[F_ABOUT], s_state.info[0] ? s_state.info : "DSH PET");
     }
+    if (s_val[F_IDLE_ANIM] != NULL) {
+        lv_label_set_text(s_val[F_IDLE_ANIM], s_state.idle_anim ? "开" : "关");
+    }
 }
 
 /*────────────────────────────────────────────────────────────────────────────
@@ -435,6 +439,12 @@ void ui_settings_create(lv_obj_t *parent)
         lv_obj_set_pos(info, 10, 6);
         lv_obj_set_size(info, SET_CONTENT_W - 20, 18);
         s_val[F_BATT_INFO] = info;
+    }
+    {
+        lv_obj_t *row = make_row("待机小动作");
+        make_button(row, SET_TOGGLE_X, SET_TOGGLE_W, "开", UI_SET_IDLE_ANIM, 0);
+        s_val[F_IDLE_ANIM] = lv_obj_get_child(row, lv_obj_get_child_count(row) - 1);
+        s_val[F_IDLE_ANIM] = lv_obj_get_child(s_val[F_IDLE_ANIM], 0);
     }
     {
         lv_obj_t *row = make_row("系统");

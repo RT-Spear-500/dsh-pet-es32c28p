@@ -333,10 +333,13 @@ static void inject_demo_tap(const sim_options_t *opt, int *stage, uint64_t elaps
     if (!opt->has_tap) {
         return;
     }
-    if (*stage == 0 && elapsed_ms >= 200) {
+    /* 同时注入拖动时，把点按挪到拖动之后（240 + steps*20 + 120 结束）——
+     * 用于验证"先滚动到某一行、再点该行的按钮"这类组合操作。 */
+    const uint64_t t_press = 200u + (opt->has_drag ? 900u : 0u);
+    if (*stage == 0 && elapsed_ms >= t_press) {
         push_mouse_event(SDL_MOUSEBUTTONDOWN, opt->tap_x, opt->tap_y);
         *stage = 1;
-    } else if (*stage == 1 && elapsed_ms >= (uint64_t)(200 + opt->tap_hold_ms)) {
+    } else if (*stage == 1 && elapsed_ms >= (uint64_t)(t_press + opt->tap_hold_ms)) {
         push_mouse_event(SDL_MOUSEBUTTONUP, opt->tap_x, opt->tap_y);
         *stage = 2;
     }
@@ -425,6 +428,7 @@ static ui_settings_state_t s_demo_settings = {
     .batt_adc_mv = 771,
     .batt_mv = 3855,
     .batt_percent = 51,
+    .idle_anim = true,
     .info = "固件 M7 | ready | IP 10.217.235.164 | RSSI -17 dBm | ps=0",
 };
 
@@ -463,6 +467,7 @@ static void demo_on_settings_action(ui_set_action_t action, int delta, void *use
             s_demo_settings.led_level = (delta >= 0 && delta <= 3) ? delta : 2;
             break;
         case UI_SET_WIFI_PS: s_demo_settings.wifi_ps = !s_demo_settings.wifi_ps; break;
+        case UI_SET_IDLE_ANIM: s_demo_settings.idle_anim = !s_demo_settings.idle_anim; break;
         case UI_SET_BATT_DIV:
             s_demo_settings.batt_div += delta * 100;
             if (s_demo_settings.batt_div < 1000) s_demo_settings.batt_div = 1000;
@@ -473,6 +478,7 @@ static void demo_on_settings_action(ui_set_action_t action, int delta, void *use
             s_demo_settings = (ui_settings_state_t){ .volume = s_demo_settings.volume,
                 .dim_s = 45, .bright = 100, .led_level = 2, .batt_div = 5000,
                 .batt_valid = true, .batt_adc_mv = 771, .batt_mv = 3855, .batt_percent = 51,
+                .idle_anim = true,
                 .info = "固件 M7 | ready | IP 10.217.235.164 | RSSI -17 dBm | ps=0" };
             break;
         default:

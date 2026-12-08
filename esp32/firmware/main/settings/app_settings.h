@@ -1,6 +1,6 @@
 /**
  * @file app_settings.h
- * @brief 板载设置（跨重启保存）：亮度/息屏档位、状态灯、WiFi 省电、电池分压比。
+ * @brief 板载设置（跨重启保存）：亮度/息屏档位、状态灯、WiFi 省电、电池分压比、待机小动作。
  *
  * 为什么单独一个模块：这些值既要**持久化**（NVS），又要能被**多个消费者**读
  * （power_mgr / led_status / net_link / bsp_battery）。放在 main.c 里会变成
@@ -34,6 +34,7 @@ typedef struct app_settings {
     uint8_t led_level;   /**< 板载 RGB 状态灯亮度档位：0=关 1=低 2=中 3=高（默认 2） */
     uint8_t wifi_ps;     /**< WiFi 省电（1 = WIFI_PS_MIN_MODEM，0 = NONE） */
     uint16_t batt_div;   /**< 电池分压比分母（NUM=1000：5000 = 5.00:1） */
+    uint8_t idle_anim;   /**< 待机小动作（随机播放资源包里的彩蛋动画）：1=开 0=关（默认开） */
 } app_settings_t;
 
 /** 载入设置（NVS 缺省/损坏时用默认值并补写一次）。返回最终生效值（只读指针）。 */
@@ -56,6 +57,7 @@ bool app_settings_set_off_s(int seconds);
 bool app_settings_set_led_level(int level);
 bool app_settings_set_wifi_ps(bool on);
 bool app_settings_set_batt_div(int divider);
+bool app_settings_set_idle_anim(bool on);
 
 /** 息屏档位表（供设置页轮换）：dim 与 off 成对。 */
 int app_settings_dim_step_count(void);

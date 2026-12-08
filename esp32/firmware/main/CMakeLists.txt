@@ -12,6 +12,7 @@ idf_component_register(
         "bsp/bsp_touch.c"
         "bsp/bsp_battery.c"
         "hal/hal_esp32.c"
+        "idle_anim.c"
         "led_status.c"
         "frame/frame_decode.c"
         "net/net_link.c"

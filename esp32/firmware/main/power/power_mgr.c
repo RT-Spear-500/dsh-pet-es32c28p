@@ -126,4 +126,6 @@ void power_mgr_tick(void)
 
 bool power_mgr_screen_off(void) { return s_pwr.state == POWER_OFF; }
 
+bool power_mgr_awake(void) { return s_pwr.state == POWER_AWAKE; }
+
 uint8_t power_mgr_brightness(void) { return s_pwr.brightness; }

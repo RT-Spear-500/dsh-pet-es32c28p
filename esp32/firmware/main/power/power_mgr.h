@@ -58,5 +58,8 @@ bool power_mgr_touch_wake(void);
 /** 屏幕当前是否全灭（息屏）。 */
 bool power_mgr_screen_off(void);
 
+/** 屏幕当前是否处于常亮档（AWAKE，既没暗屏也没熄屏）。给"待机小动作"判断用户是否在看。 */
+bool power_mgr_awake(void);
+
 /** 当前亮度百分比（0~100），给日志/诊断用。 */
 uint8_t power_mgr_brightness(void);
