@@ -256,6 +256,26 @@ bool local_assets_version_mismatch(uint16_t *got, uint16_t *expect)
     return true;
 }
 
+esp_err_t local_assets_reload(void)
+{
+    /* 关掉旧的文件句柄（来自 SD 的包）：卡被拔掉时 fclose 可能返回错误，
+     * 但 FatFs 会把它失效掉，不会留下可用的悬空 FILE*。 */
+    if (s_fp != NULL) {
+        fclose(s_fp);
+        s_fp = NULL;
+    }
+    s_src = SRC_NONE;
+    s_part = NULL;
+    s_count = 0;
+    s_prepared = NULL;
+    s_frame_table_frames = 0;
+    s_version_seen = false;
+    s_seen_version = 0;
+    s_desc[0] = '\0';
+    ESP_LOGI(TAG, "资源包重新扫描（卡优先、flash 兜底）");
+    return local_assets_init();
+}
+
 int local_assets_count(void) { return s_count; }
 
 const local_anim_t *local_assets_get(int index)

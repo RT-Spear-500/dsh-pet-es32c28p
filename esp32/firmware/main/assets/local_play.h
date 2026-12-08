@@ -36,6 +36,25 @@ esp_err_t local_play_init(void);
  */
 bool local_play_start(const char *name, uint8_t fps, bool loop);
 
+/**
+ * 临时"持有舞台"：置位后 `local_play_start()` 一律**不换动画**（假装成功返回 true）。
+ *
+ * 用途：说话表情期间（P0）不让 bridge 的 anim 轮换把表情顶掉；结束后解除再恢复。
+ * 置位期间新的动画请求会被丢弃（不是排队），恢复由调用方负责。
+ */
+void local_play_set_hold(bool hold);
+
+/** 同 `local_play_start`，但**绕过 hold**（用户在说话表情期间戳宠物用）。 */
+bool local_play_start_override(const char *name, uint8_t fps, bool loop);
+
+/**
+ * 停止播放并**等到播放任务真的停下**（最多 timeout_ms）。
+ *
+ * 为什么需要同步版：重扫资源包/关文件句柄前必须保证没有帧还在读卡。
+ * 返回 true 表示已停（或本来就没在播）；false = 超时（调用方应放弃本次重扫）。
+ */
+bool local_play_stop_wait(uint32_t timeout_ms);
+
 /** 停止播放（保留画面在最后一帧）。 */
 void local_play_stop(void);
 

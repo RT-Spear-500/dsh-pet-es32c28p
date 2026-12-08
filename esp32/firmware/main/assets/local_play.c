@@ -41,6 +41,8 @@ static bool s_ready;
 static play_cmd_t s_cmd;           /**< 待处理命令（s_lock 保护） */
 static bool s_pending;
 static bool s_active;
+/** 说话表情等"舞台持有者"：置位时外部换动画请求一律忽略（见 local_play_set_hold） */
+static volatile bool s_hold;
 static char s_current[48];
 
 /* 帧数据**双缓冲**：一帧正在解码上屏，下一帧已经在读了。
@@ -258,14 +260,24 @@ esp_err_t local_play_init(void)
     return ESP_OK;
 }
 
-bool local_play_start(const char *name, uint8_t fps, bool loop)
+static bool start_ex(const char *name, uint8_t fps, bool loop, bool force)
 {
     if (!s_ready || name == NULL) {
         return false;
     }
+    if (s_hold && !force) {
+        return true; /* 舞台被持有：假装成功，避免调用方误以为本地不可用而改推流 */
+    }
     const local_anim_t *anim = local_assets_find(name);
     if (anim == NULL) {
         return false; /* 资源包里没有 → 调用方回退推流 */
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    /* 同一个循环动画再请求一次 = 继续播，不要从头开始（bridge 会周期性重发 anim） */
+    const bool same_loop = loop && (s_cmd.anim == anim) && !s_cmd.stop;
+    xSemaphoreGive(s_lock);
+    if (same_loop) {
+        return true;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_cmd.anim = anim;
@@ -289,6 +301,27 @@ void local_play_stop(void)
     s_pending = true;
     xSemaphoreGive(s_lock);
     xSemaphoreGive(s_signal);
+}
+
+bool local_play_start(const char *name, uint8_t fps, bool loop) { return start_ex(name, fps, loop, false); }
+
+/** 用户在说话表情期间戳宠物：绕开 hold，保证点击回应不被表情占用吞掉。 */
+bool local_play_start_override(const char *name, uint8_t fps, bool loop) { return start_ex(name, fps, loop, true); }
+
+void local_play_set_hold(bool hold) { s_hold = hold; }
+
+bool local_play_stop_wait(uint32_t timeout_ms)
+{
+    if (!s_ready) {
+        return true;
+    }
+    local_play_stop();
+    uint32_t waited = 0;
+    while (s_active && waited < timeout_ms) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+        waited += 5;
+    }
+    return !s_active;
 }
 
 bool local_play_active(void) { return s_active; }

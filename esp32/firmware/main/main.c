@@ -422,7 +422,7 @@ static const char *pick_local_click_anim(void)
 static void on_pet_tap(void *user) {
     (void)user;
     const char *name = pick_local_click_anim();
-    if (name != NULL && local_play_start(name, 0, false)) {
+    if (name != NULL && local_play_start_override(name, 0, false)) {
         ESP_LOGI(TAG, "[pet] 摸头 → 本地立刻播 %s（不等网络）", name);
     }
     const bool queued = net_link_send_cmd("pet");
@@ -479,6 +479,10 @@ static void stress_task(void *arg) {
 /** 说话表情用的两个动画：默认"思考冒泡"；高兴时用"开心跃动"（任务刚做完的朗读）。 */
 static const char *const SPEECH_FACE_ANIM_THINK = "工作状态-思考冒泡";
 static const char *const SPEECH_FACE_ANIM_HAPPY = "点击回应-开心跃动";
+/** 说话结束后多久才收表情：覆盖 TTS 分片/气泡分页之间的空档（毫秒） */
+#define SPEECH_FACE_GRACE_MS 1200u
+/** 最近一次"正在说话"的时刻（app_now_ms） */
+static uint32_t s_speech_last_ms;
 static bool s_speech_face_active;
 static char s_speech_restore_anim[48];
 static ui_mood_t s_speech_restore_mood;
@@ -495,6 +499,10 @@ static bool anim_takeoverable(const char *name) {
 /** LVGL 每拍调用：说话开始/结束时切换表情（边沿触发，稳定期零开销）。 */
 static void speech_face_tick(void) {
     const bool speaking = audio_out_stream_busy() || ui_bubble_is_typing();
+    const uint32_t now = app_now_ms();
+    if (speaking) {
+        s_speech_last_ms = now;
+    }
     if (speaking && !s_speech_face_active) {
         const char *cur = local_play_current();
         if (!anim_takeoverable(cur)) {
@@ -506,18 +514,23 @@ static void speech_face_tick(void) {
         const bool happy = (s_speech_restore_mood == UI_MOOD_HAPPY);
         const char *face = happy ? SPEECH_FACE_ANIM_HAPPY : SPEECH_FACE_ANIM_THINK;
         if (!local_play_start(face, 24, true)) {
-            s_speech_face_active = false; /* 资源包里没这个动画：保持原样 */
+            s_speech_face_active = false;
             return;
         }
+        /* 表情已经起来了，再持有舞台：bridge 周期性轮换 anim 时不能把表情顶掉/重启 */
+        local_play_set_hold(true);
         if (!happy) {
             ui_set_mood(UI_MOOD_THINKING);
         }
         ESP_LOGI(TAG, "[face] 说话表情：%s（循环，%s）", face, happy ? "开心" : "思考");
-    } else if (!speaking && s_speech_face_active) {
+    } else if (!speaking && s_speech_face_active && (uint32_t)(now - s_speech_last_ms) >= SPEECH_FACE_GRACE_MS) {
+        /* 留 1.2 s 宽限：TTS 分片/气泡分页之间常有几百毫秒空档，
+         * 空档一来就收表情会让动画反复从头开始（用户看到的"定时重置"）。 */
         s_speech_face_active = false;
         if (ui_get_mood() == UI_MOOD_THINKING) {
             ui_set_mood(s_speech_restore_mood);
         }
+        local_play_set_hold(false);
         if (s_speech_restore_anim[0] != '\0') {
             local_play_start(s_speech_restore_anim, 24, true);
         } else {
@@ -549,16 +562,57 @@ static uint32_t s_batt_warned_ms;
  * 这里只负责把状态变化翻译成一句气泡提示。
  *──────────────────────────────────────────────────────────────────────────*/
 static bool s_sd_was_mounted;
+/** 上一次看到的"卡可读"状态：用于发现"挂着但读不到"（用户实测无提示的那条路径） */
+static bool s_sd_was_ok;
 
 static void sd_hotplug_tick(void) {
     sd_card_poll_hotplug();
     const bool mounted = sd_card_mounted();
-    if (mounted == s_sd_was_mounted) {
+    const bool media_ok = sd_card_media_ok();
+
+    /* 1) 挂载状态变化：插上/拔掉。 */
+    if (mounted != s_sd_was_mounted) {
+        s_sd_was_mounted = mounted;
+        if (mounted) {
+            /* 卡回来了：重扫资源包 → 卡上全量动画自动恢复，不用重启。 */
+            local_play_stop_wait(300);
+            const esp_err_t err = local_assets_reload();
+            if (err == ESP_OK && local_play_start("待机呼吸休闲", 24, true)) {
+                bubble_show("TF 卡接上了，已切回卡上动画", BUBBLE_SRC_LOCAL);
+                ESP_LOGI(TAG, "[sd] 卡重新挂载 → 资源包已重扫（source=%s）", local_assets_source());
+            } else {
+                bubble_show("TF 卡接上了，但资源包不可用", BUBBLE_SRC_LOCAL);
+                ESP_LOGW(TAG, "[sd] 卡重挂后资源包仍不可用：%s", esp_err_to_name(err));
+            }
+            s_sd_was_ok = true;
+        } else {
+            /* 拔出：如果之前已经提示过"读不到"，这里不重复打扰。 */
+            if (s_sd_was_ok) {
+                bubble_show("TF 卡拔出了，用内置动画", BUBBLE_SRC_LOCAL);
+            }
+            ESP_LOGI(TAG, "[sd] TF 卡已拔出");
+            s_sd_was_ok = false;
+        }
         return;
     }
-    s_sd_was_mounted = mounted;
-    ESP_LOGI(TAG, "[sd] TF 卡%s", mounted ? "已重新挂载（重启后使用卡上动画）" : "已拔出（继续用内置动画）");
-    bubble_show(mounted ? "TF 卡接上了（重启后用它）" : "TF 卡拔出了，用内置动画", BUBBLE_SRC_LOCAL);
+
+    /* 2) 卡还"挂着"但已经读不到（资源包在卡上时按安全约束不卸载）：
+     *    这是用户实测完全没有提示的那条路径。此时立刻回退到内置资源包，
+     *    让点击回应/待机动画还能播，并明确告诉用户发生了什么。 */
+    if (mounted && media_ok != s_sd_was_ok) {
+        s_sd_was_ok = media_ok;
+        if (!media_ok) {
+            ESP_LOGW(TAG, "[sd] TF 卡读不到了 → 切到内置资源包");
+            local_play_stop_wait(300);
+            const esp_err_t err = local_assets_reload(); /* 卡读不到 → 自动回退 flash */
+            local_play_start("待机呼吸休闲", 24, true);
+            bubble_show(err == ESP_OK ? "TF 卡读不到了，已切到内置动画（插回来自动恢复）"
+                                      : "TF 卡读不到了，内置动画也不可用",
+                       BUBBLE_SRC_LOCAL);
+        } else {
+            ESP_LOGI(TAG, "[sd] TF 卡恢复可读");
+        }
+    }
 }
 
 
@@ -599,32 +653,16 @@ static void happy_mood_tick(void) {
 }
 
 /**
- * 点空白处（非宠物、非控件）：低风险反馈。
+ * 点空白处（非宠物、非控件）：**不做任何回应**。
  *
- * 以前完全没反应（怕误触），但"点哪都没动静"会让人觉得屏幕死了。现在给一个
- * 最小回应：气泡"在呢" + 高兴情绪 1.2 s + 一次点击回应动画；录音/确认/正在打字时
- * 不打断（那都是用户正在操作的界面）。
+ * 试过"在呢"+高兴情绪+动画，用户实测后认为"整个背景都能点"的旧问题又回来了，
+ * 因此这里保持沉默 —— 息屏唤醒由 HAL 层单独处理（第一下触摸只点亮屏幕）。
+ * 保留回调注册是为了以后想加低风险反馈时有挂点，而不是让空白区域变成按钮。
  */
 static void on_blank_tap(void *user) {
     (void)user;
+    /* 只记一次活动（暗屏时点亮），不弹气泡、不换动画、不发声。 */
     power_mgr_note_activity();
-    if (s_rec_active || ui_stage_confirm_visible()) {
-        return;
-    }
-    if (ui_bubble_is_typing()) {
-        return;
-    }
-    if (power_mgr_screen_off()) {
-        return; /* 兜底：息屏那一下 HAL 已吞掉，正常不会走到这里 */
-    }
-    bubble_show_hold("在呢", BUBBLE_SRC_LOCAL, 1500);
-    ui_set_mood(UI_MOOD_HAPPY);
-    s_happy_until_ms = app_now_ms() + 1200;
-    const char *name = pick_local_click_anim();
-    if (name != NULL) {
-        local_play_start(name, 0, false);
-    }
-    ESP_LOGI(TAG, "[tap] 点空白处 → 在呢");
 }
 static void lvgl_task(void *arg) {
     (void)arg;
@@ -917,6 +955,7 @@ void app_main(void) {
      * flash 是 100 宽热点集，读取层对上层完全透明。 */
     sd_card_mount();
     s_sd_was_mounted = sd_card_mounted();
+    s_sd_was_ok = sd_card_media_ok();
 
     const esp_err_t assets_err = local_assets_init();
     if (assets_err == ESP_OK) {

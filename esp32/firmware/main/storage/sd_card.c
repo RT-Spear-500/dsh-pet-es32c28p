@@ -52,6 +52,8 @@ static const char *TAG = "sd";
 #define SD_LOG_EVERY_N 12
 
 static bool s_mounted;
+/** 最近一次探活是否成功：与 s_mounted 分开，拔卡但安全闸拒绝卸载时也要能报"读不到" */
+static bool s_probe_ok = true;
 static char s_info[64];
 static sdmmc_card_t *s_card;
 
@@ -106,6 +108,7 @@ static esp_err_t mount_internal(bool quiet)
     }
 
     s_mounted = true;
+        s_probe_ok = true;
     const sdmmc_card_t *c = s_card;
     /* 容量 = 扇区数 × 扇区大小（不要拿 capacity 直接当字节数） */
     const double bytes = (double)c->csd.capacity * (double)c->csd.sector_size;
@@ -118,6 +121,8 @@ static esp_err_t mount_internal(bool quiet)
 esp_err_t sd_card_mount(void) { return mount_internal(false); }
 
 bool sd_card_mounted(void) { return s_mounted; }
+
+bool sd_card_media_ok(void) { return s_mounted && s_probe_ok; }
 
 const char *sd_card_info(void) { return s_info; }
 
@@ -204,6 +209,7 @@ void sd_card_poll_hotplug(void)
         }
         s_probe_fails = 0;
         s_blocked_count = 0;
+        s_probe_ok = true;
         return;
     }
 
@@ -214,6 +220,7 @@ void sd_card_poll_hotplug(void)
         return; /* 还没到阈值：一次 I/O 失败不能当拔卡 */
     }
 
+    s_probe_ok = false;
     /* 连续 K 次读不到 = 卡被拔出（或卡已彻底坏掉）。 */
     if (s_blocked_count < UINT16_MAX) {
         s_blocked_count++;
@@ -246,6 +253,7 @@ void sd_card_poll_hotplug(void)
         ESP_LOGE(TAG, "卸载 FATFS 失败（%s）：按已拔出处理，重挂可能失败，必要时重启设备", esp_err_to_name(err));
     }
     s_mounted = false;
+    s_probe_ok = false;
     s_card = NULL;
     s_info[0] = '\0';
     s_probe_fails = 0;

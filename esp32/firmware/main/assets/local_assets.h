@@ -41,6 +41,15 @@ typedef struct {
 esp_err_t local_assets_init(void);
 
 /**
+ * 重新扫描资源包（先释放当前来源，再按"卡优先、flash 兜底"重新 init）。
+ *
+ * 用途：TF 卡拔出/插回后，让设备不必重启就切到内置包或回到卡上包。
+ * **调用方必须先 `local_play_stop_wait()`**（不能让播放任务在我们关 FILE* 时读帧），
+ * 成功后原动画索引作废，需要重新 `local_play_start()`。
+ */
+esp_err_t local_assets_reload(void);
+
+/**
  * 启动时是否遇到了**资源包版本不符**（给 main 弹启动气泡用，别在播放路径里调用）。
  *
  * 为什么需要它：`local_assets_init()` 只会返回一个笼统的错误码 —— 卡上/分区里的包

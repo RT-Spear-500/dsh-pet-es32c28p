@@ -48,6 +48,15 @@ esp_err_t sd_card_mount(void);
  */
 void sd_card_poll_hotplug(void);
 
+/**
+ * 卡当前是否**可读**（挂载 + 最近一次探活成功）。
+ *
+ * 与 `sd_card_mounted()` 的区别：资源包正在用卡时，拔卡后按安全约束**不卸载**，
+ * 于是 mounted 仍是 true、但卡已经读不到 —— 这个接口让应用层能发现"卡没了"，
+ * 从而提示用户/回退到内置资源包。
+ */
+bool sd_card_media_ok(void);
+
 /** 卡是否已挂载（未挂载时资源读取应回退到 flash）。 */
 bool sd_card_mounted(void);
 
