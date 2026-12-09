@@ -41,7 +41,15 @@ typedef struct {
 esp_err_t local_assets_init(void);
 
 /**
- * 重新扫描资源包（先释放当前来源，再按"卡优先、flash 兜底"重新 init）。
+ * 只释放当前资源包（关 FILE*、释放帧表缓存、清空索引），**不重新扫描**。
+ *
+ * 给"卡读不到 → 卸载 FATFS → 再重扫"用：必须先断开卡上的文件句柄，
+ * 卸载 VFS 才不会留下悬空 FILE*；调用方随后自行调 `local_assets_reload()`。
+ */
+void local_assets_release(void);
+
+/**
+ * 重新扫描资源包（先 `local_assets_release()`，再按"卡优先、flash 兜底"重新 init）。
  *
  * 用途：TF 卡拔出/插回后，让设备不必重启就切到内置包或回到卡上包。
  * **调用方必须先 `local_play_stop_wait()`**（不能让播放任务在我们关 FILE* 时读帧），

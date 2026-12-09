@@ -256,13 +256,18 @@ bool local_assets_version_mismatch(uint16_t *got, uint16_t *expect)
     return true;
 }
 
-esp_err_t local_assets_reload(void)
+void local_assets_release(void)
 {
     /* 关掉旧的文件句柄（来自 SD 的包）：卡被拔掉时 fclose 可能返回错误，
      * 但 FatFs 会把它失效掉，不会留下可用的悬空 FILE*。 */
     if (s_fp != NULL) {
         fclose(s_fp);
         s_fp = NULL;
+    }
+    /* 帧表缓存是 load_pack 里 malloc 的：不释放的话每次重扫漏 ~4 KB PSRAM。 */
+    if (s_frame_table != NULL) {
+        free(s_frame_table);
+        s_frame_table = NULL;
     }
     s_src = SRC_NONE;
     s_part = NULL;
@@ -272,6 +277,11 @@ esp_err_t local_assets_reload(void)
     s_version_seen = false;
     s_seen_version = 0;
     s_desc[0] = '\0';
+}
+
+esp_err_t local_assets_reload(void)
+{
+    local_assets_release();
     ESP_LOGI(TAG, "资源包重新扫描（卡优先、flash 兜底）");
     return local_assets_init();
 }

@@ -2206,7 +2206,7 @@ python -m esptool --chip esp32s3 --port COM3 erase_region 0x9000 0x6000
 | # | 现象 | 根因 | 修复 |
 |---|---|---|---|
 | 1 | 拔卡后设备毫无反应（继续播、没气泡） | 探活用 `opendir/readdir`，FATFS 根目录扇区被缓存，卡拔了也能从缓存"读"出目录项 → 探活永远成功 | 资源包在卡上时改为对 `/sdcard/assets.pack` **随机偏移读 4 字节**：随机偏移几乎不可能命中 FATFS 单窗口缓存，必然真读盘；且走 VFS 锁，与播放器串行化 |
-| 2 | 卡插回去也读不了 | 探活失败后只把资源回退到 flash，**没卸载 FATFS**。物理拔卡后 SDMMC 的卡对象已失效，插回的卡需要 CMD0/ACMD41 重新初始化；不卸载就永远不会重新初始化 | `main.c` 的 `sd_hotplug_tick()` 在回退 flash 后主动 `sd_card_unmount()` 并清 `s_sd_was_*`，之后轮询重挂 |
+| 2 | 卡插回去也读不了 | 探活失败后只把资源回退到 flash，**没卸载 FATFS**。物理拔卡后 SDMMC 的卡对象已失效，插回的卡需要 CMD0/ACMD41 重新初始化；不卸载就永远不会重新初始化 | `main.c` 的 `sd_hotplug_tick()` 按"`local_assets_release()` → `sd_card_unmount()` → `local_assets_reload()`"顺序收尾（先关 FILE* 再卸载，避免误判时留下悬空句柄），清 `s_sd_was_*`，之后轮询重挂 |
 | 3 | 拔插了"看起来没反应" | 屏幕深睡（OFF）时气泡不显示，也不点亮屏幕 | 挂载状态变化 / 卡读不到时 `power_mgr_note_activity()` 点亮屏幕，气泡才看得见 |
 
 顺带提速：轮询 **5 s → 2 s**，连续失败 **3 → 2 次**（≈4 s 判拔出）；未挂载期重试日志每 ~1 分钟一行（区分"没插卡"和"程序没在试"）；新增串口诊断 `{"cmd":"sd"}`（返回 `mounted/media/source/info`），PC 脚本 `provision.ps1 -Sd`。
@@ -2247,7 +2247,7 @@ I (78368) idle: 待机小动作：原地专心玩魔方（第 5 次，候选 92 
 | 版本 | 体积 | 说明 |
 |---|---|---|
 | 第 20 批 web-OFF | `0x2631b0` | 基线 |
-| 第 21 批 web-OFF（默认） | `0x2632b0` | +256 B（探活/日志/串口命令） |
+| 第 21 批 web-OFF（默认） | `0x2632d0` | +288 B（探活/日志/串口命令/local_assets_release） |
 
 ```powershell
 cd esp32\firmware

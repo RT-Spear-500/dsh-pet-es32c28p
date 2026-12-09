@@ -882,11 +882,14 @@ static void sd_hotplug_tick(void) {
             ESP_LOGW(TAG, "[sd] TF 卡读不到了 → 切到内置资源包");
             power_mgr_note_activity(); /* 点亮屏幕，让"卡没了"的提示看得见 */
             local_play_stop_wait(300);
-            const esp_err_t err = local_assets_reload(); /* 卡读不到 → 自动回退 flash */
-            /* 必须真正卸载：卡拔掉后 SDMMC 里的卡对象已失效，不重新走挂载/初始化的话，
-             * 就算把卡插回去也读不了（用户反馈"热插拔识别不了"的另一半原因）。
-             * local_assets 已关闭 FILE*，这里卸载是安全的。 */
+            /* 顺序很关键：先 release（关掉卡上的 FILE*），再卸载 FATFS，最后重扫。
+             * 反过来先 reload 再卸载的话，万一探活是误报、卡其实还能读，reload 会重新
+             * 打开 SD 上的 FILE*，卸载后就成了悬空句柄（fread 走已释放的 VFS）。
+             * 必须真正卸载：卡拔掉后 SDMMC 的卡对象已失效，不重新走挂载/初始化的话，
+             * 就算把卡插回去也读不了（用户反馈"热插拔识别不了"的另一半原因）。 */
+            local_assets_release();
             (void)sd_card_unmount();
+            const esp_err_t err = local_assets_reload(); /* 卡已卸载 → 自动回退 flash */
             s_sd_was_mounted = false;
             s_sd_was_ok = false;
             local_play_start("待机呼吸休闲", 24, true);
