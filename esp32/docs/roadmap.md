@@ -25,7 +25,7 @@
 | M7.9 运行时配网 | WiFi/bridge/token 搬进 NVS `pet_net`；无配置首启进 SoftAP（`DSH-PET-XXXX`）网页配置，保存重启；设置页「WiFi 配网」可重配；`wifi_credentials.h` 降为出厂默认兜底（第 19 批，见 bring-up §19） |
 | M7.10 配网重构 | USB 串口自动配网（`serial_config.c` 常驻监听 USB Serial/JTAG + UART0，`scripts/provision.ps1` 自动取 bridge IP/token）+ TF 卡 `wifi.conf`；网页配网降为编译开关 `-DDSH_WEB_PROVISION=ON`，**默认关省 24.7 KB**（第 20 批，见 bring-up §20） |
 | M7.11 热插拔 + 待机节奏 | TF 卡热插拔三处根因修复：FATFS 目录缓存假探活 → 随机偏移读 4 字节；不卸载导致插回无效 → 回退 flash 后主动 `sd_card_unmount()` 重挂；息屏气泡不可见 → 拔插点亮屏幕。轮询 2 s、≈4 s 判拔出；串口 `{"cmd":"sd"}` + `provision.ps1 -Sd` 诊断。待机小动作改 3~8 s 首播 / 1.5~6 s 间隔、暗屏也播，对齐 PC 桌宠连续动作链（第 21 批，见 bring-up §21） |
-| M7.12 帧率诊断 | 待机小动作硬编码 20 fps → 改用资源包原始 24 fps（消除 20% 慢放）；动作末尾定格 350 → 120 ms；`local_play` 120 帧报告加分项（读卡/解码）。实测瓶颈=单帧软件 JPEG 解码（≈1.3~1.6 µs/像素），TF 卡只读 2~4 ms 不是瓶颈；94% 动画跑满 24 fps，7 个整屏特效（>30k px）掉到 17~20 fps（第 22 批，见 bring-up §22） |
+| M7.12 帧率诊断 | 待机小动作硬编码 20 fps → 改用资源包原始 24 fps（消除 20% 慢放）；动作末尾定格 350 → 120 ms；`local_play` 120 帧报告加分项（读卡/解码）。实测瓶颈=单帧软件 JPEG 解码（≈1.3~1.6 µs/像素），TF 卡只读 2~4 ms 不是瓶颈；94% 动画跑满 24 fps；7 个整屏特效（>30k px）加**自适应帧率**（超预算那一段降到能跑满的 fps，吹气球 24→18 fps 后稳定不掉帧），普通动画不受影响（第 22 批，见 bring-up §22） |
 
 ---
 

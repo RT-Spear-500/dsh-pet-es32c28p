@@ -25,6 +25,24 @@
 
 static const char *TAG = "local_play";
 
+/* ── 自适应帧率 ─────────────────────────────────────────────────────────────
+ * 为什么需要：24 fps 的预算是 41.7 ms，而单帧成本 = 读卡 + 软件 JPEG 解码
+ * （彩色 + 半分辨率遮罩 + 遮罩双线性放大）≈ 1.3~1.6 µs/像素。整屏特效
+ * （放烟花 254×152 = 38.6k px、吹气球 250×138）单帧要 50~60 ms，24 fps 根本
+ * 追不上 —— 结果不是"慢一点"，而是**按绝对时间丢帧**：画面一跳一跳。
+ *
+ * 对策：先按请求/原生 fps 播；量到实际单帧成本持续超出预算，就把**这一段**的
+ * 目标帧率降到能跑满的值（241 帧 @19 fps ≈ 12.7 s，而不是 10 s）。
+ *   - 只降不升：贴着临界值来回升降会变成帧率抖动，比稳定慢放更难看；
+ *   - 观测窗 24 帧（≈1 s）：太短会被 WiFi 抢占的偶发长帧带偏，太长又要卡一秒；
+ *   - 余量 1.15：按"平均成本 × 1.15"算目标周期，给网络任务抢占留空间；
+ *   - 下限 8 fps：再低就不像动画了，宁可丢帧。
+ * 一帧正常的动画（≤26k 像素）永远不会触发，行为与之前完全一致。 */
+#define LOCAL_PLAY_ADAPT_WINDOW 24    /**< 观测窗（帧） */
+#define LOCAL_PLAY_ADAPT_BUDGET_PCT 95 /**< 单帧均耗时超过预算这么多 % 就降 */
+#define LOCAL_PLAY_ADAPT_MARGIN 1.15  /**< 目标周期 = 均耗时 × 该倍数 */
+#define LOCAL_PLAY_MIN_FPS 8          /**< 自适应下限 */
+
 /** 播放命令（任务与调用方之间传递） */
 typedef struct {
     const local_anim_t *anim;
@@ -111,7 +129,12 @@ static void play_task(void *arg)
 
             const local_anim_t *anim = cmd.anim;
             const uint8_t fps = (cmd.fps > 0 && cmd.fps <= 60) ? cmd.fps : (anim->fps ? anim->fps : 24);
-            const uint32_t frame_us = 1000000u / fps;
+            /* fps_eff / frame_us 会被自适应下调（见 LOCAL_PLAY_ADAPT_*） */
+            uint8_t fps_eff = fps;
+            uint32_t frame_us = 1000000u / fps_eff;
+            bool fps_adapted = false;  /**< 本段已经降过帧，不再动（避免抖动） */
+            uint32_t adapt_sum_us = 0; /**< 观测窗内单帧总耗时 */
+            uint32_t adapt_n = 0;      /**< 观测窗内已累计帧数 */
             snprintf(s_current, sizeof(s_current), "%s", anim->name);
 
             if (local_assets_prepare(anim) != ESP_OK) {
@@ -199,6 +222,32 @@ static void play_task(void *arg)
 
                 s_avg_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
 
+                /* 自适应帧率：一帧的真实成本 = 读卡 + 解码 + 遮罩放大（含 WiFi 抢占）。
+                 * 连续 24 帧平均都超出预算的 95% → 把这一段降到能跑满的帧率。 */
+                adapt_sum_us += (uint32_t)(esp_timer_get_time() - t0);
+                adapt_n++;
+                if (!fps_adapted && adapt_n >= LOCAL_PLAY_ADAPT_WINDOW) {
+                    const uint32_t avg_us = adapt_sum_us / adapt_n;
+                    if (avg_us * 100u > frame_us * LOCAL_PLAY_ADAPT_BUDGET_PCT) {
+                        uint32_t want = (uint32_t)(1000000.0 / ((double)avg_us * LOCAL_PLAY_ADAPT_MARGIN));
+                        if (want < LOCAL_PLAY_MIN_FPS) {
+                            want = LOCAL_PLAY_MIN_FPS;
+                        }
+                        if (want < fps_eff) {
+                            ESP_LOGW(TAG,
+                                     "自适应帧率：%s %u → %u fps（单帧实测 %" PRIu32 ".%" PRIu32
+                                     " ms 超出 %u fps 的 %u ms 预算，降帧保顺滑）",
+                                     anim->name, (unsigned)fps_eff, (unsigned)want, avg_us / 1000,
+                                     (avg_us % 1000) / 100, (unsigned)fps_eff, (unsigned)(frame_us / 1000));
+                            fps_eff = (uint8_t)want;
+                            frame_us = 1000000u / fps_eff;
+                        }
+                        fps_adapted = true;
+                    }
+                    adapt_sum_us = 0;
+                    adapt_n = 0;
+                }
+
                 /* 每 120 帧报一次**实测**帧率：这是判断"流畅不流畅"的唯一硬指标。
                  * 单帧耗时只说明解码够快，真实帧率还要看节奏/调度有没有被打断
                  * （例如网络任务抢核、flash 读缓存抖动）。 */
@@ -216,7 +265,7 @@ static void play_task(void *arg)
                     ESP_LOGI(TAG,
                              "%s：已播 %" PRIu32 " 帧，实测 %.1f fps（目标 %u），单帧均 %" PRIu32
                              " ms（读卡 %" PRIu32 " / 解码 %" PRIu32 "）",
-                             anim->name, decoded, fps_real, (unsigned)fps, s_avg_ms, read_ms, render_ms);
+                             anim->name, decoded, fps_real, (unsigned)fps_eff, s_avg_ms, read_ms, render_ms);
                 }
 
                 next_us += frame_us;
