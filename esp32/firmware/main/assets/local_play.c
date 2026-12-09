@@ -63,6 +63,12 @@ static uint8_t *s_mask_buf[2]; /**< 遮罩 JPEG 缓冲 × 2（PSRAM） */
 static uint32_t s_played;
 static uint32_t s_errors;
 static uint32_t s_avg_ms;
+/* 120 帧窗口内的分项累计：读卡 vs 解码+上屏。
+ * 为什么要分开：用户反馈"随机动画帧率低"时，第一件事是分清**卡慢**还是**算力慢** ——
+ * 两者的对策完全不同（前者换高倍速卡/减小帧体积，后者降分辨率/降 fps）。 */
+static uint32_t s_read_ms_sum;
+static uint32_t s_render_ms_sum;
+static uint32_t s_win_frames; /**< 当前统计窗口里已处理完的帧数（窗口 = 120 帧） */
 
 /**
  * 找一个"待机循环"动画：资源包里带 loop 标志的那个（打包时按 待机/呼吸/循环 判定）。
@@ -118,6 +124,11 @@ static void play_task(void *arg)
                      (unsigned)anim->frames, (unsigned)fps, cmd.loop ? " 循环" : "", (unsigned)anim->width,
                      (unsigned)anim->height, (unsigned)anim->mask_w, (unsigned)anim->mask_h);
             s_active = true;
+            /* 统计窗口跟着动画走：新动画从 0 开始，否则第一份 120 帧报告会带上
+             * 上一段动画（甚至上一段解码失败）的累计值，看起来像"解码 54 ms"。 */
+            s_read_ms_sum = 0;
+            s_render_ms_sum = 0;
+            s_win_frames = 0;
 
             int64_t next_us = esp_timer_get_time();
             const int64_t run_start_us = next_us;
@@ -148,20 +159,29 @@ static void play_task(void *arg)
 
                 /* 当前帧没预读到（首帧读失败 / 单帧动画来回换槽）就现场补读一次 */
                 if (!have[cur]) {
+                    const int64_t tread = esp_timer_get_time();
                     have[cur] = (local_assets_read_frame(anim, frame, s_col_buf[cur], LOCAL_PLAY_FRAME_BYTES,
                                                         &col_len[cur], s_mask_buf[cur], LOCAL_PLAY_FRAME_BYTES,
                                                         &mask_len[cur]) == ESP_OK);
+                    s_read_ms_sum += (uint32_t)((esp_timer_get_time() - tread) / 1000);
                 }
                 if (!have[cur]) {
                     s_errors++;
                     if (s_errors <= 3) {
                         ESP_LOGE(TAG, "读帧失败（%s 帧 %d）", anim->name, frame);
                     }
-                } else if (!frame_decode_render_owned(s_col_buf[cur], col_len[cur], s_mask_buf[cur], mask_len[cur], anim)) {
-                    s_errors++;
                 } else {
-                    decoded++;
-                    s_played++;
+                    const int64_t trend = esp_timer_get_time();
+                    const bool rendered =
+                        frame_decode_render_owned(s_col_buf[cur], col_len[cur], s_mask_buf[cur], mask_len[cur], anim);
+                    s_render_ms_sum += (uint32_t)((esp_timer_get_time() - trend) / 1000);
+                    s_win_frames++;
+                    if (!rendered) {
+                        s_errors++;
+                    } else {
+                        decoded++;
+                        s_played++;
+                    }
                 }
                 have[cur] = false;
 
@@ -169,9 +189,11 @@ static void play_task(void *arg)
                 if (anim->frames > 1) {
                     const int next_frame = (int)(decoded % anim->frames);
                     const int other = 1 - cur;
+                    const int64_t tread = esp_timer_get_time();
                     have[other] = (local_assets_read_frame(anim, next_frame, s_col_buf[other], LOCAL_PLAY_FRAME_BYTES,
                                                           &col_len[other], s_mask_buf[other],
                                                           LOCAL_PLAY_FRAME_BYTES, &mask_len[other]) == ESP_OK);
+                    s_read_ms_sum += (uint32_t)((esp_timer_get_time() - tread) / 1000);
                     cur = other;
                 }
 
@@ -183,8 +205,18 @@ static void play_task(void *arg)
                 if (decoded > 0 && decoded % 120 == 0) {
                     const int64_t span_us = esp_timer_get_time() - run_start_us;
                     const double fps_real = span_us > 0 ? (double)decoded * 1000000.0 / (double)span_us : 0.0;
-                    ESP_LOGI(TAG, "%s：已播 %" PRIu32 " 帧，实测 %.1f fps（目标 %u），单帧均 %" PRIu32 " ms", anim->name,
-                             decoded, fps_real, (unsigned)fps, s_avg_ms);
+                    /* 分项：读卡 vs 解码（含遮罩重采样）。预算 = 1000/fps ms。
+                     * 窗口内帧数单独计数：解码失败不增 decoded，用 decoded 做分母会偏大。 */
+                    const uint32_t win = s_win_frames ? s_win_frames : 1;
+                    const uint32_t read_ms = s_read_ms_sum / win;
+                    const uint32_t render_ms = s_render_ms_sum / win;
+                    s_read_ms_sum = 0;
+                    s_render_ms_sum = 0;
+                    s_win_frames = 0;
+                    ESP_LOGI(TAG,
+                             "%s：已播 %" PRIu32 " 帧，实测 %.1f fps（目标 %u），单帧均 %" PRIu32
+                             " ms（读卡 %" PRIu32 " / 解码 %" PRIu32 "）",
+                             anim->name, decoded, fps_real, (unsigned)fps, s_avg_ms, read_ms, render_ms);
                 }
 
                 next_us += frame_us;
@@ -236,7 +268,10 @@ static void play_task(void *arg)
                 if (idle == NULL) {
                     break;
                 }
-                vTaskDelay(pdMS_TO_TICKS(350));
+                /* 动作落地停顿：350 ms 在 20 fps 时代是"喘口气"，但和待机小动作连播在
+                 * 一起就变成一眼能看出来的卡顿（每段末尾定格 1/3 秒）。120 ms 够让上一段
+                 * 的最后一帧"停一下"，又不至于看起来像掉帧。 */
+                vTaskDelay(pdMS_TO_TICKS(120));
                 bool has_new = false;
                 xSemaphoreTake(s_lock, portMAX_DELAY);
                 has_new = s_pending;

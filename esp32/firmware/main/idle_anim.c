@@ -277,7 +277,9 @@ void idle_anim_tick(uint32_t now_ms, const idle_anim_ctx_t *ctx)
         return;
     }
     /* 24 fps 对 SD 卡上的 140 宽动画偏紧（单帧解码 ~45 ms）；20 fps 更稳，观感差别不大。 */
-    if (!local_play_start_ambient(anim->name, 20, false)) {
+    /* fps 传 0 = 用资源包里的原始帧率（烘焙自 24 fps 源）。原来硬编码 20 fps，
+         * 比源慢 20%，看起来像"慢动作"，也是用户反馈"帧率低"的直接来源之一。 */
+    if (!local_play_start_ambient(anim->name, 0, false)) {
         ESP_LOGW(TAG, "待机小动作启动失败：%s", anim->name);
         s_idle.next_ms = now_ms + IDLE_RETRY_MS;
         return;
