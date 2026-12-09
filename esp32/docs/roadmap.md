@@ -29,6 +29,7 @@
 | M7.13 长回复截断 | `net_voice_event_t.text` 112 B → 416 B（派活摘要上限 100 码点 = 最坏 400 B）：此前 93 汉字回复入队即被砍成 37 字，而语音用完整摘要合成，表现为"文字截断、语音完整"；队列 6 → 4 补回 RAM，并给截断加日志（第 23 批，假 bridge 注入 291 B/97 码点实测 3 页全展示，见 bring-up §23） |
 | M7.14 互动菜单 + 息屏熄灯 | ① MENU / 底部上滑改为 11 项中文互动菜单（睡觉/醒来/吃饭/玩耍/工作/余额/回应/节日/特效/日常/设置），`pet_menu.c` 按前缀分类随机挑资源包动画本地播，不走网络；睡觉 = 睡觉-开始 →（`local_play_queue_next()` 链式）睡觉-循环，摸宠物=叫醒；设置页移入第 11 项。② 屏幕全灭时状态灯一起熄（`led_status_input_t.screen_off`），DIM 不熄、亮屏自动恢复。③ 吃白饭暂缓（桌面版另有独立白饭精灵随机落下，设备端无多图合成）。固件 `0x264e10`（第 24 批，见 bring-up §24） |
 | M7.15 音效收尾 + 对话/碎碎念/图片 | ① 短音效（松手"哒"108 ms / 按下 238 ms）播完立刻 mute，但音频还在 128 ms I2S DMA 里 → 收尾先补 **144 ms 静音**排空 DMA 再关 PA（串口 `sound` 命令实测留证）。② Dock 11 → **14 项**（5×3）：新增「对话（不干活）」（一次性 chat、不弹派活确认）、「碎碎念」（`cmd whisper`）、「图片」（内置演示图 + 桌面表情包）；设置移到第 14 格。③ 新增设备**静帧图片** `kind=0x04`（独立 300×220 RGB565A8 PSRAM 缓冲 + 全屏浮层，点一下/到点收起），bridge `image.mjs` 表情包 PNG→JPEG（ffmpeg 强制 `yuvj420p`，ROM tjpgd 不解 4:4:4）+ 缓存；聊天/碎碎念回复带配图自动下发。④ 图片解码借用 `s_prod` 与动画解码串行（ROM tjpgd 工作池全进程一份）。实测 220×220 解码 49~60 ms、PSRAM 无泄漏；固件 `0x269470`（第 25 批，见 bring-up §25） |
+| M7.16 语速标定 + 「对话」移到确认条 | ① 用设备同音色（edge/zh-CN-XiaoyiNeural）合成 7 段台词实测：原始 4.10~5.43 字/秒（加权 226.5 ms/字，含 TTS 尾部固定 ~0.86 s 静音），去掉尾部静音后有效 **181~191 ms/字**；分页停留 **500 → 190 ms/字**、上限 **10 s → 12 s**（bridge `welcome.ui` 与固件缺省同步）。实测 121 字回复分三页 hold **7600 / 6840 / 7410 ms**，合计 21.85 s，与 TTS 22.45 s 相差 <3%。② 「对话（不干活）」从 Dock 移到语音识别后的确认条：**派活 / 对话 / 算了**三个按钮（对话只走 DSH `/chat`、不派活），Dock 回到 **13 项**（5×3，最后一行 3 个）。③ 串口新增 `asr` / `confirm` 调试注入（走真实语音事件队列 / 确认回调），没有麦克风也能回归三按钮；模拟器新增三按钮截图 `docs/confirm.png`。固件 `0x269740`（第 26 批，见 bring-up §26） |
 
 ---
 
@@ -81,7 +82,7 @@ bridge 已经有 `/voice/speak` + `ffmpeg` 重采样 + `kind=0x02` PCM 分片 + 
 
 - 运行中每 2 s 推 `干活中… 12s·3步`；结果改按句读摘要（≤100 码点）不再硬截断；完成时 TTS 念摘要。
 - bridge 同端口加 `/panel?t=<token>`（HTML，3 s 自刷新）与 `/panel.json`；最近 50 条派活落盘 `dispatch-history.jsonl`。
-- 分页停留时长可配：`ui.pageHoldMs`（默认 10000）/ `ui.pageHoldPerCharMs`（默认 500，0 = 固定）。
+- 分页停留时长可配：`ui.pageHoldMs`（默认 12000）/ `ui.pageHoldPerCharMs`（默认 190，0 = 固定；M7.16 按实测语速标定）。
 
 
 ---
@@ -211,7 +212,7 @@ WakeNet/dark_wakeword）加在 Core0 上，检测到"嘿，小蓝"再进录音�
 | 模拟器不含网络/音频设备 | `--tap/--confirm` 只能验证交互，端到端仍要上板 |
 | 字库覆盖 | GB2312 一级 3755 字；生僻字会变方框。要扩就改 `tools/fontgen/charset.txt` 重新生成 |
 | protocol.md §5 缺字节序/len 语义 | 设备实现按 `bridge/audio.mjs` 走（小端、len 不含头），文档待补 |
-| 气泡分页 | 每页 34 汉字，停留时长已可配：bridge `ui.pageHoldMs`(默认 10000) + `ui.pageHoldPerCharMs`(默认 500)；缺省时 10 s/页 |
+| 气泡分页 | 每页 34 汉字，停留时长已可配：bridge `ui.pageHoldMs`(默认 12000) + `ui.pageHoldPerCharMs`(默认 190)；缺省时按实测语速 190 ms/字、12 s 上限 |
 | 气泡占用 | 已修：bridge 按 duration 收敛 `say`（置 null）+ 设备侧气泡归属/到期收起；后续若要"点一下手动收起"再加 |
 | 帧缓冲双生产者 | 已修：`render_pair()` 加 `s_prod` 互斥 + `s_writing_seq` 写作槽保护；本地一次性动作期间推流让位（详见 bring-up §12） |
 | 点击反馈 | 已改：缩放（`lv_image_set_scale`，走变换渲染）→ 位移（`translate_y`），避免点击那一帧的变换渲染 |

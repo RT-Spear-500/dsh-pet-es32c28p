@@ -304,10 +304,10 @@ const BASE_RAW = {
   log: { level: 'silent' },
 };
 
-await test('config.ui：缺省 10000 / 500，可被 config.local.json 覆盖', () => {
+await test('config.ui：缺省 12000 / 190，可被 config.local.json 覆盖', () => {
   const defaults = normalizeConfig({ ...BASE_RAW });
-  assert.equal(defaults.ui.pageHoldMs, 10_000);
-  assert.equal(defaults.ui.pageHoldPerCharMs, 500);
+  assert.equal(defaults.ui.pageHoldMs, 12_000);
+  assert.equal(defaults.ui.pageHoldPerCharMs, 190);
   assert.ok(Object.isFrozen(defaults.ui));
   const custom = normalizeConfig({ ...BASE_RAW, ui: { pageHoldMs: 12_345, pageHoldPerCharMs: 800 } });
   assert.equal(custom.ui.pageHoldMs, 12_345);
@@ -323,8 +323,8 @@ await test('config.ui：钳制 pageHoldMs [1500,60000]、pageHoldPerCharMs [0,20
   assert.equal(high.ui.pageHoldMs, 60_000);
   assert.equal(high.ui.pageHoldPerCharMs, 2_000);
   const bad = normalizeConfig({ ...BASE_RAW, ui: { pageHoldMs: '很久', pageHoldPerCharMs: 1.5 } });
-  assert.equal(bad.ui.pageHoldMs, 10_000);
-  assert.equal(bad.ui.pageHoldPerCharMs, 500);
+  assert.equal(bad.ui.pageHoldMs, 12_000);
+  assert.equal(bad.ui.pageHoldPerCharMs, 190);
   return '钳制 + 回默认';
 });
 

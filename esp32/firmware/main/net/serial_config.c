@@ -28,6 +28,7 @@
 #include "hal/hal.h"
 #include "net/net_link.h"
 #include "pet_menu.h"
+#include "app_debug.h"
 
 static const char *TAG = "serialcfg";
 
@@ -132,7 +133,7 @@ static bool handle_line(char *line)
             return false;
         }
         if (strcmp(cmd->valuestring, "menu") == 0) {
-            /* 调试/自动化：模拟点一下互动菜单的第 N 项（0..13，契约见 pet_menu_item_t）。
+            /* 调试/自动化：模拟点一下互动菜单的第 N 项（0..12，契约见 pet_menu_item_t）。
              * 只记一个待执行值，真正的播放由 LVGL 任务取走执行（LVGL 非线程安全）。 */
             const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "item");
             const int idx = cJSON_IsNumber(item) ? (int)item->valuedouble : -1;
@@ -195,6 +196,43 @@ static bool handle_line(char *line)
             cJSON_Delete(root);
             pet_menu_request(PET_MENU_IMAGE);
             reply("PROV:PICTURE");
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "asr") == 0) {
+            /* 调试/自动化：注入一条"识别完成"事件（走真实语音事件队列）→ 设备
+             * 像真识别一样把文本上屏并弹出「派活/对话/算了」确认条。 */
+            char text[200];
+            const cJSON *tv = cJSON_GetObjectItemCaseSensitive(root, "text");
+            const char *src = cJSON_IsString(tv) ? tv->valuestring : "";
+            copy_field(text, sizeof(text), src);
+            const bool ok = text[0] != '\0' && app_debug_inject_asr(text);
+            cJSON_Delete(root);
+            reply(ok ? "PROV:ASR" : "PROV:ERR asr");
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "confirm") == 0) {
+            /* 调试/自动化：模拟点确认条按钮（dispatch=派活 / chat=对话 / cancel=算了）。 */
+            char action[16];
+            action[0] = '\0';
+            const cJSON *av = cJSON_GetObjectItemCaseSensitive(root, "action");
+            if (cJSON_IsString(av) && av->valuestring != NULL) {
+                copy_field(action, sizeof(action), av->valuestring);
+            }
+            cJSON_Delete(root);
+            int act = -1;
+            if (strcmp(action, "dispatch") == 0) {
+                act = 0;
+            } else if (strcmp(action, "chat") == 0) {
+                act = 1;
+            } else if (strcmp(action, "cancel") == 0) {
+                act = 2;
+            }
+            if (act < 0) {
+                reply("PROV:ERR bad_action");
+            } else {
+                app_debug_inject_confirm(act);
+                reply(act == 0 ? "PROV:CONFIRM dispatch" : act == 1 ? "PROV:CONFIRM chat" : "PROV:CONFIRM cancel");
+            }
             return false;
         }
     }

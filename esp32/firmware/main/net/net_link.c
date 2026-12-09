@@ -296,6 +296,17 @@ bool net_link_take_voice_event(net_voice_event_t *out) {
     return had;
 }
 
+/* 调试注入：串口 `asr` 命令走这里，事件与 bridge 下行完全同一条队列，
+ * 这样验收脚本能在"不说话"的前提下回归确认条的三个动作。 */
+bool net_link_debug_asr_text(const char *text) {
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+    ESP_LOGW(TAG, "调试注入 ASR 文本：%s", text);
+    push_voice_event(NET_VOICE_ASR_TEXT, NET_TASK_NEED_CONFIRM, text);
+    return true;
+}
+
 /* 上行录音环：16 kHz / mono / int16 = 32 KB/s。8 KB ≈ 256 ms 缓冲，
  * 足够吸收一次 WiFi 抖动，又不至于让"松开后还要等一秒才发完"。 */
 #define AUDIO_TX_RING_BYTES (8 * 1024)

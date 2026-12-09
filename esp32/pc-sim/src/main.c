@@ -53,8 +53,8 @@ bool show_hit;         /**< --show-hit：把宠物可点区画成虚线框（回
     ui_mood_t mood;        /**< --mood */
     int32_t ring;          /**< --ring：0..1000 */
     const char *bubble;    /**< --bubble：初始台词 */
-    uint32_t page_hold_ms;     /**< --page-hold：单页固定值/上限（默认 10000） */
-    uint32_t page_per_char_ms; /**< --page-per-char：每字毫秒，0 = 不按字数（默认 500） */
+    uint32_t page_hold_ms;     /**< --page-hold：单页固定值/上限（默认 12000） */
+    uint32_t page_per_char_ms; /**< --page-per-char：每字毫秒，0 = 不按字数（默认 190 = 实测语速） */
     bool font_check;       /**< --font-check：只做中文字库自检然后退出 */
     bool picture;          /**< --picture：直接弹图片浮层（合成测试图，验证布局/遮挡/点击层） */
 } sim_options_t;
@@ -120,15 +120,15 @@ static void print_usage(const char *argv0)
            "\n"
            "Bubble paging timing (both modes; same policy bridge sends in welcome.ui):\n"
            "  --page-hold <ms>     fixed hold per page, or the upper bound when\n"
-           "                       --page-per-char > 0 (default 10000, range 1500..60000)\n"
+           "                       --page-per-char > 0 (default 12000, range 1500..60000)\n"
            "  --page-per-char <ms> hold = this page's char count * ms, capped by --page-hold\n"
-           "                       (default 500; 0 = fixed hold; range 0..2000)\n"
+           "                       (default 190 = measured speech rate; 0 = fixed hold; range 0..2000)\n"
            "\n"
            "Input / interaction helpers:\n"
            "  --tap x,y            inject one click at panel coordinates (e.g. 281,78 hits\n"
     "  --drag x1,y1,x2,y2   inject a press-move-release drag (volume slider check)\n"
            "                       the audio chip; pair with --shot to verify visually)\n"
-           "  --confirm <text>     show the M5 confirm bar (verify layout/clickability)\n"
+           "  --confirm <text>     show the confirm bar (three buttons: dispatch/chat/cancel)\n"
            "  --picture            show the picture overlay (synthetic 220x220 test image)\n"
 "  --show-hit           draw the pet touch hit-area as a dashed box (screenshot aid)\n"
            "  --demo-swipe         inject a synthetic swipe-up-from-bottom (exercises the\n"
@@ -525,6 +525,18 @@ static void demo_on_dock_item(int index, void *user)
     ui_set_bubble_text(line);
 }
 
+/** --confirm + --tap：点确认条按钮时把语义写进气泡并打日志（验证三按钮布局/可点性）。 */
+static void demo_on_confirm(ui_confirm_action_t action, void *user)
+{
+    (void)user;
+    static const char *const kNames[] = {"dispatch", "chat", "cancel"};
+    const char *name = (action >= UI_CONFIRM_DISPATCH && action <= UI_CONFIRM_CANCEL) ? kNames[action] : "?";
+    dsh_hal_log(DSH_HAL_LOG_INFO, "sim", "confirm action: %s", name);
+    char line[64];
+    snprintf(line, sizeof(line), "Action: %s", name);
+    ui_set_bubble_text(line);
+}
+
 /*────────────────────────────────────────────────────────────────────────────
  * 主循环
  *──────────────────────────────────────────────────────────────────────────*/
@@ -633,12 +645,6 @@ static int run_headless(const sim_options_t *opt)
     /* --show-hit：把宠物可点区画出来（截图/答疑用；必须在渲染前打开）。 */
     if (opt->show_hit) {
         ui_stage_debug_hit(true);
-    }
-
-    /* --confirm：把 M5 确认条直接弹出来（只验证布局/可点性，不涉及网络）。 */
-    if (opt->confirm != NULL) {
-        ui_stage_show_confirm(opt->confirm);
-        ui_set_bubble_text(opt->confirm);
     }
 
     /* 强制一次整屏刷新，确保 framebuffer 完整（模拟真机首帧全刷）。 */
@@ -841,8 +847,8 @@ int main(int argc, char **argv)
         .mood = UI_MOOD_IDLE,
         .ring = 720,
         .bubble = "Hi! I'm your desk pet.",
-        .page_hold_ms = 10000,     /* 与固件默认值一致 */
-        .page_per_char_ms = 500,   /* 与固件默认值一致 */
+        .page_hold_ms = 12000,     /* 与固件默认值一致（M7.16 实测语速） */
+        .page_per_char_ms = 190,   /* 与固件默认值一致（M7.16 实测语速） */
     };
 
     const int parsed = parse_args(argc, argv, &opt);
@@ -884,8 +890,9 @@ int main(int argc, char **argv)
     }
 
     ui_settings_set_action_cb(demo_on_settings_action, NULL);
+    ui_stage_set_confirm_cb(demo_on_confirm, NULL);
 
-    /* 分页停留时长：命令行优先，缺省与固件一致（10 s/页、500 ms/字）。
+    /* 分页停留时长：命令行优先，缺省与固件一致（12 s 上限、190 ms/字 = 实测语速）。
      * 必须在第一次 ui_set_bubble_text() 之前设好 —— page_begin() 里就按它算本页时长。 */
     ui_bubble_set_page_timing(opt.page_hold_ms, opt.page_per_char_ms);
 
@@ -904,6 +911,12 @@ int main(int argc, char **argv)
     }
     if (opt.picture) {
         demo_show_picture();
+    }
+    /* --confirm：把确认条直接弹出来（验证 派活/对话/算了 三按钮布局/可点性）。
+     * 必须在渲染循环**之前**显示，否则 --tap 的点按先于确认条出现、点不到。 */
+    if (opt.confirm != NULL) {
+        ui_stage_show_confirm(opt.confirm);
+        ui_set_bubble_text(opt.confirm);
     }
 
     const int rc = headless ? run_headless(&opt) : run_windowed(&opt);

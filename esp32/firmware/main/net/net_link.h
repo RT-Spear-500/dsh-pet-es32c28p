@@ -223,6 +223,17 @@ bool net_link_take_image(const uint8_t **jpeg, size_t *len, uint32_t *show_ms);
 /** @brief 释放静帧图片邮箱（解码/展示完成后调用；清掉 busy 让下一张能进来）。 */
 void net_link_image_release(void);
 
+/**
+ * @brief 调试注入：模拟一次「ASR 识别成功」事件（串口 `asr` 命令用）。
+ *
+ * 走的是 bridge 下行完全相同的语音事件队列，所以能验证"识别文本 → 确认条
+ * （派活/对话/算了）"整条链路，而不需要真的对着麦克风说话。
+ *
+ * @param text 识别文本（非空）
+ * @return false 参数为空
+ */
+bool net_link_debug_asr_text(const char *text);
+
 #ifdef __cplusplus
 }
 #endif

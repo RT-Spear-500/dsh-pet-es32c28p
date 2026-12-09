@@ -52,15 +52,17 @@
 #define SND_CHIP_X (HAL_DISPLAY_WIDTH - SND_CHIP_W - 8) /* 250 */
 #define SND_CHIP_Y 6
 
-/* 底部确认条（M5 确认闸）：两个大按钮，横跨舞台底部。
+/* 底部确认条（M5 确认闸，M7.16 加「对话」变三个按钮）：横跨舞台底部。
  * 尺寸上刻意做大：这是"可能花错钱/做错事"的最后一道闸，宁可挡住一点画面。
- * （宠物动画的脚底在 y≈143，按钮放在 y=106 起，会盖住脚部 —— 确认是短暂的，
+ * 320 px 宽放三个 82 px 按钮：3×82 + 2×8 = 262，居中 x=29。
+ * （宠物动画的脚底在 y≈143，按钮放在 y=108 起，会盖住脚部 —— 确认是短暂的，
  *   可读性优先。） */
-#define CONFIRM_W 88
+#define CONFIRM_W 82
 #define CONFIRM_H 30
-#define CONFIRM_GAP 10
-#define CONFIRM_X (((HAL_DISPLAY_WIDTH) - (CONFIRM_W * 2 + CONFIRM_GAP)) / 2) /* 67 */
-#define CONFIRM_Y (UI_STAGE_H - CONFIRM_H - 4)                                 /* 108 */
+#define CONFIRM_GAP 8
+#define CONFIRM_COUNT 3
+#define CONFIRM_X (((HAL_DISPLAY_WIDTH) - (CONFIRM_W * CONFIRM_COUNT + CONFIRM_GAP * (CONFIRM_COUNT - 1))) / 2) /* 29 */
+#define CONFIRM_Y (UI_STAGE_H - CONFIRM_H - 4)                                                          /* 108 */
 
 static lv_obj_t *s_stage;
 static lv_obj_t *s_ring;
@@ -72,7 +74,7 @@ static ui_mood_t s_mood_current;     /**< 当前情绪：给板载指示灯等�
 static lv_obj_t *s_mood_dot;
 static lv_obj_t *s_mood_label;
 static lv_obj_t *s_snd_chip;  /**< 右上角声音胶囊（点击静音 / 长按调音量） */
-static lv_obj_t *s_confirm_bar; /**< M5 确认条（派活/算了），默认隐藏 */
+static lv_obj_t *s_confirm_bar; /**< M5 确认条（派活/对话/算了），默认隐藏 */
 static lv_obj_t *s_snd_label; /**< 胶囊里的文字："♪80" / "静音" */
 static bool s_snd_long_fired; /**< 声音胶囊长按已触发：抑制随后的 CLICKED，避免"调音量又静音" */
 
@@ -545,24 +547,24 @@ static lv_obj_t *create_snd_chip(lv_obj_t *parent)
 }
 
 /*────────────────────────────────────────────────────────────────────────────
- * M5 确认闸：底部两个大按钮（派活 / 算了）
+ * M5 确认闸：底部三个大按钮（派活 / 对话 / 算了）
  *──────────────────────────────────────────────────────────────────────────*/
 
-static void (*s_confirm_cb)(bool approve, void *user);
+static void (*s_confirm_cb)(ui_confirm_action_t action, void *user);
 static void *s_confirm_user;
 
 static void confirm_btn_cb(lv_event_t *e)
 {
-    const bool approve = (lv_event_get_user_data(e) != NULL);
+    const ui_confirm_action_t action = (ui_confirm_action_t)(uintptr_t)lv_event_get_user_data(e);
     ui_stage_hide_confirm();
     if (s_confirm_cb != NULL) {
-        s_confirm_cb(approve, s_confirm_user);
+        s_confirm_cb(action, s_confirm_user);
     }
 }
 
 /** 建一个确认按钮（共用样式，只是配色/文案不同）。 */
 static lv_obj_t *create_confirm_btn(lv_obj_t *parent, int32_t x, const char *text, lv_color_t bg, lv_color_t ink,
-                                   bool approve)
+                                   ui_confirm_action_t action)
 {
     lv_obj_t *btn = lv_obj_create(parent);
     lv_obj_remove_style_all(btn);
@@ -576,7 +578,7 @@ static lv_obj_t *create_confirm_btn(lv_obj_t *parent, int32_t x, const char *tex
     lv_obj_set_style_shadow_opa(btn, LV_OPA_30, 0);
     lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(btn, confirm_btn_cb, LV_EVENT_CLICKED, (void *)approve);
+    lv_obj_add_event_cb(btn, confirm_btn_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)action);
 
     lv_obj_t *lab = lv_label_create(btn);
     lv_obj_remove_style_all(lab);
@@ -599,14 +601,18 @@ static void create_confirm_bar(lv_obj_t *parent)
     lv_obj_set_style_pad_all(s_confirm_bar, 0, 0);
     lv_obj_remove_flag(s_confirm_bar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
+    /* 主按钮「派活」填主色；「对话」用同一套面板色 + 主色字（次要动作）；
+     * 「算了」面板色 + 普通字（最弱的出口）。 */
     create_confirm_btn(s_confirm_bar, CONFIRM_X, "派活", lv_color_hex(UI_COLOR_ACCENT), lv_color_hex(UI_COLOR_BG),
-                       true);
-    create_confirm_btn(s_confirm_bar, CONFIRM_X + CONFIRM_W + CONFIRM_GAP, "算了", lv_color_hex(UI_COLOR_PANEL_HI),
-                       lv_color_hex(UI_COLOR_INK), false);
+                       UI_CONFIRM_DISPATCH);
+    create_confirm_btn(s_confirm_bar, CONFIRM_X + CONFIRM_W + CONFIRM_GAP, "对话", lv_color_hex(UI_COLOR_PANEL_HI),
+                       lv_color_hex(UI_COLOR_ACCENT), UI_CONFIRM_CHAT);
+    create_confirm_btn(s_confirm_bar, CONFIRM_X + (CONFIRM_W + CONFIRM_GAP) * 2, "算了", lv_color_hex(UI_COLOR_PANEL_HI),
+                       lv_color_hex(UI_COLOR_INK), UI_CONFIRM_CANCEL);
     lv_obj_add_flag(s_confirm_bar, LV_OBJ_FLAG_HIDDEN);
 }
 
-void ui_stage_set_confirm_cb(void (*cb)(bool approve, void *user), void *user)
+void ui_stage_set_confirm_cb(void (*cb)(ui_confirm_action_t action, void *user), void *user)
 {
     s_confirm_cb = cb;
     s_confirm_user = user;

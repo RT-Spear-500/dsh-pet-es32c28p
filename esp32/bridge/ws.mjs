@@ -310,8 +310,8 @@ export function createBridgeWsServer(opts) {
       // 设备端 UI 节奏：字段名是**固件契约**（固件同事正在解析这两个字段，改名先对齐）。
       // 值已在 config.mjs 里钳制：pageHoldMs [1500,60000]、pageHoldPerCharMs [0,2000]。
       ui: {
-        pageHoldMs: ui.pageHoldMs ?? 10_000,
-        pageHoldPerCharMs: ui.pageHoldPerCharMs ?? 500,
+        pageHoldMs: ui.pageHoldMs ?? 12_000,
+        pageHoldPerCharMs: ui.pageHoldPerCharMs ?? 190,
       },
       state: projection.state,
     });

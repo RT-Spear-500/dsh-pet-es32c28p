@@ -110,7 +110,8 @@ PNG 由内置的最小编码器写出（zlib stored 块，不压缩，无第三�
 | 文件 | 内容 |
 | --- | --- |
 | [`docs/idle.png`](docs/idle.png) | 默认 IDLE：气泡 + 状态环 72% + 宠物占位 + 底部栏 |
-| [`docs/dock.png`](docs/dock.png) | 互动菜单展开：**14 项**中文（睡觉/醒来/吃饭/玩耍/工作/余额/回应/节日/特效/日常/对话/碎碎念/图片/设置）、**5×3** 网格、标题行、遮罩 |
+| [`docs/dock.png`](docs/dock.png) | 互动菜单展开：**13 项**中文（睡觉/醒来/吃饭/玩耍/工作/余额/回应/节日/特效/日常/碎碎念/图片/设置）、**5×3** 网格、标题行、遮罩 |
+| [`docs/confirm.png`](docs/confirm.png) | 语音确认条（M7.16 三个按钮：**派活 / 对话 / 算了**），与真机共用 `ui_stage.c` |
 | [`docs/picture.png`](docs/picture.png) | 图片浮层（M7.15）：全屏 scrim + 居中 220×220 图片 + 底部「点一下继续」；与真机共用同一份 `ui_stage.c` |
 
 ![dock](docs/dock.png)
@@ -129,7 +130,7 @@ esp32/
     ui/ui_bubble.{h,c}       ← 顶部气泡：头像点、尾巴、UTF-8 安全打字机
     ui/ui_stage.{h,c}        ← 中部舞台：圆形状态环 + 宠物占位 + 情绪标签
     ui/ui_bar.{h,c}          ← 底栏：PTT（麦克风图形）+ 时钟 + MENU
-    ui/ui_dock.{h,c}         ← 14 项 Dock（5×3）：滑入动画、scrim、点击回调
+    ui/ui_dock.{h,c}         ← 13 项 Dock（5×3）：滑入动画、scrim、点击回调
   pc-sim/                    ← 只在 PC 上编译
     CMakeLists.txt           ← 手工编 LVGL 静态库 + 共享 UI + 本机 HAL
     build.ps1                ← 一键 configure/build（探测 MSYS2/CMake/SDL2）

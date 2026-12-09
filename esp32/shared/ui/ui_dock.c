@@ -1,10 +1,13 @@
 /**
  * @file ui_dock.c
- * @brief 互动菜单（Dock）：底部滑入的浮层 + 5x3 网格 14 项 + 模态遮罩。
+ * @brief 互动菜单（Dock）：底部滑入的浮层 + 5x3 网格 13 项 + 模态遮罩。
  *
- * 这是**与宠物互动的入口**：MENU 按钮 / 底部上滑打开，14 项都是「让它做点什么」
+ * 这是**与宠物互动的入口**：MENU 按钮 / 底部上滑打开，13 项都是「让它做点什么」
  * （睡觉 / 醒来 / 吃饭 / 玩耍 / 工作 / 余额 / 回应 / 节日 / 特效 / 日常
- *  / 对话 / 碎碎念 / 图片 + 设置）。
+ *  / 碎碎念 / 图片 + 设置）。
+ *
+ * 「对话（不干活）」不在这里（M7.16 起）：它属于"识别结果出来之后"的选择，
+ * 放进语音确认条（派活 / 对话 / 算了），少一步"先切模式再说话"。
  *
  * 为什么不做成一整页动作列表：真机只有 320x240，115 个动作名里有 12 个用了
  * GB2312 一级字库之外的字（会渲染成方框），而且列表滚起来也认不全；
@@ -39,8 +42,9 @@ typedef struct dock_item_def {
 /* 顺序 = 固件 pet_menu_item_t 的契约（main.c 的 on_dock_item 按 index 分发）：
  *   0 睡觉  1 醒来  2 吃饭  3 玩耍  4 工作
  *   5 余额  6 回应  7 节日  8 特效  9 日常
- *  10 对话（不派活）11 碎碎念  12 图片  13 设置
- * 前 12 项都是「让它做点什么」，最后一项保留系统入口。 */
+ *  10 碎碎念  11 图片  12 设置
+ * 前 11 项都是「让它做点什么」，最后一项保留系统入口。
+ * （「对话」不在菜单里：它在语音确认条上，见 ui_stage.h。） */
 static const dock_item_def_t ITEMS[UI_DOCK_ITEM_COUNT] = {
     { LV_SYMBOL_POWER,      "睡觉" },
     { LV_SYMBOL_EYE_OPEN,   "醒来" },
@@ -52,7 +56,6 @@ static const dock_item_def_t ITEMS[UI_DOCK_ITEM_COUNT] = {
     { LV_SYMBOL_HOME,       "节日" },
     { LV_SYMBOL_VIDEO,      "特效" },
     { LV_SYMBOL_DIRECTORY,  "日常" },
-    { LV_SYMBOL_EDIT,       "对话" },
     { LV_SYMBOL_AUDIO,      "碎碎念" },
     { LV_SYMBOL_IMAGE,      "图片" },
     { LV_SYMBOL_SETTINGS,   "设置" },

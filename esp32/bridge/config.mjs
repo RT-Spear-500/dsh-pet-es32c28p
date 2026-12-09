@@ -67,9 +67,11 @@ export function buildTemplate() {
     port: 8790,
     maxfps: 15,
     // 设备端 UI 节奏（welcome.ui 下发给固件，字段名是固件契约，改名前先对齐固件同事）
+    // 默认值按实测语速定（M7.16）：edge/zh-CN-XiaoyiNeural 长回复实测 ~181 ms/字（5.5 字/秒），
+    // 去掉 TTS 尾部固定 ~0.86 s 静音后取 190 ms/字；12 s 上限让 2 行×14px 一页（最多 ~40 字）不被截断。
     ui: {
-      pageHoldMs: 10000,
-      pageHoldPerCharMs: 500,
+      pageHoldMs: 12000,
+      pageHoldPerCharMs: 190,
     },
     ffmpeg: DEFAULT_FFMPEG,
     petId: '',
@@ -307,9 +309,9 @@ export function normalizeConfig(raw, meta = {}) {
   const uiRaw = raw.ui && typeof raw.ui === 'object' ? raw.ui : {};
   const ui = Object.freeze({
     /** 一屏文字的保底停留时间（毫秒）。 */
-    pageHoldMs: intIn(uiRaw.pageHoldMs, 10_000, 1_500, 60_000),
-    /** 每多一个字符追加的停留时间（毫秒/字）。 */
-    pageHoldPerCharMs: intIn(uiRaw.pageHoldPerCharMs, 500, 0, 2_000),
+    pageHoldMs: intIn(uiRaw.pageHoldMs, 12_000, 1_500, 60_000),
+    /** 每多一个字符追加的停留时间（毫秒/字，按实测语速 190 ≈ 5.3 字/秒）。 */
+    pageHoldPerCharMs: intIn(uiRaw.pageHoldPerCharMs, 190, 0, 2_000),
   });
 
   const petId = str(raw.petId, '').trim();

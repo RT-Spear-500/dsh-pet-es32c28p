@@ -38,6 +38,7 @@
 #include "power/power_mgr.h"
 #include "assets/local_play.h"
 #include "pet_menu.h"
+#include "app_debug.h"
 #include "assets/demo_picture.h"
 #include "frame/frame_decode.h"
 #include "net/net_link.h"
@@ -122,8 +123,6 @@ static volatile int s_rec_level;   /**< 0..1000 峰值，给状态环 */
 static volatile uint32_t s_rec_ms;
 static TaskHandle_t s_voice_task;
 static char s_pending_asr[112]; /**< 已识别、等待确认的文本 */
-/** 「对话（不干活）」：一次性模式开关 —— 下一次识别只走 /chat，不弹派活确认条。 */
-static bool s_chat_once;
 
 /*────────────────────────────────────────────────────────────────────────────
  * 气泡归属与自动收起
@@ -475,8 +474,7 @@ static void on_ptt_press(void *user) {
     s_rec_level = 0;
     s_rec_ms = 0;
     s_rec_active = true;
-    /* 聊天模式要给用户一个"这次不会被派活"的即时确认 */
-    bubble_show(s_chat_once ? "这次只聊天，我在听…" : "我在听…松开结束", BUBBLE_SRC_LOCAL);
+    bubble_show("我在听…松开结束", BUBBLE_SRC_LOCAL);
     ui_set_mood(UI_MOOD_THINKING);
     ui_set_status_ring(0);
     xTaskNotifyGive(s_voice_task);
@@ -641,15 +639,6 @@ static void on_dock_item(int index, void *user) {
         menu_wake();
         return;
     }
-    if (item == PET_MENU_CHAT) {
-        /* 「对话（不干活）」：只是一次性模式开关，真正发送在 ASR 结果回来后（handle_voice_event）。
-         * 不弹确认条 —— 确认闸是给"派活"用的，聊天词错一个字没有代价。 */
-        s_chat_once = true;
-        ui_set_mood(UI_MOOD_THINKING);
-        bubble_show("这次只聊天：按住说话", BUBBLE_SRC_LOCAL);
-        ESP_LOGI(TAG, "[menu] 对话（不干活）：下一次识别只走 chat，不弹派活确认");
-        return;
-    }
     if (item == PET_MENU_WHISPER) {
         if (menu_blocked("碎碎念")) {
             return;
@@ -695,8 +684,9 @@ static void on_dock_item(int index, void *user) {
  *   1) 按住「HOLD」→ voice_task 从 ES8311 ADC 读 16 kHz PCM，随手丢进
  *      net_link 的上行环（net_task 分片发给 bridge）；
  *   2) 松开 → asr_commit → bridge 调 ASR，回 `asr_text`；
- *   3) 文字上屏 + 底部「派活 / 算了」两个大按钮 —— **识别结果必须经人确认**
- *      才发给 DSH（错一个字的代价可能很大）。
+ *   3) 文字上屏 + 底部「派活 / 对话 / 算了」三个大按钮 —— **识别结果必须经人
+ *      确认**才发给 DSH（错一个字的代价可能很大）；「对话」只走 /chat，不派活
+ *      （M7.16 从 Dock 菜单移到这里：识别完再决定"这句是活儿还是一句话"）。
  *──────────────────────────────────────────────────────────────────────────*/
 
 /** 录音任务：等通知 → 开 RX → 读 20 ms 一块 → 松手收尾 → asr_commit。 */
@@ -759,33 +749,16 @@ static void voice_task(void *arg) {
 static void handle_voice_event(const net_voice_event_t *ev) {
     power_mgr_note_activity(); /* 语音事件=用户在操作，屏幕不该正巧变暗 */
     if (ev->type == NET_VOICE_ASR_TEXT) {
-        if (s_chat_once) {
-            /* 「对话」模式：识别到就直接发给 DSH /chat，**不**弹派活确认条。 */
-            s_chat_once = false;
-            s_pending_asr[0] = '\0';
-            ui_stage_hide_confirm();
-            ui_set_status_ring(720);
-            if (net_link_send_chat(ev->text)) {
-                bubble_show("发去聊天了…", BUBBLE_SRC_LOCAL);
-                ui_set_mood(UI_MOOD_THINKING);
-                ESP_LOGI(TAG, "[chat] 只聊天（不派活）：%s", ev->text);
-            } else {
-                ui_set_mood(UI_MOOD_IDLE);
-                bubble_show("网络断开，聊天发不出去", BUBBLE_SRC_LOCAL);
-                ESP_LOGW(TAG, "[chat] 发送失败：未连接 %s", ev->text);
-            }
-            return;
-        }
         strncpy(s_pending_asr, ev->text, sizeof(s_pending_asr) - 1);
         s_pending_asr[sizeof(s_pending_asr) - 1] = '\0';
         /* 直接把识别文本原样上屏：**不要加「」括号** —— 字库只覆盖 GB2312
          * 一级汉字 + ASCII + 常用全角标点，而「」不在里面，会渲染成方框。
-         * 确认与否交给底部两个按钮表达，气泡不需要再加装饰。 */
+         * 确认与否交给底部三个按钮表达，气泡不需要再加装饰。 */
         bubble_show(s_pending_asr, BUBBLE_SRC_LOCAL);
         ui_set_mood(UI_MOOD_THINKING);
         ui_set_status_ring(0);
         ui_stage_show_confirm(s_pending_asr);
-        ESP_LOGI(TAG, "[voice] 识别结果：%s（等待确认）", s_pending_asr);
+        ESP_LOGI(TAG, "[voice] 识别结果：%s（等待确认：派活/对话/算了）", s_pending_asr);
     } else if (ev->type == NET_VOICE_ASR_FAIL) {
         /* 事件文本上限已提到 416 B（见 net_voice_event_t.text）：这里显式限长，
          * 失败原因本身很短，超过 96 B 一定是脏数据，不必整段塞进气泡。 */
@@ -825,10 +798,10 @@ static void handle_voice_event(const net_voice_event_t *ev) {
     }
 }
 
-/** 确认闸回调（LVGL 上下文）：approve=true 才真正发给 DSH。 */
-static void on_confirm(bool approve, void *user) {
+/** 确认闸回调（LVGL 上下文）：派活 / 对话 / 算了。 */
+static void on_confirm(ui_confirm_action_t action, void *user) {
     (void)user;
-    if (approve) {
+    if (action == UI_CONFIRM_DISPATCH) {
         if (net_link_send_dispatch(s_pending_asr, true)) {
             char line[128];
             snprintf(line, sizeof(line), "已派活：%s", s_pending_asr);
@@ -837,12 +810,45 @@ static void on_confirm(bool approve, void *user) {
             ESP_LOGI(TAG, "[voice] 用户确认，已派活：%s", s_pending_asr);
         } else {
             bubble_show("派活失败：网络断开", BUBBLE_SRC_LOCAL);
+            ESP_LOGW(TAG, "[voice] 派活失败：未连接");
         }
+    } else if (action == UI_CONFIRM_CHAT) {
+        /* 只聊天不派活：把识别文本原样发给 DSH /chat（M7.16 从 Dock 菜单移到确认条）。
+         * 聊天词错一个字没有代价，所以不需要先行开关，结果出来再选即可。 */
+        ui_set_status_ring(720);
+        if (net_link_send_chat(s_pending_asr)) {
+            bubble_show("发去聊天了…", BUBBLE_SRC_LOCAL);
+            ui_set_mood(UI_MOOD_THINKING);
+            ESP_LOGI(TAG, "[chat] 确认条「对话」：只聊天不派活：%s", s_pending_asr);
+        } else {
+            ui_set_mood(UI_MOOD_IDLE);
+            bubble_show("网络断开，聊天发不出去", BUBBLE_SRC_LOCAL);
+            ESP_LOGW(TAG, "[chat] 发送失败：未连接 %s", s_pending_asr);
+        }
+        s_pending_asr[0] = '\0';
     } else {
         bubble_show("好，那就不派了", BUBBLE_SRC_LOCAL);
         ui_set_mood(UI_MOOD_IDLE);
-        ESP_LOGI(TAG, "[voice] 用户取消派活");
+        ESP_LOGI(TAG, "[voice] 用户取消（算了）：%s", s_pending_asr);
+        s_pending_asr[0] = '\0';
     }
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 串口调试注入（app_debug.h）：转发到真实链路的入口，不另写分支。
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/** 0 = 没有待处理；1..3 = action+1（LVGL 任务下一拍消费）。 */
+static volatile int s_debug_confirm;
+
+bool app_debug_inject_asr(const char *text) { return net_link_debug_asr_text(text); }
+
+void app_debug_inject_confirm(int action)
+{
+    if (action < 0 || action > 2) {
+        return;
+    }
+    s_debug_confirm = action + 1;
 }
 
 /* 从本地资源包里挑一个"点击回应"动画（名字前缀匹配），随机化避免每次一样。
@@ -1467,6 +1473,18 @@ static void lvgl_task(void *arg) {
             net_voice_event_t ev;
             while (net_link_take_voice_event(&ev)) {
                 handle_voice_event(&ev);
+            }
+        }
+
+        /* 调试注入的确认条点击（串口 confirm 命令）：刻意放在语音事件之后，
+         * 保证同一拍里先消费刚注入的 ASR 文本，再执行按钮动作。 */
+        const int debug_act = s_debug_confirm;
+        if (debug_act != 0) {
+            s_debug_confirm = 0;
+            if (s_pending_asr[0] != '\0' || debug_act == UI_CONFIRM_CANCEL + 1) {
+                on_confirm((ui_confirm_action_t)(debug_act - 1), NULL);
+            } else {
+                ESP_LOGW(TAG, "[debug] 没有待确认文本，忽略 confirm 注入");
             }
         }
 

@@ -30,8 +30,12 @@ extern "C" {
 /**
  * 互动菜单条目。
  *
- * **顺序是 UI 契约**：与 `shared/ui/ui_dock.c` 的 14 个条目一一对应（main.c 的
+ * **顺序是 UI 契约**：与 `shared/ui/ui_dock.c` 的 13 个条目一一对应（main.c 的
  * `on_dock_item(index)` 直接拿 index 当枚举用），改这里必须同步改 Dock 标签。
+ *
+ * 注意：「对话（不干活）」不在菜单里（M7.16 起）：它属于"识别结果出来之后"的
+ * 选择，放在确认条（派活 / 对话 / 算了）里，见 `ui_stage.h` 的
+ * `ui_confirm_action_t`。
  */
 typedef enum pet_menu_item {
     PET_MENU_SLEEP = 0, /**< 睡觉：睡觉-开始 → 睡觉-循环（链式），点宠物醒来 */
@@ -44,7 +48,6 @@ typedef enum pet_menu_item {
     PET_MENU_FESTIVAL,  /**< 节日：随机 时节/节日类 */
     PET_MENU_EFFECT,    /**< 特效：随机 变身/特效类 */
     PET_MENU_DAILY,     /**< 日常：随机 生活琐事类 */
-    PET_MENU_CHAT,      /**< 对话（不干活）：下一次按住说话发给 DSH /chat，只聊天不派活 */
     PET_MENU_WHISPER,   /**< 碎碎念：让电脑端 POST /whisper（台词 + 配图） */
     PET_MENU_IMAGE,     /**< 图片：先展示内置演示图，同时向 bridge 要一张桌面配图 */
     PET_MENU_SETTINGS,  /**< 设置页（不是动画，由 main 处理） */
