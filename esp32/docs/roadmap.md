@@ -23,6 +23,7 @@
 | M6.7 动作优先级 + 同步收口 | bridge 给 anim 打 `priority`（点击回应=ambient 可排队，工作/睡觉=state 立即切）；设备把 PC 连发的点击回应排队、当前动作播完再补最新一条；说话表情 override 接管 + 2600 ms 宽限；`state.pet.sayCounter` 去重（第 14 批补丁二，见 bring-up §14.8） |
 | M7.8 待机小动作 | 空闲时随机播资源包彩蛋动画（候选 92 个；热点包退化为点击回应），播完回落待机；设置页可开关；暗屏/息屏不播（第 18 批，见 bring-up §18） |
 | M7.9 运行时配网 | WiFi/bridge/token 搬进 NVS `pet_net`；无配置首启进 SoftAP（`DSH-PET-XXXX`）网页配置，保存重启；设置页「WiFi 配网」可重配；`wifi_credentials.h` 降为出厂默认兜底（第 19 批，见 bring-up §19） |
+| M7.10 配网重构 | USB 串口自动配网（`serial_config.c` 常驻监听 USB Serial/JTAG + UART0，`scripts/provision.ps1` 自动取 bridge IP/token）+ TF 卡 `wifi.conf`；网页配网降为编译开关 `-DDSH_WEB_PROVISION=ON`，**默认关省 24.7 KB**（第 20 批，见 bring-up §20） |
 
 ---
 
@@ -113,8 +114,10 @@ bridge 已经有 `/voice/speak` + `ffmpeg` 重采样 + `kind=0x02` PCM 分片 + 
   设备侧加"环空等 120 ms"和 DMA `auto_clear`，修掉断断续续/电音（见 bring-up §17）；
 - 第 18 批：新增「待机小动作」开关（NVS `idlean`）——空闲时随机播 TF 卡彩蛋动画，
   播完自动回落待机；暗屏/息屏不播（见 bring-up §18）；
-- 第 19 批：新增「WiFi 配网」行（显示当前 SSID，点「配网」重启进 SoftAP 网页；
+- 第 19 批：新增「WiFi 配网」行（显示当前 SSID，点「配网」重启进配网模式；
   首次启动无配置也会自动进）。WiFi/bridge/token 全部搬到 NVS，见 bring-up §19；
+- 第 20 批：配网默认走 USB 串口 / TF 卡（网页配网改为编译开关，默认关）；
+  「WiFi 配网」入口与气泡提示同步改成
   模拟器新增 `--drag` 拖动注入；截图 `docs/settings.png`，复跑命令见 bring-up §15.7 / §16.6。
 
 ### 7. 电池（✅ 代码完成：第 14 批；第 15 批补标定/安全关机；待装电池实测）
@@ -150,7 +153,7 @@ bridge 已经有 `/voice/speak` + `ffmpeg` 重采样 + `kind=0x02` PCM 分片 + 
 | 项 | 现状 | 还差什么 |
 |---|---|---|
 | OTA 升级 | 只能 USB 烧录 | 双 app 分区 OTA + bridge/网页触发 + 失败回滚 |
-| 运行时配网 | ✅ **已完成**（第 19 批）：SoftAP 网页 + 设置页入口，配置存 NVS `pet_net`；`wifi_credentials.h` 仅作出厂默认 | —（换 WiFi/PC 不再重烧固件） |
+| 运行时配网 | ✅ **已完成**（第 19/20 批）：配置存 NVS `pet_net`；日常用 **USB 串口**（`provision.ps1` 一条命令）或 **TF 卡 `wifi.conf`**，网页配网作为编译开关兜底；`wifi_credentials.h` 仅作出厂默认 | —（换 WiFi/PC 不再重烧固件） |
 | 电池 | 代码完成、板上没电池 | 装电池 → 分压比标定 → 低电关机实测 |
 | AEC + 流式 ASR | 整段上传、播报时不录音 | 回声消除后做免提对话、边说边听、播报可打断 |
 | 唤醒词 | 按住说话 | ESP-SR WakeNet（RAM ~100 KB、误唤醒实测） |
@@ -162,12 +165,13 @@ bridge 已经有 `/voice/speak` + `ffmpeg` 重采样 + `kind=0x02` PCM 分片 + 
 
 ## P1.6 · Flash 空间优化（备选，暂不排期）
 
-现状：app 分区 3 MB，固件 2.52 MB（剩 ~620 KB）。最大的可搬对象是**字体**：
+现状：app 分区 3 MB，固件 **2.50 MB**（web-OFF，剩 ~645 KB）。最大的可搬对象是**字体**：
 
 | 项 | 体积 | 方案 |
 |---|---|---|
 | 中文字库（16px + 14px，GB2312 一级 3755 字） | 编译后约 **800 KB**（`glyph_bitmap` 451K + 348K） | 把字体数据搬进 assets 分区（12 MB，热点包占 10.8 MB，剩 ~1.2 MB），启动时 `esp_partition_mmap` 映射后让 `lv_font_t` 指过去 → app 直接省 ~800 KB，且不依赖 TF 卡 |
 | 字库降精度 | 4bpp → 2bpp 约省 **400 KB** | `tools/fontgen` 重新生成，观感略糙（320×240 上需实机确认） |
+| 配网网页默认关（第 20 批） | ✅ 已完成：省 **24.7 KB**（`0x268550` → `0x2631b0`） | 串口/TF 卡替代 SoftAP 网页；要网页时 `-DDSH_WEB_PROVISION=ON` |
 | 去掉 14px 字体 | 约 350 KB | 两行气泡统一用 16px，需调排版 |
 | 日志字符串 | 未知（估几十 KB） | release 构建把 `CONFIG_LOG_MAXIMUM_LEVEL` 提到 WARN，调试版保留 INFO |
 | TLS/WPA3 裁剪 | ~150 KB | 只走 ws://（无 TLS）时可行，但 WPA3/SAE 兼容性变差，不建议 |

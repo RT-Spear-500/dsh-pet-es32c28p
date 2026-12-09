@@ -1,0 +1,290 @@
+/**
+ * @file serial_config.c
+ * @brief USB 串口配网（实现说明见 serial_config.h）。
+ *
+ * 同时监听两条"串口"通道，插哪个 USB 口都能用：
+ *   1. **USB Serial/JTAG**（ESP32-S3 原生 USB，Windows 显示为 USB 串行设备）——
+ *      现在开发板插的就是这个口（COM3）；
+ *   2. **UART0**（板载 USB-UART 桥，GPIO43/44）——老式接法/CH340 口。
+ * 两条通道收到的数据走同一行缓冲/协议，回复同时写到两条通道。
+ */
+
+#include "net/serial_config.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "cJSON.h"
+#include "driver/uart.h"
+#include "driver/usb_serial_jtag.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "soc/uart_pins.h"
+#include "settings/net_config.h"
+
+static const char *TAG = "serialcfg";
+
+#define SER_CFG_UART UART_NUM_0
+#define SER_CFG_BAUD 115200
+#define SER_CFG_RX_BUF 2048
+#define SER_CFG_TX_BUF 1024
+#define SER_CFG_USJ_RX_BUF 1024
+#define SER_CFG_USJ_TX_BUF 1024
+#define SER_CFG_LINE_MAX 512
+#define SER_CFG_TASK_STACK 4096
+#define SER_CFG_TASK_PRIO 3
+#define SER_CFG_TASK_CORE 0
+
+static char s_line[SER_CFG_LINE_MAX];
+static size_t s_line_len;
+static bool s_started;
+
+/** 有界字符串拷贝（避免 -Werror=stringop-truncation）。 */
+static void copy_field(char *dst, size_t dstsz, const char *src)
+{
+    if (dstsz == 0 || src == NULL) {
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= dstsz) {
+        n = dstsz - 1;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+/** 回复一行到两条串口通道（PC 端按 `PROV:` 前缀解析；不走 ESP_LOG 免时间戳干扰）。 */
+static void reply(const char *line)
+{
+    const size_t n = strlen(line);
+    (void)usb_serial_jtag_write_bytes(line, n, pdMS_TO_TICKS(50));
+    (void)usb_serial_jtag_write_bytes("\r\n", 2, pdMS_TO_TICKS(50));
+    (void)uart_write_bytes(SER_CFG_UART, line, n);
+    (void)uart_write_bytes(SER_CFG_UART, "\r\n", 2);
+}
+
+static bool json_str(const cJSON *obj, const char *key, char *dst, size_t dstsz)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!cJSON_IsString(item) || item->valuestring == NULL) {
+        return false;
+    }
+    copy_field(dst, dstsz, item->valuestring);
+    return true;
+}
+
+static void reply_status(void)
+{
+    const net_config_t *cfg = net_config_get();
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "PROV:STATUS {\"ssid\":\"%s\",\"host\":\"%s\",\"port\":%u,"
+             "\"tokenLen\":%u,\"passSet\":%s,\"fromNvs\":%s}",
+             cfg->ssid[0] != '\0' ? cfg->ssid : "", cfg->host[0] != '\0' ? cfg->host : "",
+             (unsigned)cfg->port, (unsigned)strlen(cfg->token),
+             cfg->pass[0] != '\0' ? "true" : "false", net_config_from_nvs() ? "true" : "false");
+    reply(buf);
+}
+
+/** 处理一行 JSON。返回 true 表示配置已保存、即将重启。 */
+static bool handle_line(char *line)
+{
+    cJSON *root = cJSON_Parse(line);
+    if (root == NULL || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        reply("PROV:ERR bad_json");
+        return false;
+    }
+
+    const cJSON *cmd = cJSON_GetObjectItemCaseSensitive(root, "cmd");
+    if (cJSON_IsString(cmd) && cmd->valuestring != NULL) {
+        if (strcmp(cmd->valuestring, "status") == 0) {
+            cJSON_Delete(root);
+            reply_status();
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "ping") == 0) {
+            cJSON_Delete(root);
+            reply("PROV:PONG");
+            return false;
+        }
+    }
+
+    /* 以当前配置为底：只覆盖 JSON 里出现的字段（密码/token 留空 = 不修改）。 */
+    net_config_t cfg = *net_config_get();
+    bool touched = false;
+
+    char ssid[NET_CFG_SSID_MAX];
+    if (json_str(root, "ssid", ssid, sizeof(ssid)) && ssid[0] != '\0') {
+        copy_field(cfg.ssid, sizeof(cfg.ssid), ssid);
+        touched = true;
+    }
+    char pass[NET_CFG_PASS_MAX];
+    if (json_str(root, "pass", pass, sizeof(pass)) && pass[0] != '\0') {
+        copy_field(cfg.pass, sizeof(cfg.pass), pass);
+        touched = true;
+    }
+    char host[NET_CFG_HOST_MAX];
+    if (json_str(root, "host", host, sizeof(host)) && host[0] != '\0') {
+        copy_field(cfg.host, sizeof(cfg.host), host);
+        touched = true;
+    }
+    const cJSON *port = cJSON_GetObjectItemCaseSensitive(root, "port");
+    if (cJSON_IsNumber(port) && port->valueint > 0 && port->valueint <= 65535) {
+        cfg.port = (uint16_t)port->valueint;
+        touched = true;
+    }
+    char token[NET_CFG_TOKEN_MAX];
+    if (json_str(root, "token", token, sizeof(token)) && token[0] != '\0') {
+        copy_field(cfg.token, sizeof(cfg.token), token);
+        touched = true;
+    }
+    cJSON_Delete(root);
+
+    if (!touched) {
+        reply("PROV:ERR no_fields");
+        return false;
+    }
+    if (cfg.ssid[0] == '\0' || cfg.host[0] == '\0' || cfg.port == 0) {
+        reply("PROV:ERR invalid");
+        return false;
+    }
+    if (net_config_save(&cfg) != ESP_OK) {
+        reply("PROV:ERR nvs");
+        return false;
+    }
+    reply("PROV:OK");
+    ESP_LOGI(TAG, "串口配置已保存：SSID \"%s\" → bridge %s:%u（密码 %u 字节，token %u 字节）",
+             cfg.ssid, cfg.host, (unsigned)cfg.port, (unsigned)strlen(cfg.pass),
+             (unsigned)strlen(cfg.token));
+    return true;
+}
+
+/** 往行缓冲喂字节；遇到换行就把 JSON 行交给 handle_line。 */
+static bool feed_bytes(const char *buf, int n)
+{
+    for (int i = 0; i < n; i++) {
+        const char c = buf[i];
+        if (c == '\r') {
+            continue;
+        }
+        if (c != '\n') {
+            if (s_line_len + 1 < sizeof(s_line)) {
+                s_line[s_line_len++] = c;
+            } else {
+                s_line_len = 0; /* 超长行直接丢，等下一行 */
+                ESP_LOGW(TAG, "串口输入行超长，已丢弃");
+            }
+            continue;
+        }
+        s_line[s_line_len] = '\0';
+        s_line_len = 0;
+        /* 只认 JSON 行：控制台里人敲的字、串口噪声都不理。 */
+        size_t i0 = 0;
+        while (s_line[i0] == ' ' || s_line[i0] == '\t') {
+            i0++;
+        }
+        if (s_line[i0] != '{') {
+            continue;
+        }
+        ESP_LOGI(TAG, "收到串口配置行（%u 字节）", (unsigned)strlen(s_line + i0));
+        if (handle_line(s_line + i0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void serial_task(void *arg)
+{
+    (void)arg;
+    char chunk[128];
+    for (;;) {
+        bool saved = false;
+        const int n_usj = usb_serial_jtag_read_bytes(chunk, sizeof(chunk), pdMS_TO_TICKS(30));
+        if (n_usj > 0) {
+            saved = feed_bytes(chunk, n_usj);
+        }
+        if (!saved) {
+            const int n_uart = uart_read_bytes(SER_CFG_UART, chunk, sizeof(chunk), pdMS_TO_TICKS(30));
+            if (n_uart > 0) {
+                saved = feed_bytes(chunk, n_uart);
+            }
+        }
+        if (saved) {
+            vTaskDelay(pdMS_TO_TICKS(300));
+            esp_restart();
+        }
+    }
+}
+
+/** USB Serial/JTAG 驱动（原生 USB 口，COM3 这种）。 */
+static esp_err_t usj_driver_start(void)
+{
+    if (usb_serial_jtag_is_driver_installed()) {
+        return ESP_OK;
+    }
+    usb_serial_jtag_driver_config_t cfg = {
+        .tx_buffer_size = SER_CFG_USJ_TX_BUF,
+        .rx_buffer_size = SER_CFG_USJ_RX_BUF,
+    };
+    return usb_serial_jtag_driver_install(&cfg);
+}
+
+/** UART0 驱动（板载 USB-UART 桥口）。 */
+static esp_err_t uart_driver_start(void)
+{
+    if (uart_is_driver_installed(SER_CFG_UART)) {
+        return ESP_OK;
+    }
+    /* UART0 同时是控制台：参数与控制台一致（115200 8N1），只补驱动/环形缓冲。 */
+    const uart_config_t cfg = {
+        .baud_rate = SER_CFG_BAUD,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    esp_err_t err = uart_param_config(SER_CFG_UART, &cfg);
+    if (err == ESP_OK) {
+        err = uart_set_pin(SER_CFG_UART, U0TXD_GPIO_NUM, U0RXD_GPIO_NUM, UART_PIN_NO_CHANGE,
+                           UART_PIN_NO_CHANGE);
+    }
+    if (err == ESP_OK) {
+        err = uart_driver_install(SER_CFG_UART, SER_CFG_RX_BUF, SER_CFG_TX_BUF, 0, NULL, 0);
+    }
+    return err;
+}
+
+void serial_config_start(void)
+{
+    if (s_started) {
+        return;
+    }
+    s_started = true;
+
+    const esp_err_t usj_err = usj_driver_start();
+    if (usj_err != ESP_OK) {
+        ESP_LOGW(TAG, "USB Serial/JTAG 驱动未装：%s（原生 USB 口配网不可用）", esp_err_to_name(usj_err));
+    }
+    const esp_err_t uart_err = uart_driver_start();
+    if (uart_err != ESP_OK) {
+        ESP_LOGW(TAG, "UART0 驱动未装：%s（USB-UART 桥口配网不可用）", esp_err_to_name(uart_err));
+    }
+    if (usj_err != ESP_OK && uart_err != ESP_OK) {
+        ESP_LOGE(TAG, "两条串口通道都不可用，串口配网关闭");
+        return;
+    }
+
+    if (xTaskCreatePinnedToCore(serial_task, "serialcfg", SER_CFG_TASK_STACK, NULL,
+                                SER_CFG_TASK_PRIO, NULL, SER_CFG_TASK_CORE) != pdPASS) {
+        ESP_LOGE(TAG, "串口配网任务创建失败");
+        return;
+    }
+    ESP_LOGI(TAG, "串口配网已就绪（USB Serial/JTAG + UART0 @ %d baud）："
+                  "电脑运行 esp32/scripts/provision.ps1 可随时下发配置",
+             SER_CFG_BAUD);
+}

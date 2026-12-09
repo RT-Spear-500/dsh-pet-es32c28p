@@ -1,14 +1,17 @@
 /**
  * @file provisioning.h
- * @brief 运行时配网：SoftAP + 网页配置（首次启动 / 设置页「WiFi 配网」）。
+ * @brief 运行时配网主流程（首次启动 / 设置页「WiFi 配网」）。
  *
- * 流程：设备起一个开放配置页（AP 名 `DSH-PET-XXXX`，WPA2 密码 `dshpetXXXX`），
- * 用户用手机/电脑连上后打开 http://192.168.4.1 填 WiFi + bridge 地址/token；
- * 保存后写 NVS（见 settings/net_config.h）并重启进正常模式。
+ * 配网有两条默认通道（第 20 批起默认不再开热点）：
+ *   1. **USB 串口**：`net/serial_config.c`，PC 脚本 `esp32/scripts/provision.ps1`
+ *      随时可下发 JSON 配置（自动取本机 bridge IP/token，零手填）；
+ *   2. **TF 卡**：根目录 `wifi.conf`（`ssid/...` 键值），插卡重启即生效，
+ *      见 `net_config_try_sd()`。
+ * 另外保留可编译开关的网页通道：`-DDSH_WEB_PROVISION=ON` 时才会开 SoftAP
+ * （`DSH-PET-XXXX` / `dshpetXXXX`）+ http://192.168.4.1 配置页，默认关闭。
  *
- * 为了自动化验证（也方便"设备连不上旧 WiFi"时在本机局域网里救回来），
- * 配网模式会**同时**尝试用当前配置连一次 STA：连上就多一个局域网入口，
- * 连不上也不影响 AP/网页。
+ * 三种方式保存后都写 NVS（settings/net_config.h）并**整体重启**进正常模式，
+ * 不做运行期热切 WiFi。
  */
 
 #pragma once

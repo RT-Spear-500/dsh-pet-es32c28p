@@ -5,12 +5,14 @@
 
 #include "settings/net_config.h"
 
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_log.h"
 #include "nvs.h"
-#include "nvs_flash.h"
+#include "storage/sd_card.h"
 
 /* 出厂默认值：本地私有的 wifi_credentials.h（gitignore）。缺失时也能编过、能开机。 */
 #if defined(__has_include)
@@ -113,7 +115,7 @@ esp_err_t net_config_init(void)
         ESP_LOGW(TAG, "  换 WiFi / PC IP 变了：设置页「WiFi 配网」或首次配网改，不用重烧固件");
     } else {
         s_have_any = false;
-        ESP_LOGW(TAG, "没有可用网络配置（NVS 与出厂默认都为空）→ 开机进 SoftAP 配网模式");
+        ESP_LOGW(TAG, "没有可用网络配置（NVS 与出厂默认都为空）→ 开机进配网模式（串口 / TF 卡）");
     }
     return s_have_any ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
@@ -180,7 +182,7 @@ bool net_config_request_provision(void)
         ESP_LOGE(TAG, "登记配网请求失败：%s", esp_err_to_name(err));
         return false;
     }
-    ESP_LOGW(TAG, "已登记配网请求：下次启动进 SoftAP 配网模式");
+    ESP_LOGW(TAG, "已登记配网请求：下次启动进配网模式（USB 串口 / TF 卡 / 可选网页）");
     return true;
 }
 
@@ -218,4 +220,95 @@ bool net_config_boot_needs_provision(void)
         return true;
     }
     return false;
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * TF 卡配网文件 /sdcard/wifi.conf
+ *──────────────────────────────────────────────────────────────────────────*/
+
+#define SD_CFG_PATH "/sdcard/wifi.conf"
+
+static char *trim_space(char *s)
+{
+    while (*s == ' ' || *s == '\t') {
+        s++;
+    }
+    char *e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) {
+        *--e = '\0';
+    }
+    return s;
+}
+
+static void copy_sd_field(char *dst, size_t dstsz, const char *src)
+{
+    if (dstsz == 0) {
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= dstsz) {
+        n = dstsz - 1;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+bool net_config_try_sd(void)
+{
+    if (!sd_card_mounted()) {
+        return false;
+    }
+    FILE *f = fopen(SD_CFG_PATH, "r");
+    if (f == NULL) {
+        return false;
+    }
+    ESP_LOGI(TAG, "发现 TF 卡配网文件 %s，解析中…", SD_CFG_PATH);
+
+    net_config_t cfg = *net_config_get();
+    char line[160];
+    while (fgets(line, sizeof(line), f) != NULL) {
+        char *s = trim_space(line);
+        if (s[0] == '\0' || s[0] == '#') {
+            continue;
+        }
+        char *eq = strchr(s, '=');
+        if (eq == NULL) {
+            continue;
+        }
+        *eq = '\0';
+        char *key = trim_space(s);
+        char *val = trim_space(eq + 1);
+        if (strcmp(key, "ssid") == 0) {
+            copy_sd_field(cfg.ssid, sizeof(cfg.ssid), val);
+        } else if (strcmp(key, "pass") == 0) {
+            copy_sd_field(cfg.pass, sizeof(cfg.pass), val);
+        } else if (strcmp(key, "host") == 0) {
+            copy_sd_field(cfg.host, sizeof(cfg.host), val);
+        } else if (strcmp(key, "port") == 0) {
+            const long v = strtol(val, NULL, 10);
+            if (v > 0 && v <= 65535) {
+                cfg.port = (uint16_t)v;
+            }
+        } else if (strcmp(key, "token") == 0) {
+            copy_sd_field(cfg.token, sizeof(cfg.token), val);
+        } else {
+            ESP_LOGW(TAG, "  wifi.conf 未知键 \"%s\"（忽略）", key);
+        }
+    }
+    fclose(f);
+
+    if (cfg.ssid[0] == '\0' || cfg.host[0] == '\0' || cfg.port == 0) {
+        ESP_LOGW(TAG, "TF 卡配网文件不完整（至少需要 ssid / host / port），本次忽略");
+        return false;
+    }
+    if (net_config_save(&cfg) != ESP_OK) {
+        return false;
+    }
+    if (remove(SD_CFG_PATH) == 0) {
+        ESP_LOGI(TAG, "TF 卡配网已应用，wifi.conf 已删除（要换配置重新放卡即可）");
+    } else {
+        ESP_LOGW(TAG, "TF 卡配网已应用，但删除 wifi.conf 失败（errno=%d，下次启动会再应用一次）",
+                 errno);
+    }
+    return true;
 }

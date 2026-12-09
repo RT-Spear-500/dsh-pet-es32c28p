@@ -1937,7 +1937,8 @@ I (31887) power: 背光 → dim（12%）      ← 小动作不算用户活动，
 |---|---|---|---|
 | **电池** | 代码完成（分压/曲线/低电提醒/安全关机），板上没装电池 | 装电池 → 用设置页「电池分压比」对万用表标定 → 低电关机实测 | 高 |
 | **OTA 升级** | 没有：只能 USB 烧录 | 双 app 分区 OTA（assets 分区另算）、bridge/网页触发、失败回滚；否则每次改固件都得插线 | 高（工程化） |
-| **运行时配网** | SSID/密码/token 是**编译期私有头文件** | 首次配网（SoftAP 网页 / 串口 / 手机 App）写 NVS，换 WiFi 不用重烧 | 高（工程化） |
+| **运行时配网** | ✅ 已完成（第 19/20 批） | 配置存 NVS `pet_net`；日常用 USB 串口 `provision.ps1` 或 TF 卡 `wifi.conf`，网页配网默认关；换 WiFi/PC 不用重烧 | — |
+| **配网更优雅** | 设备开热点 → 手机连热点开网页 | USB 串口一条命令 / TF 卡文件；网页降为编译开关（省 25 KB、省 AP 功耗） | 高（第 20 批） |
 | **AEC + 流式 ASR** | 整段上传、松手等 0.5~1 s；播报时不录音（会串音） | 回声消除 + 边说边听 + 播报可打断；AEC 前建议维持"互斥" | 中 |
 | **唤醒词** | 按住说话 | ESP-SR WakeNet/dark_wakeword（~100 KB RAM、误唤醒率要实测） | 中 |
 | **音频质量终验** | 断断续续/电音已修（第 17 批） | 用户复听：特定音量下的小喇叭失真；需要的话压上限/加余量 | 中 |
@@ -2056,4 +2057,139 @@ curl http://<设备局域网 IP>/scan
 # 模拟器：设置页底部「WiFi 配网」按钮 → action=8
 cd esp32\pc-sim
 .\build\dsh_pet_pcsim.exe --settings --drag "160,200,160,10,6" --tap 265,180 --frames 120 --shot build\shots\settings-prov.png
+```
+---
+
+## 第 20 批 · 配网重构：USB 串口 / TF 卡为主，网页降级为编译开关（2026-12-09）
+
+### 20.1 为什么改
+
+第 19 批的 SoftAP 网页配网能用，但日常体验差：设备自己开热点，用户得先用手机/电脑连热点、
+再开浏览器填表，配完还得切回原 WiFi（PC 会短暂断外网）。同时 `esp_http_server` + AP 相关代码
+约占 25 KB flash。用户明确选择：**① USB 串口自动配网 + ② TF 卡配置文件**，**网页配网默认关闭**。
+
+### 20.2 改动清单
+
+| 模块 | 文件 | 内容 |
+|---|---|---|
+| 串口配网 | `firmware/main/net/serial_config.[ch]`（新） | 常驻监听，双通道：**USB Serial/JTAG**（原生 USB，Windows "USB 串行设备"）+ **UART0**；JSON 协议见下；保存后自动重启 |
+| 网页配网 | `firmware/main/net/provisioning_web.[ch]`（新） | 原 `provisioning.c` 里的 SoftAP + HTTP 配置页整体搬出，只在 `DSH_WEB_PROVISION=ON` 时编译 |
+| 配网主流程 | `firmware/main/net/provisioning.c`（重写） | 串口/TF 卡提示、TF 卡每 2 s 轮询、10 分钟超时；网页模式仅编译开关打开时调用 |
+| TF 卡配置 | `settings/net_config.[ch]` | 新增 `net_config_try_sd()`：解析 `/sdcard/wifi.conf`，写 NVS 后**删除文件** |
+| 构建开关 | `firmware/main/CMakeLists.txt` | `-DDSH_WEB_PROVISION=ON/OFF`（默认 OFF）；`esp_driver_usb_serial_jtag` 依赖 |
+| 入口 | `firmware/main/main.c` | `serial_config_start()`（`net_config_init()` 后）、`net_config_try_sd()`（SD 挂载后）；设置页提示改为 USB/TF 卡 |
+| PC 工具 | `scripts/provision.ps1`（新） | 自动读 `wifi_credentials.h` + `bridge/config.local.json` + 本机默认网卡 IP；`-Status/-Ping/-DryRun/-ListPorts` |
+
+### 20.3 串口协议（`PROV:`）
+
+一行一个 JSON（`\n` 结尾；只处理 `{` 开头的行，其余当噪声丢弃）：
+
+```json
+{"ssid":"RMi-1600","pass":"xxxx","host":"10.217.235.36","port":8790,"token":"xxxx"}
+{"cmd":"status"}
+{"cmd":"ping"}
+```
+
+| 设备回复 | 含义 |
+|---|---|
+| `PROV:OK` | 已写 NVS，300 ms 后自动重启 |
+| `PROV:ERR bad_json / invalid / no_fields / nvs` | 解析失败 / 字段不全 / 没有可覆盖字段 / NVS 写失败 |
+| `PROV:PONG` | 在线 |
+| `PROV:STATUS {...}` | 当前 ssid/host/port/tokenLen/passSet/fromNvs（**不回显密码/token**） |
+
+### 20.4 TF 卡配网文件
+
+`/sdcard/wifi.conf`，一行一个 `key=value`，`#` 注释，只覆盖文件里出现的字段：
+
+```
+ssid=RMi-1600
+pass=xxxx
+host=10.217.235.36
+port=8790
+token=xxxx
+```
+
+- 启动时 SD 挂载后立刻试一次；配网模式下每 2 秒也试一次（插卡即生效）。
+- 应用成功后写 NVS 并 `remove()` 文件，避免每次启动重复应用；换配置重新放一张卡即可。
+
+### 20.5 上板验证（真机，web-OFF 固件）
+
+```text
+# 正常启动：串口监听常驻 + NVS 配置生效
+I (1180) netcfg: 配网配置已载入（NVS pet_net）：SSID "RMi-1600" → bridge 10.217.235.36:8790（token 32 字节）
+I (1189) serialcfg: 串口配网已就绪（USB Serial/JTAG + UART0 @ 115200 baud）：电脑运行 esp32/scripts/provision.ps1 可随时下发配置
+I (2499) net: WiFi 已启动（省电=关，TX 8 dBm），开始连接 "RMi-1600"
+I (6004) net: 连接 bridge：ws://10.217.235.36:8790
+I (12244) app: 心跳：tick=1000 heap=7437311 psram=7396668 net=ready ip=10.217.235.180 rssi=-23 …
+
+# PC：provision.ps1 -Ping / -Status
+设备在线（PROV:PONG）
+设备配置：{"ssid":"RMi-1600","host":"10.217.235.36","port":8790,"tokenLen":32,"passSet":true,"fromNvs":true}
+
+# 下发配置 → PROV:OK → 自动重启 → net=ready
+串口配网：SSID=RMi-1600  bridge=10.217.235.36:8790  token长度=32
+已下发配置（PROV:OK）。设备正在重启并连接 WiFi / bridge…
+I (12239) app: 心跳：tick=1000 … net=ready ip=10.217.235.153 …
+
+# 擦 NVS + 移走出厂头文件（模拟全新设备）→ 首启进配网模式
+W (1176) netcfg: 没有可用网络配置（NVS 与出厂默认都为空）→ 开机进配网模式（串口 / TF 卡）
+W (2254) prov: ======== 配网模式（首次启动）========
+W (2282) prov:   网页配网未编译（DSH_WEB_PROVISION=0）→ 用 USB 串口或 TF 卡配置
+W (2287) prov:   USB 配网：电脑运行 esp32/scripts/provision.ps1（随时可用）
+W (2295) prov:   TF 卡配网：卡根目录 wifi.conf（ssid/pass/host/port/token），插卡 2 秒内生效
+# 此时 PC 下发配置：PROV:OK → 重启 → 下面正常启动（NVS 已载入）
+
+# TF 卡路径（临时测试代码写文件，验证后已删）
+I (1984) app: [SD 测试] 已写入 /sdcard/wifi.conf
+I (1986) netcfg: 发现 TF 卡配网文件 /sdcard/wifi.conf，解析中…
+I (2002) netcfg: TF 卡配网已应用，wifi.conf 已删除（要换配置重新放卡即可）
+```
+
+### 20.6 踩坑记录
+
+1. **COM3 不是 UART0，是 ESP32-S3 原生 USB Serial/JTAG**（`USB\VID_303A&PID_1001`）。
+   最初只按 UART0 写串口配网：PC 能收到日志，但 **写设备一直超时**（`信号灯超时时间已到`，
+   esptool 也一样）——因为固件根本没读 USB JTAG 的 OUT 端点。改为
+   `usb_serial_jtag_driver_install()` + `usb_serial_jtag_read_bytes()` 双通道后一次通过。
+   UART0 通道仍保留（板载 USB-UART 桥/CH340 口），插哪个口都能配。
+2. **IDF 组件 CMakeLists 会被处理两遍**，`add_compile_definitions` 在组件作用域里不存在
+   （CMake 4.0.3 报 Unknown command）；用 `target_compile_definitions(${COMPONENT_LIB} ...)`。
+   条件追加 `REQUIRES` 也会因两遍配置丢依赖（编译时 `esp_http_server.h` 找不到）——
+   干脆把 `esp_http_server` 常驻 REQUIRES（OFF 时不引用就不会链接进固件）。
+3. **FATFS VFS 的 `rename()` 在真实卡上失败**（日志：改名失败，下次启动会再应用一次），
+   换成 `remove()` 删文件，语义更简单也实测成功。
+4. `usb_serial_jtag_driver_install()` 的 config 参数不是 const，`-Werror=discarded-qualifiers`
+   会直接拦下。
+5. 设置页/气泡文案避开字库里没有的 `「」`（U+300C/300D），沿用第 19 批的约束。
+
+### 20.7 体积
+
+| 构建 | 大小 | 说明 |
+|---|---|---|
+| 第 19 批（网页配网 ON） | `0x268550` | SoftAP 网页 + NVS |
+| 第 20 批 web-OFF（默认） | `0x2631b0` | **省 24.7 KB**（≈21% → 20% 分区占用） |
+| 第 20 批 web-ON（`-DDSH_WEB_PROVISION=ON`） | `0x26d790` | 串口/TF 卡 + 网页都在（比 19 批 +8 KB） |
+| 第 18 批基线（无配网） | `0x25c450` | 串口+TF 卡净成本 ≈ 25 KB |
+
+### 20.8 复跑
+
+```powershell
+cd esp32\firmware
+idf.py -p COM3 flash                      # 默认 web-OFF 固件
+idf.py -DDSH_WEB_PROVISION=ON build       # 可选：带 SoftAP 网页配网
+
+# 串口配网（正常模式即可，不用进配网模式）
+cd ..\scripts
+.\provision.ps1 -Status                   # PROV:STATUS
+.\provision.ps1                           # 用本机默认值下发并重启
+.\provision.ps1 -Ssid MyWiFi -Password 12345678 -BridgeHost 192.168.1.10
+
+# 模拟首次配网（干净设备）
+python -m esptool --chip esp32s3 --port COM3 erase_region 0x9000 0x6000
+#   再把 firmware/main/net/wifi_credentials.h 临时移走编译（或 DSH_FORCE_PROVISION=1）
+#   串口锚点：netcfg: 没有可用网络配置 / prov: ======== 配网模式
+
+# TF 卡：根目录放 wifi.conf（格式见 20.4）→ 插卡 → 开机日志 netcfg: 发现 TF 卡配网文件
+
+# 模拟器：设置页底部「WiFi 配网」按钮 → action=8（文案仍为"配网"）
 ```

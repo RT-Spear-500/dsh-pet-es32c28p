@@ -71,25 +71,41 @@ PC 模拟器与烘焙管线见各自的 README。
 
 ## 配网（WiFi / bridge）
 
-> 第 19 批起，WiFi / bridge 配置**不用再改代码重烧**：存在设备 NVS 里，没有配置时首次开机自动进配网模式。
+> 第 20 批起默认走 **USB 串口 / TF 卡**，不再默认开热点网页（省 ~25 KB flash 和 AP 功耗）；
+> 网页配网保留为编译开关 `-DDSH_WEB_PROVISION=ON`。
 
-1. **新板子 / 没有配置**：开机后屏幕气泡轮换显示
-   `WiFi 名称 DSH-PET-XXXX，密码 dshpetXXXX` 和 `http://192.168.4.1`。
-   手机/电脑连这个热点（WPA2，密码看屏幕），浏览器打开 `http://192.168.4.1`，
-   填 WiFi（2.4G）、bridge 地址（运行 bridge 的 PC 局域网 IP）、端口（默认 8790）、
-   token（`bridge/config.local.json`，或 bridge 启动日志），保存 → 设备自动重启进正常模式。
-2. **已配网的设备**：设置页（底盘 MENU / 底部上滑）→ 底部「WiFi 配网」行 → 点「配网」→
-   设备重启进入第 1 步的配置页（配网模式 10 分钟没人保存会自动重启回正常模式）。
-3. 配网模式会**一边开热点一边尝试用当前配置连 STA**：旧 WiFi 还能用时，也可以用串口日志里
-   打印的局域网地址打开同一个配置页（`http://<LAN IP>/`），不必连设备热点。
-4. `firmware/main/net/wifi_credentials.h` 现在只是**出厂默认兜底**（开发机常用）。
-   不填也能编过、能开机，只是没有网络；填了则首次启动直接用，不再强制进配网。
-5. 串口日志锚点：`netcfg: 配网配置已载入（NVS pet_net）` /
-   `netcfg: 没有运行时配网记录…使用出厂默认` / `prov: 配置页已就绪` /
-   `netcfg: 配网配置已保存`。
+WiFi / bridge 配置存在设备 NVS `pet_net`，不用改代码重烧。三种通道：
 
-> ⚠️ 用 PC 验证配置页时如果连的是设备热点，PC 会**暂时没有外网**；测完记得切回原 WiFi。
-> 正常用户用手机操作，不涉及这一点。
+1. **USB 串口（推荐，一条命令）**：板子插电脑（Windows 显示"USB 串行设备"，如 COM3），
+   ```powershell
+   cd .\esp32\scripts
+   .\provision.ps1                 # 用本机默认值：WiFi 取 wifi_credentials.h，bridge 取 config.local.json + 本机 IP
+   .\provision.ps1 -Status         # 看设备当前配置；-Ping 测连通
+   .\provision.ps1 -Ssid "MyWiFi" -Password "12345678" -BridgeHost 192.168.1.10
+   ```
+   脚本自动取 bridge token/端口/本机局域网 IP，不用手填；收到 `PROV:OK` 后设备写 NVS 并自动重启联网。
+   串口监听**常驻**（正常模式也能用），不用先进配网模式；同时监听原生 USB Serial/JTAG 与 UART0。
+2. **TF 卡**：卡根目录放 `wifi.conf`（一行一个键值，`#` 注释）：
+   ```
+   ssid=RMi-1600
+   pass=xxxx
+   host=10.217.235.36
+   port=8790
+   token=xxxx
+   ```
+   插卡开机即生效（配网模式下插卡 2 秒内也生效）；应用后文件被删除，换配置重新放卡即可。
+3. **网页（可选，默认关）**：构建时加 `-DDSH_WEB_PROVISION=ON` 才编进来。
+   没有配置时开机进 SoftAP `DSH-PET-XXXX`（WPA2，密码 `dshpetXXXX`，屏幕气泡显示），
+   手机/电脑连上打开 `http://192.168.4.1` 填表；设置页「WiFi 配网」重启回配网模式，
+   10 分钟没人保存自动重启。
+
+`firmware/main/net/wifi_credentials.h` 只是**出厂默认兜底**；不填也能编过、能开机，
+但首次启动会进配网模式（NVS 与出厂都为空才算"未配置"）。
+
+串口日志锚点：`netcfg: 配网配置已载入（NVS pet_net）` / `serialcfg: 串口配网已就绪` /
+`netcfg: 发现 TF 卡配网文件` / `prov: ======== 配网模式`。
+
+> ⚠️ 用 PC 验证网页配网且连设备热点时会暂时断外网；优先用串口，测完切回原 WiFi。
 
 ---
 
@@ -175,6 +191,7 @@ PC 模拟器与烘焙管线见各自的 README。
 | M7.7 | 声音连续性与墙钟校时 | ✅ **已上板验证**：底部 `--:--` 是**时钟占位**（此前没有校时源）→ bridge `welcome.time` 下发 PC 墙钟，设备握手即校准、UI 立刻显示真实时间；TTS 断断续续/电音的根因分四处修掉：① bridge 语音服务单飞、与 Web 端抢槽导致约 1/3 合成失败 → `audio.mjs` 退避重试（0.4/0.9 s）；② 连续台词之间等 TTS 合成的 1.5~2 s 空档 → **合成与播放并行**的朗读队列；③ `AUDIO_WINDOW` 3→5（300→500 ms 缓冲）；④ 设备侧"环一空就收尾"把每句话开头切成几截 → **环空等 120 ms** 再收尾；I2S DMA 64→128 ms 且 `auto_clear`（欠载重发旧缓冲 = 电音）。动画"落后一步"是**刻意设计**（ambient 排队 + PC 渲染器私有待机动画不在 `/state`，见 §14.8/§17.5）（第 17 批） |
 | M7.8 | 待机小动作（板子自己的随机待机动画）+ 板端剩余功能盘点 | ✅ **已上板验证**：新模块 `idle_anim.c` 在完全空闲（没睡/没干活/没说/没录/没开设置页/屏幕常亮/没别的一次性动作）时，从 TF 卡 115 个动画里随机抽**彩蛋**播一次（自动排除工作/睡觉/点击回应/余额等状态动画，候选 92 个；没有 TF 卡时退化为 5 个"点击回应"兜底），播完自动回落待机循环；节奏 8~20 s 首播、之后 35~90 s，最近 3 个不重复；暗屏/息屏不播（省电）；bridge 状态动画可随时顶掉、用户戳宠最高优先级。设置页新增「待机小动作 开/关」（NVS `idlean`，默认开），模拟器 `--drag+--tap` 验证 action=7 与开→关截图（`docs/settings-idle.png`）。另把"除电池外还差什么"盘点进 bring-up §18.2 / roadmap P1.5：OTA、运行时配网、AEC+流式 ASR、唤醒词、本地 TTS、时区、字库覆盖、充电状态（第 18 批） |
 | M7.9 | 运行时配网（SoftAP 网页 + 设置页入口） | ✅ **已上板验证**：WiFi/bridge/token 从编译期头文件搬进 NVS `pet_net`；没有配置时开机自动进 SoftAP 模式（`DSH-PET-XXXX` / WPA2 密码 `dshpetXXXX`，屏幕气泡轮换显示），手机连上打开 `http://192.168.4.1` 填 WiFi + bridge 地址/端口/token，保存写 NVS 并重启；配网同时尝试 STA，旧 WiFi 还在时也可用局域网 IP 打开同一网页；设置页新增「WiFi 配网」（SSID 显示 + 配网按钮，重启进入）；`wifi_credentials.h` 降级为出厂默认兜底（不填也能开机，屏幕照常工作）。上板：`netcfg` 载入/保存日志 + 配置页 GET 200 + 保存后重启生效（第 19 批，见 bring-up §19） |
+| M7.10 | 配网重构：USB 串口 / TF 卡为主 + 网页默认关闭 | ✅ **已上板验证**：① **USB 串口** `net/serial_config.c` **常驻监听**（USB Serial/JTAG 原生 USB + UART0 双通道，热插拔哪个口都能配；PC 脚本 `scripts/provision.ps1` 自动取本机 bridge IP/token，支持 `-Status/-Ping/-DryRun/-ListPorts`，下发 JSON → 写 NVS → 自动重启；正常模式也生效）② **TF 卡** `wifi.conf` 键值文件（`net_config_try_sd()`：启动时/配网模式每 2 秒轮询，应用后删除文件）③ **网页配网降级为编译开关** `-DDSH_WEB_PROVISION=ON`（默认 OFF，省 HTTP 服务器 + AP 代码）；设置页「WiFi 配网」入口与 `wifi_credentials.h` 出厂兜底不变。实测：串口 `PROV:PONG/STATUS/OK` + 无配置首启进配网模式 + 串口保存后重启联网 + TF 卡写入→解析→保存→删除；web-OFF 固件 `0x2631b0`（第 19 批 `0x268550`，省 ~25 KB）（第 20 批，见 bring-up §20） |
 
 ## 已知约束（动手前必看）
 

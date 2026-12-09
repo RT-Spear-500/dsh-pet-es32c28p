@@ -6,7 +6,7 @@
  * 换 WiFi / 换 PC 就要重新烧固件。现在改为：
  *   - **NVS "pet_net" 优先**：设置页「WiFi 配网」/ 首次配网保存的值；
  *   - **出厂默认次之**：`wifi_credentials.h`（开发机默认值，依然 gitignore）；
- *   - 两者都没有 → 开机进 SoftAP 配网模式（见 net/provisioning.c）。
+ *   - 两者都没有 → 开机进配网模式（USB 串口 / TF 卡 / 可选网页，见 net/provisioning.c）。
  *
  * 注意：token 不进日志（只打长度），密码也不打。
  */
@@ -57,6 +57,25 @@ bool net_config_from_nvs(void);
  * @return ESP_OK 成功；ESP_ERR_INVALID_ARG 配置不完整。
  */
 esp_err_t net_config_save(const net_config_t *cfg);
+
+/**
+ * @brief 尝试应用 TF 卡上的配网文件 `/sdcard/wifi.conf`。
+ *
+ * 文件格式（一行一个 `key=value`，`#` 开头为注释）：
+ * ```
+ * ssid=RMi-1600
+ * pass=xxxx
+ * host=10.217.235.36
+ * port=8790
+ * token=xxxx
+ * ```
+ * 只覆盖文件里出现的字段（`pass` / `token` 可省略 = 沿用旧值）。
+ * 文件完整时写 NVS，然后删除 `wifi.conf`（避免每次启动重复应用；换配置重新放卡即可）。
+ *
+ * @return true = 已应用（调用方应重启进正常模式）；false = 没卡/没文件/内容不完整。
+ * @note 需要 SD 已挂载（见 storage/sd_card.h）；应用后会更新 net_config_get() 的内容。
+ */
+bool net_config_try_sd(void);
 
 /** @brief 登记"下次启动进配网模式"（设置页按钮用；写 NVS，掉电也有效）。 */
 bool net_config_request_provision(void);

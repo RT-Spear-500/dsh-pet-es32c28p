@@ -40,6 +40,7 @@
 #include "frame/frame_decode.h"
 #include "net/net_link.h"
 #include "net/provisioning.h"
+#include "net/serial_config.h"
 #include "settings/net_config.h"
 #include "nvs_flash.h"
 #include "ui/ui_app.h"
@@ -348,10 +349,11 @@ static void on_settings_action(ui_set_action_t action, int delta, void *user)
             }
             break;
         case UI_SET_PROVISION:
-            /* 重启进配网模式：不在运行期热切 WiFi（STA 断开风暴 + net_task 重入不值得）。 */
+            /* 重启进配网模式：不在运行期热切 WiFi（STA 断开风暴 + net_task 重入不值得）。
+             * 配网方式：USB 串口（provision.ps1）/ TF 卡 wifi.conf /（可选）SoftAP 网页。 */
             net_config_request_provision();
-            bubble_show("正在进入配网模式，设备将重启…", BUBBLE_SRC_LOCAL);
-            ESP_LOGI(TAG, "[settings] 请求配网：重启进入 SoftAP 配置页");
+            bubble_show("正在进入配网模式：USB 连电脑或用 TF 卡", BUBBLE_SRC_LOCAL);
+            ESP_LOGI(TAG, "[settings] 请求配网：重启进入配网模式（串口 / TF 卡）");
             vTaskDelay(pdMS_TO_TICKS(400));
             esp_restart();
             break;
@@ -1223,6 +1225,8 @@ void app_main(void) {
     (void)app_settings_load();
     /* 网络配置（NVS "pet_net" 优先，出厂头文件兜底）——必须在配网判断/联网前载入。 */
     (void)net_config_init();
+    /* USB 串口配网常驻监听：插着电脑随时能用 scripts/provision.ps1 改配置（见 net/serial_config.h）。 */
+    serial_config_start();
 
     /* bring-up 便利：开机时按住 BOOT(KEY2 / GPIO0) 进入触摸诊断模式：
      *   - 串口打印每次按下的 raw 与 8 种候选映射（用于重新标定）
@@ -1295,6 +1299,10 @@ void app_main(void) {
     sd_card_mount();
     s_sd_was_mounted = sd_card_mounted();
     s_sd_was_ok = sd_card_media_ok();
+
+    /* TF 卡配网（可选）：卡根目录 wifi.conf 存在且完整 → 覆盖 NVS，后面按新配置联网。
+     * 放在配网判断之前：有卡就能直接正常启动，不必进配网模式。 */
+    (void)net_config_try_sd();
 
     const esp_err_t assets_err = local_assets_init();
     if (assets_err == ESP_OK) {
