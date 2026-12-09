@@ -38,6 +38,7 @@
 #include "power/power_mgr.h"
 #include "assets/local_play.h"
 #include "pet_menu.h"
+#include "assets/demo_picture.h"
 #include "frame/frame_decode.h"
 #include "net/net_link.h"
 #include "net/provisioning.h"
@@ -121,6 +122,8 @@ static volatile int s_rec_level;   /**< 0..1000 峰值，给状态环 */
 static volatile uint32_t s_rec_ms;
 static TaskHandle_t s_voice_task;
 static char s_pending_asr[112]; /**< 已识别、等待确认的文本 */
+/** 「对话（不干活）」：一次性模式开关 —— 下一次识别只走 /chat，不弹派活确认条。 */
+static bool s_chat_once;
 
 /*────────────────────────────────────────────────────────────────────────────
  * 气泡归属与自动收起
@@ -472,7 +475,8 @@ static void on_ptt_press(void *user) {
     s_rec_level = 0;
     s_rec_ms = 0;
     s_rec_active = true;
-    bubble_show("我在听…松开结束", BUBBLE_SRC_LOCAL);
+    /* 聊天模式要给用户一个"这次不会被派活"的即时确认 */
+    bubble_show(s_chat_once ? "这次只聊天，我在听…" : "我在听…松开结束", BUBBLE_SRC_LOCAL);
     ui_set_mood(UI_MOOD_THINKING);
     ui_set_status_ring(0);
     xTaskNotifyGive(s_voice_task);
@@ -598,6 +602,26 @@ static void menu_random(pet_menu_item_t item) {
     ESP_LOGI(TAG, "[menu] %s 分类命中 %s", pet_menu_name(item), anim != NULL ? anim->name : "(空)");
 }
 
+/** 解码并全屏展示一张 JPEG（LVGL 任务）。@return true 已上屏。 */
+static bool picture_show(const uint8_t *jpeg, size_t len, uint32_t show_ms) {
+    const uint32_t hold_ms = show_ms == 0 ? 6000u : show_ms;
+    /* 旧图可能正指着同一个解码缓冲：解码前先收起，避免"半张旧图半张新图" */
+    ui_stage_hide_picture();
+    const lv_image_dsc_t *dsc = NULL;
+    uint16_t w = 0;
+    uint16_t h = 0;
+    if (!frame_decode_image(jpeg, len, &dsc, &w, &h)) {
+        bubble_show("图片解不开", BUBBLE_SRC_LOCAL);
+        ESP_LOGW(TAG, "[pic] 解码失败（%u 字节）", (unsigned)len);
+        return false;
+    }
+    ui_stage_show_picture(dsc, hold_ms);
+    power_mgr_note_activity();
+    ESP_LOGI(TAG, "[pic] 展示图片 %ux%u，%u ms 后自动收起（点一下立刻收起）", (unsigned)w, (unsigned)h,
+             (unsigned)hold_ms);
+    return true;
+}
+
 static void on_dock_item(int index, void *user) {
     (void)user;
     power_mgr_note_activity(); /* 暗屏时点菜单先点亮 */
@@ -615,6 +639,46 @@ static void on_dock_item(int index, void *user) {
     }
     if (item == PET_MENU_WAKE) {
         menu_wake();
+        return;
+    }
+    if (item == PET_MENU_CHAT) {
+        /* 「对话（不干活）」：只是一次性模式开关，真正发送在 ASR 结果回来后（handle_voice_event）。
+         * 不弹确认条 —— 确认闸是给"派活"用的，聊天词错一个字没有代价。 */
+        s_chat_once = true;
+        ui_set_mood(UI_MOOD_THINKING);
+        bubble_show("这次只聊天：按住说话", BUBBLE_SRC_LOCAL);
+        ESP_LOGI(TAG, "[menu] 对话（不干活）：下一次识别只走 chat，不弹派活确认");
+        return;
+    }
+    if (item == PET_MENU_WHISPER) {
+        if (menu_blocked("碎碎念")) {
+            return;
+        }
+        ui_set_mood(UI_MOOD_THINKING);
+        if (net_link_send_cmd("whisper")) {
+            bubble_show("让我碎碎念一下…", BUBBLE_SRC_LOCAL);
+            ESP_LOGI(TAG, "[menu] 碎碎念：已请求 bridge whisper（台词/配图随 say 回来）");
+        } else {
+            ui_set_mood(UI_MOOD_IDLE);
+            bubble_show("网络断开：碎碎念要连上电脑端", BUBBLE_SRC_LOCAL);
+            ESP_LOGW(TAG, "[menu] 碎碎念：未连接，请求未发出");
+        }
+        return;
+    }
+    if (item == PET_MENU_IMAGE) {
+        if (menu_blocked("图片")) {
+            return;
+        }
+        /* 双保险：内置演示图立刻上屏（离线也能看），同时向 bridge 要一张桌面配图；
+         * 配图到达后（kind=0x04）会覆盖演示图 —— 这就是"回复附带宠物显示的图片"。 */
+        picture_show(demo_picture_jpeg, demo_picture_jpeg_len, 8000);
+        if (net_link_send_cmd_image(NULL)) {
+            bubble_show("给你看张图（桌面配图稍后到）", BUBBLE_SRC_LOCAL);
+            ESP_LOGI(TAG, "[menu] 图片：内置演示图 + 请求 bridge 随机配图");
+        } else {
+            bubble_show("先看内置图（电脑端没连上）", BUBBLE_SRC_LOCAL);
+            ESP_LOGW(TAG, "[menu] 图片：bridge 未连接，只展示内置演示图");
+        }
         return;
     }
     if (item >= PET_MENU_FOOD && item < PET_MENU_COUNT) {
@@ -695,6 +759,23 @@ static void voice_task(void *arg) {
 static void handle_voice_event(const net_voice_event_t *ev) {
     power_mgr_note_activity(); /* 语音事件=用户在操作，屏幕不该正巧变暗 */
     if (ev->type == NET_VOICE_ASR_TEXT) {
+        if (s_chat_once) {
+            /* 「对话」模式：识别到就直接发给 DSH /chat，**不**弹派活确认条。 */
+            s_chat_once = false;
+            s_pending_asr[0] = '\0';
+            ui_stage_hide_confirm();
+            ui_set_status_ring(720);
+            if (net_link_send_chat(ev->text)) {
+                bubble_show("发去聊天了…", BUBBLE_SRC_LOCAL);
+                ui_set_mood(UI_MOOD_THINKING);
+                ESP_LOGI(TAG, "[chat] 只聊天（不派活）：%s", ev->text);
+            } else {
+                ui_set_mood(UI_MOOD_IDLE);
+                bubble_show("网络断开，聊天发不出去", BUBBLE_SRC_LOCAL);
+                ESP_LOGW(TAG, "[chat] 发送失败：未连接 %s", ev->text);
+            }
+            return;
+        }
         strncpy(s_pending_asr, ev->text, sizeof(s_pending_asr) - 1);
         s_pending_asr[sizeof(s_pending_asr) - 1] = '\0';
         /* 直接把识别文本原样上屏：**不要加「」括号** —— 字库只覆盖 GB2312
@@ -1286,6 +1367,19 @@ static void lvgl_task(void *arg) {
                      * 它的点击回应流还在推 —— 不拦的话睡姿会被推流帧一帧帧盖掉（撕裂）。 */
                     ui_set_pet_frame(dsc);
                 }
+            }
+        }
+
+        /* bridge 下发的静帧图片（kind=0x04，聊天/碎碎念配图）：解码 + 全屏浮层。
+         * 与动画帧分开：图片是常驻缓冲，不会被下一帧动画顶掉；解码在 LVGL 任务里
+         * 做（30~80 ms，一次性动作可接受）。 */
+        {
+            const uint8_t *jpeg = NULL;
+            size_t jpeg_len = 0;
+            uint32_t show_ms = 0;
+            if (net_link_take_image(&jpeg, &jpeg_len, &show_ms)) {
+                picture_show(jpeg, jpeg_len, show_ms);
+                net_link_image_release();
             }
         }
 

@@ -79,6 +79,9 @@ cd esp32\pc-sim
 # 用合成事件跑通「上滑打开 Dock」整条手势链路（无窗口也能验证）
 .\build\dsh_pet_pcsim.exe --demo-swipe --shot build\swipe.png
 
+# M7.15：图片浮层（合成 220×220 RGB565A8 测试图，验证全屏浮层布局/点击层）
+.\build\dsh_pet_pcsim.exe --picture --shot docs\picture.png
+
 # 其它状态
 .\build\dsh_pet_pcsim.exe --mood thinking --ring 350 --bubble "Hmm..." --shot build\thinking.png
 .\build\dsh_pet_pcsim.exe --ptt --bubble "Listening..." --ring 0 --shot build\ptt.png
@@ -94,6 +97,7 @@ cd esp32\pc-sim
 | `--ring <0..1000>` | 状态环千分比，默认 720 |
 | `--ptt` | 启动即按住 PTT（视觉验证） |
 | `--demo-swipe` | 注入一次「底部上滑」合成事件 |
+| `--picture` | 弹出图片浮层（合成 220×220 测试图；真机图来自 JPEG 解码，模拟器无 tjpgd） |
 | `--scale N` | 窗口放大倍数 1..4，默认 2 |
 | `--seconds N` | 窗口模式 N 秒后自动退出 |
 | `--help` | 用法 |
@@ -106,9 +110,12 @@ PNG 由内置的最小编码器写出（zlib stored 块，不压缩，无第三�
 | 文件 | 内容 |
 | --- | --- |
 | [`docs/idle.png`](docs/idle.png) | 默认 IDLE：气泡 + 状态环 72% + 宠物占位 + 底部栏 |
-| [`docs/dock.png`](docs/dock.png) | 互动菜单展开：11 项中文（睡觉/醒来/吃饭/玩耍/工作/余额/回应/节日/特效/日常/设置）、4×3 网格、标题行、遮罩 |
+| [`docs/dock.png`](docs/dock.png) | 互动菜单展开：**14 项**中文（睡觉/醒来/吃饭/玩耍/工作/余额/回应/节日/特效/日常/对话/碎碎念/图片/设置）、**5×3** 网格、标题行、遮罩 |
+| [`docs/picture.png`](docs/picture.png) | 图片浮层（M7.15）：全屏 scrim + 居中 220×220 图片 + 底部「点一下继续」；与真机共用同一份 `ui_stage.c` |
 
 ![dock](docs/dock.png)
+
+![picture](docs/picture.png)
 
 ## 目录与职责
 
@@ -122,7 +129,7 @@ esp32/
     ui/ui_bubble.{h,c}       ← 顶部气泡：头像点、尾巴、UTF-8 安全打字机
     ui/ui_stage.{h,c}        ← 中部舞台：圆形状态环 + 宠物占位 + 情绪标签
     ui/ui_bar.{h,c}          ← 底栏：PTT（麦克风图形）+ 时钟 + MENU
-    ui/ui_dock.{h,c}         ← 11 项 Dock：滑入动画、scrim、点击回调
+    ui/ui_dock.{h,c}         ← 14 项 Dock（5×3）：滑入动画、scrim、点击回调
   pc-sim/                    ← 只在 PC 上编译
     CMakeLists.txt           ← 手工编 LVGL 静态库 + 共享 UI + 本机 HAL
     build.ps1                ← 一键 configure/build（探测 MSYS2/CMake/SDL2）

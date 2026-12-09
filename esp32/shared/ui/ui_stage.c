@@ -86,6 +86,14 @@ static bool s_press_on_pet;   /**< 本次按下的起点是否在宠物身上（
 #define PET_HIT_PAD 14
 static lv_area_t s_pet_hit = {0, 0, 0, 0}; /**< 屏幕坐标（含舞台 y 偏移） */
 static lv_obj_t *s_hit_debug;            /**< 调试：把可点区画成虚线框（只有模拟器会开） */
+
+/* 图片浮层（聊天/碎碎念配图、内置演示图）：全屏遮罩 + 居中图 + 点一下继续 */
+static lv_obj_t *s_root_parent;          /**< ui_stage_create 的 parent：浮层懒创建时挂这里 */
+static lv_obj_t *s_pic_scrim;            /**< 全屏遮罩（点击关闭） */
+static lv_obj_t *s_pic_img;              /**< 居中图片 */
+static lv_obj_t *s_pic_hint;             /**< "点一下继续" */
+static uint32_t s_pic_deadline;          /**< 自动收起时刻（lv_tick_get 基准；0 = 不自动收） */
+#define PIC_DEFAULT_MS 6000u
 static lv_area_t s_last_pet_area;        /**< 上一帧精灵的屏幕矩形（换动画时要把旧区域也失效） */
 static bool s_have_pet_area;
 
@@ -633,6 +641,7 @@ void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *use
     }
     s_on_pet_tap = on_pet_tap;
     s_user = user;
+    s_root_parent = parent;
 
     s_stage = lv_obj_create(parent);
     lv_obj_remove_style_all(s_stage);
@@ -828,6 +837,91 @@ void ui_stage_set_pet_frame(const lv_image_dsc_t *dsc, int16_t anchor_x, int16_t
 
 /** 当前情绪（给指示灯/日志等外部消费者读，不改变任何 UI）。 */
 ui_mood_t ui_stage_get_mood(void) { return s_mood_current; }
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 图片浮层
+ *──────────────────────────────────────────────────────────────────────────*/
+
+static void pic_scrim_clicked_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_stage_hide_picture();
+}
+
+/** 每 100 ms 检查一次是否到自动收起时刻（比在应用层排定时器更内聚）。 */
+static void pic_tick_cb(lv_timer_t *t)
+{
+    (void)t;
+    if (s_pic_scrim == NULL || lv_obj_has_flag(s_pic_scrim, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
+    if (s_pic_deadline != 0 && (int32_t)(lv_tick_get() - s_pic_deadline) >= 0) {
+        ui_stage_hide_picture();
+    }
+}
+
+/** 懒创建浮层：第一次 show 时才建，省掉不展示图片时的控件/内存。 */
+static void pic_create(void)
+{
+    if (s_pic_scrim != NULL || s_root_parent == NULL) {
+        return;
+    }
+    s_pic_scrim = lv_obj_create(s_root_parent);
+    lv_obj_remove_style_all(s_pic_scrim);
+    lv_obj_set_pos(s_pic_scrim, 0, 0);
+    lv_obj_set_size(s_pic_scrim, HAL_DISPLAY_WIDTH, HAL_DISPLAY_HEIGHT);
+    lv_obj_set_style_bg_color(s_pic_scrim, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_pic_scrim, 210, 0);
+    lv_obj_set_style_border_width(s_pic_scrim, 0, 0);
+    lv_obj_set_style_pad_all(s_pic_scrim, 0, 0);
+    lv_obj_remove_flag(s_pic_scrim, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_pic_scrim, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_pic_scrim, pic_scrim_clicked_cb, LV_EVENT_CLICKED, NULL);
+
+    s_pic_img = lv_image_create(s_pic_scrim);
+    lv_obj_remove_style_all(s_pic_img);
+    lv_obj_remove_flag(s_pic_img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    s_pic_hint = lv_label_create(s_pic_scrim);
+    lv_obj_remove_style_all(s_pic_hint);
+    lv_obj_set_style_text_font(s_pic_hint, ui_fonts.small, 0);
+    lv_obj_set_style_text_color(s_pic_hint, lv_color_hex(UI_COLOR_INK_DIM), 0);
+    lv_label_set_text(s_pic_hint, "点一下继续");
+    lv_obj_align(s_pic_hint, LV_ALIGN_BOTTOM_MID, 0, -10);
+
+    lv_obj_add_flag(s_pic_scrim, LV_OBJ_FLAG_HIDDEN);
+    lv_timer_create(pic_tick_cb, 100, NULL);
+}
+
+void ui_stage_show_picture(const lv_image_dsc_t *dsc, uint32_t show_ms)
+{
+    if (dsc == NULL || ui_fonts.small == NULL) {
+        return;
+    }
+    pic_create();
+    if (s_pic_scrim == NULL) {
+        return;
+    }
+    lv_image_set_src(s_pic_img, dsc);
+    lv_obj_center(s_pic_img);
+    lv_obj_remove_flag(s_pic_scrim, LV_OBJ_FLAG_HIDDEN);
+    /* 置顶：Dock/设置页是后创建的兄弟对象，必须显式提到最前才盖得住 */
+    lv_obj_move_foreground(s_pic_scrim);
+    s_pic_deadline = lv_tick_get() + (show_ms == 0 ? PIC_DEFAULT_MS : show_ms);
+}
+
+void ui_stage_hide_picture(void)
+{
+    s_pic_deadline = 0;
+    if (s_pic_scrim != NULL) {
+        lv_obj_add_flag(s_pic_scrim, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+bool ui_stage_picture_visible(void)
+{
+    return s_pic_scrim != NULL && !lv_obj_has_flag(s_pic_scrim, LV_OBJ_FLAG_HIDDEN);
+}
 
 /** 注册"点空白处"回调（应用层用它做唤醒/招呼）。传 NULL 取消。 */
 void ui_stage_set_blank_tap_cb(void (*cb)(void *user), void *user)

@@ -132,4 +132,22 @@ void frame_decode_reset(void);
  */
 void frame_decode_get_stats(frame_decode_stats_t *out);
 
+/**
+ * @brief 解码一张**不透明**静帧 JPEG（聊天/碎碎念配图、内置演示图）。
+ *
+ * 与动画帧共用 tjpgd 解码器，但输出到独立的常驻 PSRAM 缓冲（300x220 上限，RGB565A8，
+ * A8 全 255），生命周期到下一次调用为止 —— 图片浮层要显示到用户点走/超时，不能被
+ * 下一帧动画覆盖。图片按 300x220 等比烘焙，设备不做缩放。
+ *
+ * @param jpeg    JPEG 字节
+ * @param len     字节数
+ * @param dsc_out [out] 常驻图像描述符（可直接传给 `ui_stage_show_picture`）
+ * @param w_out   [out] 解码宽（可为 NULL）
+ * @param h_out   [out] 解码高（可为 NULL）
+ * @return true 解码成功
+ * @note **只能在 LVGL 任务上下文调用**（解码 30~80 ms，低频动作可接受）。
+ */
+bool frame_decode_image(const uint8_t *jpeg, size_t len, const lv_image_dsc_t **dsc_out, uint16_t *w_out,
+                        uint16_t *h_out);
+
 #endif /* DSH_PET_FRAME_DECODE_H */

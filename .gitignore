@@ -74,6 +74,8 @@ esp32/bridge/node_modules/
 esp32/bridge/config.local.json
 # 派活记录（任务原文/结果全文属于本地数据，面板读它；不入库）
 esp32/bridge/dispatch-history.jsonl
+# 配图转换缓存（桌面表情包 PNG → 设备 JPEG，由 bridge 运行时生成，可再生）
+esp32/bridge/.cache/
 
 # ── IDE / 编辑器 ──
 .idea/

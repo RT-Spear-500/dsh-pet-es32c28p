@@ -25,6 +25,8 @@
 #include "soc/uart_pins.h"
 #include "settings/net_config.h"
 #include "storage/sd_card.h"
+#include "hal/hal.h"
+#include "net/net_link.h"
 #include "pet_menu.h"
 
 static const char *TAG = "serialcfg";
@@ -130,17 +132,69 @@ static bool handle_line(char *line)
             return false;
         }
         if (strcmp(cmd->valuestring, "menu") == 0) {
-            /* 调试/自动化：模拟点一下互动菜单的第 N 项（0..10）。
+            /* 调试/自动化：模拟点一下互动菜单的第 N 项（0..13，契约见 pet_menu_item_t）。
              * 只记一个待执行值，真正的播放由 LVGL 任务取走执行（LVGL 非线程安全）。 */
             const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "item");
             const int idx = cJSON_IsNumber(item) ? (int)item->valuedouble : -1;
             cJSON_Delete(root);
-            if (idx < 0) {
+            if (idx < 0 || idx >= PET_MENU_COUNT) {
                 reply("PROV:ERR bad_item");
             } else {
                 pet_menu_request(idx);
                 reply("PROV:MENU");
             }
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "chat") == 0) {
+            /* 调试/自动化：绕过 ASR 直接发一条 /chat（验证"只聊天不派活"链路）。 */
+            char text[200];
+            const cJSON *tv = cJSON_GetObjectItemCaseSensitive(root, "text");
+            const char *src = cJSON_IsString(tv) ? tv->valuestring : "";
+            copy_field(text, sizeof(text), src);
+            const bool ok = text[0] != '\0' && net_link_send_chat(text);
+            cJSON_Delete(root);
+            reply(ok ? "PROV:CHAT" : "PROV:ERR chat");
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "img") == 0) {
+            /* 调试/自动化：让 bridge 下发一张配图（name 省略 = 随机挑）。 */
+            char name[64];
+            name[0] = '\0';
+            const cJSON *nv = cJSON_GetObjectItemCaseSensitive(root, "name");
+            if (cJSON_IsString(nv) && nv->valuestring != NULL) {
+                copy_field(name, sizeof(name), nv->valuestring);
+            }
+            const bool ok = net_link_send_cmd_image(name);
+            cJSON_Delete(root);
+            reply(ok ? "PROV:IMG" : "PROV:ERR img");
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "sound") == 0) {
+            /* 调试/自动化：直接播一段触摸音效（不必真的去点屏幕），验证
+             * "短音效收尾排空 DMA 再关功放" 的修复（日志里能看到 140 ms 排空）。 */
+            char kind[16];
+            kind[0] = '\0';
+            const cJSON *kv = cJSON_GetObjectItemCaseSensitive(root, "kind");
+            if (cJSON_IsString(kv) && kv->valuestring != NULL) {
+                copy_field(kind, sizeof(kind), kv->valuestring);
+            }
+            cJSON_Delete(root);
+            if (strcmp(kind, "press") == 0) {
+                dsh_hal_audio_play(DSH_HAL_SOUND_PRESS);
+                reply("PROV:SOUND press");
+            } else if (strcmp(kind, "release") == 0) {
+                dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE);
+                reply("PROV:SOUND release");
+            } else {
+                reply("PROV:ERR bad_kind");
+            }
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "picture") == 0) {
+            /* 调试/自动化：模拟点互动菜单「图片」（内置图 + 向 bridge 要配图）。 */
+            cJSON_Delete(root);
+            pet_menu_request(PET_MENU_IMAGE);
+            reply("PROV:PICTURE");
             return false;
         }
     }

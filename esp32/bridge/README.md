@@ -38,6 +38,7 @@
 | `state-projector.mjs` | 把 dsh-pet 的完整 `PollState` 压成 `protocol.md §7` 的 14 个字段 |
 | `frames.mjs` | 扫描 `assets-out/`、组 `kind=0x01` 帧、最新覆盖式推流泵、fps 自适应 |
 | `audio.mjs` | TTS：mp3/wav → ffmpeg → 16k mono PCM16（磁盘缓存）；ASR：上行 PCM → WAV |
+| `image.mjs` | 桌面表情包 PNG → 设备能解的 JPEG（`kind=0x04` 静帧图片，`bridge/.cache/images/` 缓存）；`listMemeNames` 从合并配置 `main.memes` 取池 |
 | `dispatch.mjs` | 确认闸 + `dsh headless --json` 子进程 + NDJSON 事件 → `task{phase}`；含进度节流与结果摘要 `summarizeTaskText` |
 | `history.mjs` | 派活历史：内存最近 50 条 + `dispatch-history.jsonl` 追加写（启动回填，写盘失败不影响派活） |
 | `panel.mjs` | 派活面板：自包含 HTML（内联 CSS/JS，无外网资源）+ 表格渲染纯函数 |
@@ -319,6 +320,28 @@ esp32/assets-out/<动画名>/manifest.json
 4. **播完即停**：非循环动画（名字不含 `循环|待机|呼吸|idle`）播完停在最后一帧，下一拍状态变化再换；
 5. 读帧失败/缺失 → `toast` 提示 + 停泵，不影响其他功能。
 
+### 6.1 静帧图片（`image.mjs`，`kind=0x04`）
+
+聊天/碎碎念回复里的配图、以及设备菜单「图片」请求的桌面表情包，走**独立的二进制类型**，
+不进动画推流泵（原因见 `frame-format.md §4`）：
+
+```
+线上消息 = [u8 kind=0x04][u32 len][u32 show_ms][colorJpeg]   // 9 字节头，小端
+```
+
+转换要点（都是踩过坑的）：
+
+1. **必须显式 `-pix_fmt yuvj420p`**：PNG 输入时 ffmpeg 默认选 `yuvj444p`（4:4:4），而设备
+   ROM tjpgd 不解 4:4:4 —— 表现为 `jd_prepare 失败: 8`、设备只显示"图片解不开"。烘焙动画帧
+   本来就是 4:2:0，这里与动画对齐。
+2. **缩放必须烘焙时做完**（`scale=300:220:force_original_aspect_ratio=decrease:force_divisible_by=2`）：
+   设备端不做缩放（每帧重采样会掉帧），尺寸上限 `300×220` 与固件 `FRAME_IMAGE_MAX_*` 一致；
+   宽高都要偶数（4:2:0 的 MCU 对齐）。
+3. **体积上限 140 KB**（固件 `NET_IMAGE_BUF_SIZE`）：超限整帧丢弃；实测表情包转完 11~25 KB。
+4. **缓存键带转换版本**：改了 ffmpeg 参数要 bump `IMAGE_CACHE_VERSION`，否则会命中旧的坏格式；
+   `bridge/.cache/` 已在 `.gitignore` 里（可再生，不入库）。
+5. 设备上一张图还在展示时新图会被丢弃（不排队），日志 `上一张图还在展示，静帧图片 N B 丢弃`。
+
 ---
 
 ## 7. 派活（`dispatch.mjs`）
@@ -567,7 +590,8 @@ pet.say 变化 / bridge 自己的提示
 | `anim` | `name`, `facing?` | `POST /anim`（`surface=any`） | `state.pet.anim` 更新 → 推流或 `anim{source:"local"}` |
 | `sleep` / `wake` | — | `POST /sleep` / `/wake?pet=` | `state.pet.sleep` 变化 |
 | `work-status` | `state`（六档）或 `clear:true`；`task?` | `POST /work-status` / `DELETE` | `state.pet.work` 变化 |
-| `whisper` | `image?` | `POST /whisper` | 气泡写 `say` → 自动朗读 |
+| `whisper` | `image?` | `POST /whisper` | 气泡写 `say` → 自动朗读；回复带配图时额外下发 `kind=0x04` 静帧图片 |
+| `image` | `name?` | 从 `main.memes` 池挑一张（指定 `name` 或随机），PNG → JPEG | `kind=0x04` 全屏图片浮层（`show_ms=7000`，点一下收起） |
 | `balance` | — | `POST /balance` | `toast`（余额数值不在 §7 里，设备不展示） |
 | `weather` | — | `POST /environment?fresh=1` | `toast`：`城市 天气 温度℃` |
 | `todo` | `action: list/add/done/remove`，`text?`/`id?` | `/todos` GET/POST/PATCH/DELETE | `toast` 结果摘要 |
@@ -577,6 +601,13 @@ pet.say 变化 / bridge 自己的提示
 
 `pet`/`home` 是判断调用：dsh-pet 的"点击反应/回家"是**渲染端本地行为**，没有对应 HTTP 路由；
 bridge 用最接近的公开路由做到"PC 端有同样反应"，而不是假装成功。未知 `op` 回 `error{code:"bad_request"}`。
+
+**配图链路（M7.15）**：`chat`/`whisper` 的回复里若带 `image`（dsh-pet 的 `chatImageEnabled` /
+`whisperImageEnabled`），文字气泡照旧走 `say`，图片另外下发一条 `kind=0x04` 二进制消息。
+设备「图片」菜单同理：先本地展示内置演示图（离线可用），再发 `cmd{op:"image"}` 要一张桌面表情包，
+到达后覆盖演示图。表情包在桌面端是 384×384 PNG（100~270 KB），bridge 用 ffmpeg 等比缩进
+**300×220**、强制 `yuvj420p`、q3 转成 JPEG（约 11~25 KB），按名字缓存在 `bridge/.cache/images/`，
+第二次直接命中缓存（首转 100~300 ms）。
 
 ---
 

@@ -56,6 +56,7 @@ bool show_hit;         /**< --show-hit：把宠物可点区画成虚线框（回
     uint32_t page_hold_ms;     /**< --page-hold：单页固定值/上限（默认 10000） */
     uint32_t page_per_char_ms; /**< --page-per-char：每字毫秒，0 = 不按字数（默认 500） */
     bool font_check;       /**< --font-check：只做中文字库自检然后退出 */
+    bool picture;          /**< --picture：直接弹图片浮层（合成测试图，验证布局/遮挡/点击层） */
 } sim_options_t;
 
 /*────────────────────────────────────────────────────────────────────────────
@@ -128,6 +129,7 @@ static void print_usage(const char *argv0)
     "  --drag x1,y1,x2,y2   inject a press-move-release drag (volume slider check)\n"
            "                       the audio chip; pair with --shot to verify visually)\n"
            "  --confirm <text>     show the M5 confirm bar (verify layout/clickability)\n"
+           "  --picture            show the picture overlay (synthetic 220x220 test image)\n"
 "  --show-hit           draw the pet touch hit-area as a dashed box (screenshot aid)\n"
            "  --demo-swipe         inject a synthetic swipe-up-from-bottom (exercises the\n"
            "                       gesture path: SDL event -> HAL pointer -> LVGL indev -> Dock)\n"
@@ -195,6 +197,8 @@ static int parse_args(int argc, char **argv, sim_options_t *opt)
         opt->show_hit = true;
     } else if (strcmp(arg, "--confirm") == 0 && i + 1 < argc) {
             opt->confirm = argv[++i];
+        } else if (strcmp(arg, "--picture") == 0) {
+            opt->picture = true;
         } else if (strcmp(arg, "--dock") == 0) {
             opt->open_dock = true;
         } else if (strcmp(arg, "--settings") == 0) {
@@ -525,6 +529,88 @@ static void demo_on_dock_item(int index, void *user)
  * 主循环
  *──────────────────────────────────────────────────────────────────────────*/
 
+/*────────────────────────────────────────────────────────────────────────────
+ * --picture：图片浮层自检
+ *
+ * 固件里的图来自 JPEG 解码（ROM tjpgd），PC 模拟器没有解码器；但浮层的
+ * 布局/遮挡/点击关闭**都在共享 UI 层**，用一张合成的 RGB565A8 测试图就能
+ * 截图验收。画一张"鲸鱼头像"（渐变底 + 圆脸 + 眼睛 + 微笑弧），和桌宠主题一致。
+ *──────────────────────────────────────────────────────────────────────────*/
+#define SIM_PIC_W 220
+#define SIM_PIC_H 220
+/* RGB565A8 是**单块**连续内存：w*h*2 的彩色平面紧跟着 w*h 的 alpha 平面。
+ * 早期版本把两块拆成两个 static 数组，靠"声明相邻"赌链接器把它们排在一起 ——
+ * 截图里会出现规律的横条纹（alpha 平面读飞了），这里改成一块缓冲。 */
+static uint8_t s_sim_pic_buf[SIM_PIC_W * SIM_PIC_H * 3];
+static uint16_t *const s_sim_pic_rgb = (uint16_t *)s_sim_pic_buf;
+static uint8_t *const s_sim_pic_a8 = (uint8_t *)s_sim_pic_buf + SIM_PIC_W * SIM_PIC_H * 2;
+static lv_image_dsc_t s_sim_pic_dsc;
+
+static uint16_t sim_rgb565(int r, int g, int b)
+{
+    return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | ((b & 0xF8) >> 3));
+}
+
+static void sim_pic_put(int x, int y, uint16_t c)
+{
+    if (x < 0 || x >= SIM_PIC_W || y < 0 || y >= SIM_PIC_H) {
+        return;
+    }
+    s_sim_pic_rgb[y * SIM_PIC_W + x] = c;
+}
+
+static void sim_pic_circle(int cx, int cy, int r, uint16_t c)
+{
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            if (dx * dx + dy * dy <= r * r) {
+                sim_pic_put(cx + dx, cy + dy, c);
+            }
+        }
+    }
+}
+
+static void demo_show_picture(void)
+{
+    for (int y = 0; y < SIM_PIC_H; y++) {
+        /* 竖直渐变：0..255 混合权重 */
+        const int w = (y * 255) / (SIM_PIC_H - 1);
+        const int r = (24 * (255 - w) + 44 * w) / 255;
+        const int g = (46 * (255 - w) + 104 * w) / 255;
+        const int b = (78 * (255 - w) + 140 * w) / 255;
+        const uint16_t c = sim_rgb565(r, g, b);
+        for (int x = 0; x < SIM_PIC_W; x++) {
+            s_sim_pic_rgb[y * SIM_PIC_W + x] = c;
+            s_sim_pic_a8[y * SIM_PIC_W + x] = 255;
+        }
+    }
+    /* 圆脸 + 眼睛 + 微笑弧（屏幕坐标 y 向下：嘴角比唇心高 = 微笑） */
+    sim_pic_circle(110, 100, 62, sim_rgb565(238, 242, 248));
+    sim_pic_circle(86, 90, 10, sim_rgb565(18, 24, 38));
+    sim_pic_circle(134, 90, 10, sim_rgb565(18, 24, 38));
+    sim_pic_circle(86, 86, 3, sim_rgb565(255, 255, 255));
+    sim_pic_circle(134, 86, 3, sim_rgb565(255, 255, 255));
+    for (int dx = -34; dx <= 34; dx++) {
+        const int y = 140 - (dx * dx) / 60;
+        sim_pic_circle(110 + dx, y, 2, sim_rgb565(18, 24, 38));
+    }
+    sim_pic_circle(52, 128, 8, sim_rgb565(240, 150, 160));
+    sim_pic_circle(168, 128, 8, sim_rgb565(240, 150, 160));
+
+    s_sim_pic_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_sim_pic_dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
+    s_sim_pic_dsc.header.flags = 0;
+    s_sim_pic_dsc.header.w = SIM_PIC_W;
+    s_sim_pic_dsc.header.h = SIM_PIC_H;
+    s_sim_pic_dsc.header.stride = SIM_PIC_W * 2;
+    s_sim_pic_dsc.header.reserved_2 = 0;
+    s_sim_pic_dsc.data_size = (uint32_t)sizeof(s_sim_pic_buf);
+    s_sim_pic_dsc.data = s_sim_pic_buf;
+    s_sim_pic_dsc.reserved = NULL;
+    s_sim_pic_dsc.reserved_2 = NULL;
+    ui_stage_show_picture(&s_sim_pic_dsc, 0);
+}
+
 static int run_headless(const sim_options_t *opt)
 {
     dsh_hal_log(DSH_HAL_LOG_INFO, "sim", "headless capture: %u frames -> %s", (unsigned)opt->frames,
@@ -815,6 +901,9 @@ int main(int argc, char **argv)
     }
     if (opt.open_settings) {
         demo_open_settings();
+    }
+    if (opt.picture) {
+        demo_show_picture();
     }
 
     const int rc = headless ? run_headless(&opt) : run_windowed(&opt);

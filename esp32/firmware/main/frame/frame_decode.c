@@ -179,7 +179,7 @@ static UINT jd_output(JDEC *jd, void *bitmap, JRECT *rect)
  * @return true 成功。
  */
 static bool decode_one(const uint8_t *jpeg, size_t len, uint16_t *rgb565, uint8_t *a8, uint16_t *out_w,
-                       uint16_t *out_h)
+                       uint16_t *out_h, uint16_t max_w, uint16_t max_h)
 {
     JDEC jd;
     jd_ctx_t ctx = {
@@ -207,9 +207,9 @@ static bool decode_one(const uint8_t *jpeg, size_t len, uint16_t *rgb565, uint8_
     /* 输出尺寸按降采样档位换算：ceil(w / 2^scale) */
     const uint16_t ow = (uint16_t)((jd.width + (1u << FRAME_SCALE) - 1) >> FRAME_SCALE);
     const uint16_t oh = (uint16_t)((jd.height + (1u << FRAME_SCALE) - 1) >> FRAME_SCALE);
-    if (ow == 0 || oh == 0 || ow > FRAME_OUT_W || oh > FRAME_OUT_H) {
-        ESP_LOGW(TAG, "帧尺寸 %ux%u 超出缓冲上限（%ux%u）", (unsigned)ow, (unsigned)oh,
-                 (unsigned)FRAME_OUT_W, (unsigned)FRAME_OUT_H);
+    if (ow == 0 || oh == 0 || ow > max_w || oh > max_h) {
+        ESP_LOGW(TAG, "图像尺寸 %ux%u 超出缓冲上限（%ux%u）", (unsigned)ow, (unsigned)oh, (unsigned)max_w,
+                 (unsigned)max_h);
         return false;
     }
     ctx.out_w = ow;
@@ -370,7 +370,7 @@ static bool render_pair(const uint8_t *color, size_t color_len, const uint8_t *m
     uint8_t *alpha = NULL;
 
     const int64_t t0 = esp_timer_get_time();
-    if (!decode_one(color, color_len, (uint16_t *)slot->buf, NULL, &ow, &oh)) {
+    if (!decode_one(color, color_len, (uint16_t *)slot->buf, NULL, &ow, &oh, FRAME_OUT_W, FRAME_OUT_H)) {
         s_stats.errors++;
         goto done;
     }
@@ -378,7 +378,7 @@ static bool render_pair(const uint8_t *color, size_t color_len, const uint8_t *m
     /* 遮罩平面紧跟在彩色平面之后（RGB565A8 的布局就是这样） */
     const int64_t tmask = esp_timer_get_time();
     alpha = slot->buf + (size_t)ow * oh * 2;
-    if (s_mask_tmp == NULL || !decode_one(mask, mask_len, NULL, s_mask_tmp, &mw, &mh)) {
+    if (s_mask_tmp == NULL || !decode_one(mask, mask_len, NULL, s_mask_tmp, &mw, &mh, FRAME_OUT_W, FRAME_OUT_H)) {
         s_stats.errors++;
         goto done;
     }
@@ -643,4 +643,93 @@ void frame_decode_get_stats(frame_decode_stats_t *out)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     *out = s_stats;
     xSemaphoreGive(s_lock);
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 静帧图片（聊天/碎碎念配图、内置演示图）
+ *
+ * 与动画帧的区别：
+ *   - **不透明**：没有遮罩 JPEG，A8 平面直接填 255（图片都是实心表情包，方图）；
+ *   - **常驻**：解码进单独的 PSRAM 缓冲，不被下一帧动画覆盖 —— 图片浮层要一直显示到
+ *     用户点走/超时，而动画槽是"最新覆盖"的；
+ *   - **上限 300x220**：比动画槽（280x168）大，够铺满 320x240 屏且不溢出。
+ *     按宽度等比烘焙（bridge 侧 ffmpeg 缩放），设备不做缩放（缩放会让 LVGL 每帧
+ *     重新采样，真机掉帧）。
+ *
+ * 线程模型：只允许 LVGL 任务调用（解码 ~30-80 ms 会阻塞渲染，图片是低频动作，
+ * 一次卡顿可接受；放解码任务里反而要再做一套跨任务缓冲所有权）。
+ *──────────────────────────────────────────────────────────────────────────*/
+
+#define FRAME_IMAGE_MAX_W 300
+#define FRAME_IMAGE_MAX_H 220
+static uint8_t *s_img_buf;          /**< PSRAM：RGB565(w*h*2) + A8(w*h) */
+static lv_image_dsc_t s_img_dsc;    /**< 常驻描述符（LVGL 长期持有指针） */
+
+bool frame_decode_image(const uint8_t *jpeg, size_t len, const lv_image_dsc_t **dsc_out, uint16_t *w_out,
+                        uint16_t *h_out)
+{
+    if (!s_ready || jpeg == NULL || len < 4) {
+        return false;
+    }
+    if (s_img_buf == NULL) {
+        const size_t bytes = (size_t)FRAME_IMAGE_MAX_W * FRAME_IMAGE_MAX_H * 3;
+        s_img_buf = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_img_buf == NULL) {
+            ESP_LOGE(TAG, "静帧图片缓冲分配失败（%u 字节 PSRAM）", (unsigned)bytes);
+            return false;
+        }
+    }
+
+    const int64_t t0 = esp_timer_get_time();
+    uint16_t w = 0;
+    uint16_t h = 0;
+    /**
+     * 必须与动画解码互斥，借用生产者锁 s_prod。
+     *
+     * ROM tjpgd 的工作池 s_jd_pool 是**全进程一份**：jd_prepare 把解析状态写进去，
+     * jd_decomp 再接着用它。如果这中间解码任务（24 fps 帧解码）插进来跑了另一张
+     * JPEG，工作池就被踩坏 —— 实测症状正是「jd_prepare 成功、jd_decomp 返回 6」，
+     * 且每次点图片都复现。静帧图片是低频一次性操作，这里排队等一帧解码（几十 ms）
+     * 完全可接受；反过来，让图片解码先拿锁，解码任务也只是延后一帧。
+     */
+    if (xSemaphoreTake(s_prod, portMAX_DELAY) != pdTRUE) {
+        ESP_LOGW(TAG, "静帧图片解码拿不到解码锁，放弃这次图片");
+        return false;
+    }
+    const bool decoded =
+            decode_one(jpeg, len, (uint16_t *)s_img_buf, NULL, &w, &h, FRAME_IMAGE_MAX_W, FRAME_IMAGE_MAX_H);
+    xSemaphoreGive(s_prod);
+    if (!decoded) {
+        s_stats.errors++;
+        ESP_LOGW(TAG, "静帧图片解码失败（%u 字节）", (unsigned)len);
+        return false;
+    }
+    /* 不透明图片：A8 平面全 255（LVGL RGB565A8 的 alpha 平面紧跟在彩色平面后） */
+    memset(s_img_buf + (size_t)w * h * 2, 0xFF, (size_t)w * h);
+
+    s_img_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_img_dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
+    s_img_dsc.header.flags = 0;
+    s_img_dsc.header.w = w;
+    s_img_dsc.header.h = h;
+    s_img_dsc.header.stride = (uint32_t)w * 2;
+    s_img_dsc.header.reserved_2 = 0;
+    s_img_dsc.data_size = (uint32_t)((size_t)w * h * 3);
+    s_img_dsc.data = s_img_buf;
+    s_img_dsc.reserved = NULL;
+    s_img_dsc.reserved_2 = NULL;
+
+    const uint32_t ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+    ESP_LOGI(TAG, "静帧图片解码：%ux%u，%u 字节 → %u ms（不透明 RGB565A8）", (unsigned)w, (unsigned)h,
+             (unsigned)len, (unsigned)ms);
+    if (dsc_out != NULL) {
+        *dsc_out = &s_img_dsc;
+    }
+    if (w_out != NULL) {
+        *w_out = w;
+    }
+    if (h_out != NULL) {
+        *h_out = h;
+    }
+    return true;
 }

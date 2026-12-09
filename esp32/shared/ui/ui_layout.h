@@ -49,12 +49,14 @@
 #define UI_DOCK_CLOSED_Y HAL_DISPLAY_HEIGHT
 #define UI_DOCK_ANIM_MS 220
 
-/* Dock 网格：4 列 x 3 行，11 个条目（最后一行 3 个） */
-#define UI_DOCK_ITEM_W 66
+/* Dock 网格：5 列 x 3 行，14 个条目（最后一行 4 个）。
+ * 11 项时是 4x66px；加了 对话/碎碎念/图片 后必须更紧凑：
+ * 5*52 + 4*5 = 280 ≤ 网格宽 282，3 行 3*38+2*5 = 124 ≤ 网格高 126。 */
+#define UI_DOCK_ITEM_W 52
 #define UI_DOCK_ITEM_H 38
-#define UI_DOCK_GRID_GAP 6
+#define UI_DOCK_GRID_GAP 5
 #define UI_DOCK_GRID_X 11
 #define UI_DOCK_GRID_Y 44
-#define UI_DOCK_ITEM_COUNT 11
+#define UI_DOCK_ITEM_COUNT 14
 
 #endif /* DSH_PET_SHARED_UI_LAYOUT_H */

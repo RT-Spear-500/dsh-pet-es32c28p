@@ -665,6 +665,22 @@ static uint8_t *s_bin_buf;      /**< PSRAM，net_link_start() 分配 */
 static uint32_t s_bin_written;  /**< 已拷进 s_bin_buf 的字节数 */
 static bool s_bin_overflow;     /**< 本帧超缓冲上限，只计数不解码 */
 
+/* ── 静帧图片（聊天/碎碎念配图，二进制 kind=0x04）────────────────────────────
+ * 布局见 docs/protocol.md §5：
+ *   [0] kind=0x04  [1..4] len(u32 LE)  [5..8] show_ms(u32 LE)  [9..] color JPEG
+ * 与动画帧分开走：图片是**一次性展示**，不该进动画解码槽（那里会被下一帧覆盖），
+ * 也不占 frame_decode 的双缓冲。net_task 收满一帧就拷进 s_img_buf，LVGL 任务取走后
+ * 解码 + 全屏浮层展示；解码期间再来新图直接丢（图片不是流，丢一张无感）。 */
+#define NET_IMAGE_KIND 0x04
+#define NET_IMAGE_HEADER_LEN 9
+#define NET_IMAGE_BUF_SIZE (140 * 1024)
+static uint8_t *s_img_buf;          /**< PSRAM，net_link_start() 分配 */
+static SemaphoreHandle_t s_img_lock;
+static size_t s_img_len;            /**< 最近一张图的字节数（JPEG） */
+static uint32_t s_img_show_ms;      /**< 请求的展示时长（0 = 设备默认） */
+static bool s_img_ready;            /**< 有新图待 LVGL 任务取 */
+static bool s_img_busy;             /**< LVGL 任务正在解码/展示，此时新图丢弃 */
+
 /** 一帧二进制消息收完：统计 + 整帧交给解码器（定义在文件后部）。 */
 static void bin_frame_done(void);
 
@@ -686,6 +702,9 @@ static volatile bool s_cmd_pending;
 static uint32_t s_pong_logged; /**< pong 日志节流计数（诊断用） */
 static int64_t s_ping_sent_us; /**< 最近一次 ping 发出时刻；0 = 没有在等 pong */
 static char s_cmd_op[16];
+static char s_cmd_name[64];      /**< cmd 的可选 args.name（目前只有 image 用） */
+static volatile bool s_chat_pending;
+static char s_chat_text[320];   /**< 聊天文本：ASR 一句最多 100 码点，320 B 够 */
 
 bool net_link_send_cmd(const char *op)
 {
@@ -694,7 +713,35 @@ bool net_link_send_cmd(const char *op)
     }
     strncpy(s_cmd_op, op, sizeof(s_cmd_op) - 1);
     s_cmd_op[sizeof(s_cmd_op) - 1] = '\0';
+    s_cmd_name[0] = '\0';
     s_cmd_pending = true;
+    return true;
+}
+
+bool net_link_send_cmd_image(const char *name)
+{
+    if (!s_status.ws_connected) {
+        return false;
+    }
+    strncpy(s_cmd_op, "image", sizeof(s_cmd_op) - 1);
+    s_cmd_op[sizeof(s_cmd_op) - 1] = '\0';
+    s_cmd_name[0] = '\0';
+    if (name != NULL && name[0] != '\0') {
+        strncpy(s_cmd_name, name, sizeof(s_cmd_name) - 1);
+        s_cmd_name[sizeof(s_cmd_name) - 1] = '\0';
+    }
+    s_cmd_pending = true;
+    return true;
+}
+
+bool net_link_send_chat(const char *text)
+{
+    if (text == NULL || text[0] == '\0' || !s_status.ws_connected) {
+        return false;
+    }
+    strncpy(s_chat_text, text, sizeof(s_chat_text) - 1);
+    s_chat_text[sizeof(s_chat_text) - 1] = '\0';
+    s_chat_pending = true;
     return true;
 }
 
@@ -711,8 +758,34 @@ static void flush_pending_cmd(void)
     }
     cJSON_AddStringToObject(root, "t", "cmd");
     cJSON_AddStringToObject(root, "op", s_cmd_op);
+    if (s_cmd_name[0] != '\0') {
+        cJSON *args = cJSON_AddObjectToObject(root, "args");
+        if (args != NULL) {
+            cJSON_AddStringToObject(args, "name", s_cmd_name);
+        }
+    }
     if (ws_send_json(root)) {
-        ESP_LOGI(TAG, "上行命令：cmd op=%s", s_cmd_op);
+        ESP_LOGI(TAG, "上行命令：cmd op=%s%s%s", s_cmd_op, s_cmd_name[0] ? " name=" : "",
+                 s_cmd_name[0] ? s_cmd_name : "");
+    }
+    cJSON_Delete(root);
+}
+
+/** 把待发的聊天文本写出去（只能在 net_task 里调用；协议 §4 chat）。 */
+static void flush_pending_chat(void)
+{
+    if (!s_chat_pending) {
+        return;
+    }
+    s_chat_pending = false;
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return;
+    }
+    cJSON_AddStringToObject(root, "t", "chat");
+    cJSON_AddStringToObject(root, "text", s_chat_text);
+    if (ws_send_json(root)) {
+        ESP_LOGI(TAG, "上行聊天：chat「%s」", s_chat_text);
     }
     cJSON_Delete(root);
 }
@@ -1361,6 +1434,7 @@ static void ws_session_once(void) {
 
         /* 把 LVGL 任务排队的上行命令发出去（必须在 net_task 上下文里写） */
         flush_pending_cmd();
+        flush_pending_chat();
         /* M5 上行：录音分片 → （环空后）asr_commit → dispatch。
          * 每轮最多发几片，保证下行（帧/心跳）始终有机会被读到。 */
         flush_pending_audio();
@@ -1506,6 +1580,42 @@ static void send_frame_ack(uint32_t seq)
     cJSON_Delete(root);
 }
 
+/** 处理一帧 kind=0x04 静帧图片：校验头 → 拷进 s_img_buf → 等 LVGL 任务取走。 */
+static void handle_image_message(void)
+{
+    if (s_bin_overflow || s_bin_written != s_bin_total || s_bin_total < NET_IMAGE_HEADER_LEN) {
+        ESP_LOGW(TAG, "静帧图片帧不完整（%u/%u B），丢弃", (unsigned)s_bin_written, (unsigned)s_bin_total);
+        return;
+    }
+    uint32_t len = 0;
+    uint32_t show_ms = 0;
+    memcpy(&len, s_bin_buf + 1, sizeof(len));
+    memcpy(&show_ms, s_bin_buf + 5, sizeof(show_ms));
+    if (len == 0 || (size_t)NET_IMAGE_HEADER_LEN + len != s_bin_total || len > NET_IMAGE_BUF_SIZE) {
+        ESP_LOGW(TAG, "静帧图片长度异常（declared=%u total=%u），丢弃", (unsigned)len, (unsigned)s_bin_total);
+        return;
+    }
+    if (s_img_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_img_lock, portMAX_DELAY);
+    const bool busy = s_img_busy;
+    if (!busy) {
+        memcpy(s_img_buf, s_bin_buf + NET_IMAGE_HEADER_LEN, len);
+        s_img_len = len;
+        s_img_show_ms = show_ms;
+        s_img_ready = true;
+    }
+    xSemaphoreGive(s_img_lock);
+    if (busy) {
+        /* 图片不是流：解码/展示期间再来一张，丢新的比排队更合理（用户不会连点两次看两张图）。 */
+        ESP_LOGW(TAG, "上一张图还在展示，静帧图片 %u B 丢弃", (unsigned)len);
+    } else {
+        ESP_LOGI(TAG, "静帧图片：收到 %u B JPEG，展示 %u ms（kind=0x%02X）", (unsigned)len,
+                 (unsigned)(show_ms == 0 ? 6000 : show_ms), NET_IMAGE_KIND);
+    }
+}
+
 /** 一帧二进制消息收完：按 kind 分发（动画帧交解码器 / PCM 分片交音频环）。 */
 static void bin_frame_done(void)
 {
@@ -1513,6 +1623,11 @@ static void bin_frame_done(void)
      * 单独出分支是因为后面的统计/解码/ack 全是动画帧专用的。 */
     if (s_bin_kind == PCM_CHUNK_KIND) {
         handle_pcm_chunk();
+        return;
+    }
+    /* kind=0x04：静帧图片 —— 一次性展示，不进 frame_decode 的动画双缓冲。 */
+    if (s_bin_kind == NET_IMAGE_KIND) {
+        handle_image_message();
         return;
     }
 
@@ -1548,6 +1663,38 @@ static void bin_frame_done(void)
     }
 }
 
+bool net_link_take_image(const uint8_t **jpeg, size_t *len, uint32_t *show_ms)
+{
+    if (s_img_lock == NULL || jpeg == NULL || len == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_img_lock, portMAX_DELAY);
+    bool got = s_img_ready && !s_img_busy;
+    if (got) {
+        s_img_ready = false;
+        s_img_busy = true;
+        *jpeg = s_img_buf;
+        *len = s_img_len;
+        if (show_ms != NULL) {
+            *show_ms = s_img_show_ms;
+        }
+    }
+    xSemaphoreGive(s_img_lock);
+    return got;
+}
+
+void net_link_image_release(void)
+{
+    if (s_img_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_img_lock, portMAX_DELAY);
+    /* 释放时清 pending：解码失败/展示结束都不该把旧图再放一遍 */
+    s_img_busy = false;
+    s_img_ready = false;
+    xSemaphoreGive(s_img_lock);
+}
+
 esp_err_t net_link_start(void) {
     if (s_started) {
         return ESP_OK;
@@ -1567,6 +1714,21 @@ esp_err_t net_link_start(void) {
         s_bin_buf = heap_caps_malloc(NET_BIN_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (s_bin_buf == NULL) {
             ESP_LOGE(TAG, "帧负载缓冲分配失败（%d KB PSRAM）", NET_BIN_BUF_SIZE / 1024);
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    /* 静帧图片缓冲 + 邮箱锁（只分配一次） */
+    if (s_img_lock == NULL) {
+        s_img_lock = xSemaphoreCreateMutex();
+        if (s_img_lock == NULL) {
+            ESP_LOGE(TAG, "静帧图片互斥量创建失败");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    if (s_img_buf == NULL) {
+        s_img_buf = heap_caps_malloc(NET_IMAGE_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_img_buf == NULL) {
+            ESP_LOGE(TAG, "静帧图片缓冲分配失败（%d KB PSRAM）", NET_IMAGE_BUF_SIZE / 1024);
             return ESP_ERR_NO_MEM;
         }
     }

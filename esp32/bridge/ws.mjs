@@ -11,7 +11,8 @@
  * - `hello` 必须 2 秒内到达，随后 `welcome` 带完整状态快照；
  * - 心跳：设备每 5s 发 `ping`，bridge 15s 收不到任何消息即判死；
  * - 文本消息统一 `{t}` 信封，未知 `t` 忽略（前向兼容）；
- * - 二进制：`kind=0x01` 帧、`kind=0x02` PCM 播放分片、`kind=0x03` 上行录音分片；
+ * - 二进制：`kind=0x01` 帧、`kind=0x02` PCM 播放分片、`kind=0x03` 上行录音分片、
+ *   `kind=0x04` 静帧图片（聊天的配图/碎碎念的表情包，见 image.mjs）；
  * - 弱端流控：帧最新覆盖（不排队）、音频分片滑动窗口 + `audio_ack`、自适应 maxfps（15/12/8）。
  *
  * @module bridge/ws
@@ -22,6 +23,7 @@ import { createServer } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { buildPcmChunk, splitPcmChunks } from './audio.mjs';
 import { FPS_TIERS } from './frames.mjs';
+import { buildImageMessage, getMemeJpeg, IMAGE_HEADER_BYTES, pickMemeName } from './image.mjs';
 import { summarizeTaskText, TASK_RESULT_SUMMARY_MAX_CP } from './dispatch.mjs';
 import { renderPanelHtml } from './panel.mjs';
 
@@ -406,6 +408,43 @@ export function createBridgeWsServer(opts) {
     }
   }
 
+  /**
+   * 把桌面表情包转成 kind=0x04 静帧图片并下发给设备。
+   *
+   * 为什么是"发完文字再发图"而不是把图塞进 say：设备的 say 是纯文本气泡，
+   * 图片走单独的二进制消息 + 全屏浮层（点一下就收起）。聊天/碎碎念的回复里
+   * 带 image 字段时才调用；失败只记日志（设备仍显示内置演示图或上一条）。
+   *
+   * @param {object} session - WS 会话（有 sendBinary/sendJson）
+   * @param {string} name - 表情包名
+   * @param {string} [why='配图'] - 日志用来源标记
+   */
+  async function sendPicture(session, name, why = '配图') {
+    if (typeof name !== 'string' || name === '') return false;
+    const jpeg = await getMemeJpeg(name, { baseUrl: dsh.baseUrl, ffmpeg: config.ffmpeg, log });
+    if (jpeg === null) {
+      try {
+        session.sendJson({ t: 'toast', text: `配图不可用：${clip(name, 24)}`, level: 'warn' });
+      } catch {
+        /* 连接已关：提示发不出去就别再往上抛，调用方只关心 false */
+      }
+      return false;
+    }
+    const buf = buildImageMessage(jpeg);
+    if (!session.sendBinary(buf)) {
+      log.warn('配图下发失败（连接不可写/缓冲满）', { session: session.id, name });
+      return false;
+    }
+    log.info('下发配图', {
+      session: session.id,
+      name,
+      why,
+      jpegBytes: jpeg.length,
+      messageBytes: IMAGE_HEADER_BYTES + jpeg.length,
+    });
+    return true;
+  }
+
   /** 处理 chat：转发给 dsh-pet /chat；回复写进 say 叶子后由状态推回（不在桥上重复发）。 */
   async function handleChat(session, msg) {
     const text = typeof msg.text === 'string' ? msg.text.trim() : '';
@@ -420,8 +459,20 @@ export function createBridgeWsServer(opts) {
     session.sendJson({ t: 'toast', text: '已发给 DSH…', level: 'info' });
     try {
       const reply = await dsh.chat(text);
-      log.info('对话完成', { session: session.id, chars: Array.from(text).length, replyChars: Array.from(reply.text).length });
-      // 回复已由 dsh-pet 写进 pets.<id>.say，下一次 /state 长轮询会把它推给所有设备
+      log.info('对话完成', {
+        session: session.id,
+        chars: Array.from(text).length,
+        replyChars: Array.from(reply.text).length,
+        hasImage: typeof reply.image === 'string' && reply.image !== '',
+      });
+      // 回复已由 dsh-pet 写进 pets.<id>.say，下一次 /state 长轮询会把它推给所有设备；
+      // 配图（如果有）单独走二进制 kind=0x04，不阻塞文字气泡。
+      if (typeof reply.image === 'string' && reply.image !== '') {
+        // 配图失败不影响文字回复：只记日志（sendPicture 内部已吞掉转换/下载错误）
+        void sendPicture(session, reply.image, 'chat').catch((error) => {
+          log.warn('聊天配图下发异常', { error: error instanceof Error ? error.message : String(error) });
+        });
+      }
     } catch (error) {
       const mapped = mapDshError(error);
       session.fail(mapped.code, mapped.msg);
@@ -610,7 +661,26 @@ export function createBridgeWsServer(opts) {
         }
         case 'whisper': {
           const image = typeof args.image === 'string' ? args.image : undefined;
-          await dsh.whisper(image === undefined ? {} : { image });
+          const reply = await dsh.whisper(image === undefined ? {} : { image });
+          log.info('碎碎念完成', {
+            session: session.id,
+            replyChars: Array.from(reply.text).length,
+            hasImage: typeof reply.image === 'string' && reply.image !== '',
+          });
+          // 桌面版把配图渲染在气泡里；设备版把同一张图全屏浮层展示（kind=0x04）
+          if (typeof reply.image === 'string' && reply.image !== '') {
+            await sendPicture(session, reply.image, 'whisper');
+          }
+          break;
+        }
+        case 'image': {
+          /* 设备「图片」菜单：先本地展示内置演示图，再到这里要一张桌面表情包。
+           * args.name 可指定（调试/自动化用），缺省随机 —— 与桌面版「配图」菜单同池。 */
+          const wanted = typeof args.name === 'string' && args.name.trim() !== '' ? args.name.trim() : null;
+          const name = wanted ?? pickMemeName(getConfig);
+          if (name === null) throw new BadCmd('配置里没有可用表情包（memes 为空）');
+          const ok = await sendPicture(session, name, 'menu');
+          if (!ok) throw new BadCmd(`配图下发失败：${clip(name, 24)}`);
           break;
         }
         case 'balance':

@@ -150,12 +150,31 @@ const local_anim_t *pet_menu_pick(pet_menu_item_t item)
 
 const char *pet_menu_hint(pet_menu_item_t item)
 {
+    if (item == PET_MENU_CHAT) {
+        return "这次只聊天，不派活";
+    }
+    if (item == PET_MENU_WHISPER) {
+        return "让我碎碎念一下…";
+    }
+    if (item == PET_MENU_IMAGE) {
+        return "给你看张图";
+    }
     const menu_cat_t *cat = cat_of(item);
     return (cat != NULL) ? cat->hint : NULL;
 }
 
 const char *pet_menu_name(pet_menu_item_t item)
 {
+    /* 不是"动作分类"的条目：给日志/气泡一个可读名字 */
+    switch (item) {
+    case PET_MENU_SLEEP: return "睡觉";
+    case PET_MENU_WAKE: return "醒来";
+    case PET_MENU_CHAT: return "对话";
+    case PET_MENU_WHISPER: return "碎碎念";
+    case PET_MENU_IMAGE: return "图片";
+    case PET_MENU_SETTINGS: return "设置";
+    default: break;
+    }
     const menu_cat_t *cat = cat_of(item);
     return (cat != NULL) ? cat->name : "";
 }

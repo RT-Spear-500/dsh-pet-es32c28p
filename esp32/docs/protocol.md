@@ -66,7 +66,7 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
 | `ping` | `ts` | 心跳，`ts` 为设备毫秒时钟 |
 | `chat` | `text` | 用户在设备上输入/说出的**一句话**，转给 DSH 聊天（不需要派活授权） |
 | `dispatch` | `task`, `confirm`(bool) | 派活。`confirm` 是用户是否在屏幕上按了 ✓。**bridge 必须校验 `confirm === true` 才真正启动子进程**，否则只回一个 `task{phase:"need_confirm"}` |
-| `cmd` | `op`, `args` | 调 dsh-pet 的菜单动作。`op` ∈ `pet`/`anim`/`sleep`/`wake`/`work-status`/`whisper`/`balance`/`weather`/`todo`/`display`/`home` |
+| `cmd` | `op`, `args` | 调 dsh-pet 的菜单动作。`op` ∈ `pet`/`anim`/`sleep`/`wake`/`work-status`/`whisper`/`balance`/`weather`/`todo`/`display`/`home`/`image`（`args.name` 可选，缺省随机） |
 | `frame_ack` | `seq`, `decode_ms` | 帧解码完成回报，bridge 用它做自适应降档 |
 | `audio_ack` | `seq` | PCM 分片播完 |
 | `asr_commit` | `dur_ms` | 录音结束，bridge 把累计的 PCM 合并成 WAV 送 `/voice/hear` |
@@ -93,6 +93,21 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
 bridge → 设备的**二进制**消息：
 - `kind = 0x01` 帧（布局见 `docs/frame-format.md` §4）
 - `kind = 0x02` PCM 播放分片：`[u8 kind][u32 seq][u16 rate][u8 ch][u8 bits][u32 len][int16 pcm…]`
+- `kind = 0x04` **静帧图片**（M7.15：聊天/碎碎念的配图、菜单「图片」的桌面表情包），小端：
+
+  ```
+  偏移  类型   字段
+  0     u8     kind = 0x04
+  1     u32    len           // 彩色 JPEG 字节数（设备上限 140 KB）
+  5     u32    show_ms       // 设备自动收起时长；0 = 设备默认 6000 ms
+  9     …      colorJpeg[len]
+  ```
+
+  设备收下后解到**独立**的 RGB565A8 缓冲（上限 300×220，不缩放、不参与动画双缓冲），
+  以全屏浮层展示：点一下立刻收起，到 `show_ms` 自动收起。**不透明 JPEG**（无 A8 遮罩），
+  bridge 侧先把表情包 PNG 等比缩进 300×220 并强制 `yuvj420p` 再发 —— 设备 ROM tjpgd
+  不支持 4:4:4，PNG 直转 JPEG 默认会选 4:4:4，表现为 `jd_prepare` 失败（见 bring-up §25.3）。
+  静帧图片是低频一次性操作，**不进 fps 自适应、不与动画帧共享解码池并发**。
 
 ### 5.1 `task` 的进度与结果（派活回馈契约）
 

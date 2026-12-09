@@ -185,6 +185,44 @@ size_t net_link_audio_pending(void);
  */
 bool net_link_send_dispatch(const char *task, bool confirm);
 
+/*────────────────────────────────────────────────────────────────────────────
+ * M7.15：对话（不派活）/ 碎碎念 / 配图
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/**
+ * @brief 发一条 `{"t":"chat","text":...}`：只聊天，不派活（协议 §4）。
+ *
+ * 桌面版「对话」菜单走的是 DSH `/chat`：回复写回宠物气泡，聊天记录与派活会话是
+ * 分开的。设备端的「对话（不干活）」菜单先用一句话把模式打开，下一次按住说话
+ * 识别出来的文本就**只**走本函数，不弹确认条、不进派活流程。
+ *
+ * @return false 表示当前没连上（调用方应给本地反馈）
+ */
+bool net_link_send_chat(const char *text);
+
+/**
+ * @brief 发 `{"t":"cmd","op":"image","args":{"name":"..."}}`：让 bridge 下发一张配图。
+ *
+ * @param name 表情包名（桌面版 meme key，空/NULL = 让 bridge 随机挑）
+ */
+bool net_link_send_cmd_image(const char *name);
+
+/**
+ * @brief 取走一张待展示的静帧图片（kind=0x04，LVGL 任务调用）。
+ *
+ * 成功返回后 `*jpeg` 指向 PSRAM 图片缓冲，**有效期到 {@link net_link_image_release}**；
+ * 取走期间新图会被丢弃（图片是一次性展示，不需要排队）。
+ *
+ * @param jpeg     [out] JPEG 起址
+ * @param len      [out] JPEG 字节数
+ * @param show_ms  [out] bridge 建议的展示时长（0 = 设备默认 6000 ms）
+ * @return true 有图可取
+ */
+bool net_link_take_image(const uint8_t **jpeg, size_t *len, uint32_t *show_ms);
+
+/** @brief 释放静帧图片邮箱（解码/展示完成后调用；清掉 busy 让下一张能进来）。 */
+void net_link_image_release(void);
+
 #ifdef __cplusplus
 }
 #endif

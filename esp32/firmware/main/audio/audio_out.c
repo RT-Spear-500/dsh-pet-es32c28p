@@ -88,6 +88,21 @@ static volatile int s_volume = AUDIO_DEFAULT_VOLUME; /**< 用户目标音量（0
 static bool s_muted = false;                    /**< 用户静音开关（NVS 持久化在 hal_esp32.c） */
 static int32_t s_gain_q15 = 32768;              /**< 当前生效的软件增益 Q15（1.0 = 32768） */
 static bool s_out_active;                       /**< 音频任务是否正在出声（起播吸附 / 中途斜坡） */
+/**
+ * 刚播完一个**短音效**（press/release）：收尾前必须把 I2S DMA 排空再关功放。
+ *
+ * 【为什么】I2S TX 是 8×256 帧的 DMA 环形缓冲 = **128 ms**。esp_codec_dev_write()
+ * 只保证"写进 DMA"，不保证"已经出声"；音效短（松手"哒"只有 108 ms，比 DMA 还短），
+ * 写完最后一字节时整段音频仍在 DMA 里没播。若这一拍就 set_out_mute(true)（拉
+ * PA 使能脚），**用户听到的松手音就只剩开头几毫秒、甚至完全没声** —— 实测用户
+ * 反馈"松手音播放不完整"就是这条路径。
+ * 修法：音效结束后再写 140 ms 静音（> DMA 128 ms），把音频尾巴顶出 DMA，最后
+ * 才允许 mute —— 被切掉的只是补的静音。
+ */
+static bool s_snd_drain;                        /**< 有短音效刚结束，收尾前要排空 DMA */
+#define AUDIO_DMA_DRAIN_MS 140                  /**< 8×256 帧 = 128 ms，再留 12 ms 余量 */
+#define AUDIO_DRAIN_LOG_LIMIT 8                 /**< 这条日志每次点击都会打，前几次留证后收敛 */
+static uint32_t s_drain_logs;
 
 /* 软件音量工具（定义在播放路径之前，init 里也要用） */
 static int32_t volume_to_gain_q15(int volume);
@@ -764,6 +779,7 @@ static void audio_task(void *arg)
                         s_press_us = esp_timer_get_time();
                     }
                     play_one(&s_snd[which]);
+                    s_snd_drain = true; /* 收尾前把 DMA 排空，别把音尾 mute 掉 */
                 }
                 continue;
             }
@@ -787,6 +803,7 @@ static void audio_task(void *arg)
                                  (long long)((esp_timer_get_time() - s_press_us) / 1000), (unsigned)press_ms);
                     }
                     play_one(&s_snd[AUDIO_SND_RELEASE]);
+                    s_snd_drain = true;
                 }
                 continue;
             }
@@ -814,7 +831,26 @@ static void audio_task(void *arg)
             }
         }
 
-        /* 没活了：关功放（空闲底噪），并给这一段流式播放收尾打一行日志 */
+        /* 没活了：**先排空 DMA 再关功放**（短音效的尾巴还在 DMA 里，见 s_snd_drain 说明） */
+        if (s_snd_drain && output_on) {
+            s_snd_drain = false;
+            int16_t silence[256 * AUDIO_CHANNELS] = {0};
+            const uint32_t gen0 = s_gen;
+            uint32_t written_ms = 0;
+            while (written_ms < AUDIO_DMA_DRAIN_MS) {
+                /* 用户又点了一下/松手音排队了：立刻让位给新音效，别为旧尾巴拖延迟 */
+                if (s_gen != gen0 || s_want >= 0 || s_want_release) {
+                    break;
+                }
+                esp_codec_dev_write(s_dev, silence, (int)sizeof(silence));
+                written_ms += (uint32_t)(1000u * 256u / AUDIO_SAMPLE_RATE);
+            }
+            if (s_drain_logs < AUDIO_DRAIN_LOG_LIMIT) {
+                s_drain_logs++;
+                ESP_LOGI(TAG, "音效收尾：补 %u ms 静音排空 I2S DMA，再关功放（否则音尾被 mute 切掉）",
+                         (unsigned)written_ms);
+            }
+        }
         s_out_active = false;
         if (output_on) {
             esp_codec_dev_set_out_mute(s_dev, true);
