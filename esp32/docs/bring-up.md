@@ -2353,3 +2353,64 @@ idf.py -p COM3 flash
 ```
 
 固件 `0x263590`（第 21 批 `0x2632d0`；分项计时 + 统计窗口 + 自适应帧率共 +704 B）。
+
+## 第 23 批 · 长回复"文字截断、语音完整"（2026-12-09）
+
+用户反馈："当回复消息较长时，文字会被截断，但语音能完整播报。"
+
+### 23.1 根因：设备侧语音事件队列的文本缓冲只有 112 B
+
+派活结果走的是这条链路：
+
+```
+bridge dispatch → summarizeTaskText()（上限 TASK_RESULT_SUMMARY_MAX_CP = 100 码点）
+   ├─ → WS `task{phase:'done', text}` → 设备 net_link → push_voice_event()
+   │        → net_voice_event_t.text[112]  ← ★ 这里截断
+   │        → main.c bubble_show(ev->text) → 气泡（可分页）
+   └─ → audio.speakToPcm(完整摘要) → TTS 下发 PCM → 语音（完整）
+```
+
+`net_voice_event_t.text` 只有 **112 B**（≈37 个汉字），而桥上限是 **100 码点**
+（100 汉字 = 300 B，全 emoji 也有 400 B）。于是 93 个汉字的回复在**入队时**就被
+`strncpy` 悄悄砍成 37 个汉字；语音却是拿完整摘要合成的 —— 用户看到的就是
+"念得完、看不全"。
+
+> 为什么之前没发现：`push_voice_event` 的截断没有任何日志，而 `say` 那条链路
+> （`NET_SAY_MAX` 512 B）是够的，所以只有"派活结果"这一类长文本会中招。
+
+### 23.2 修法
+
+| 位置 | 之前 | 现在 | 理由 |
+|---|---|---|---|
+| `net_voice_event_t.text` | 112 B | **416 B** | 100 码点最坏 400 B（4 字节 emoji）+ NUL；再留 15 B 余量 |
+| `VOICE_EVT_QUEUE` | 6 | **4** | 槽位变大后降一档，净增约 1 KB 静态 RAM（队列里实际很少超过 2 条） |
+| `push_voice_event()` | 静默截断 | 超长时 `ESP_LOGW` 报原始/落地字节数 | 这类"悄悄变短"的 bug 必须留痕，否则只能靠肉眼发现 |
+| `main.c` 识别失败气泡 | `%s` 直塞 128 B 栈缓冲 | `%.96s` + 160 B 缓冲 | 事件文本上限变大后 `-Wformat-truncation` 会报错；失败原因本来就很短 |
+
+`say`（`NET_SAY_MAX` 512 B vs bridge 120 码点上限）与气泡本身（`TEXT_CAP` 512 B）
+都够用，不用动。
+
+### 23.3 上板验证（假 bridge 注入，实测不再截断）
+
+真 bridge 的摘要上限是 100 码点，但正常流程很难稳定复现"刚好很长"的回复，于是
+临时停掉真 bridge，用 `fake-bridge.cjs` 在 `10.217.235.36:8790` 上扮演 bridge，
+连接后按 `hello → welcome → task{started,working,done}` 下发一条 **97 码点 / 291 B**
+的长文本（等价于此前被砍成 37 字的那条）：
+
+```
+I (272569) net: task：done（已经按你的要求把固件改好了：待机小动作改用资源包原始帧率，重动画加了自适应降帧，另外把长回复的文字缓冲从一百一十二字节扩到四百一十六字节，现在文字和语音一样长，不会再出现念得完却看不完的情况了。）
+  291 B, 97 cp -> small 14px/paged
+  page 1 bytes 0..102 of 291 hold 10000ms
+  page 2 bytes 102..204 of 291 hold 10000ms
+  page 3 bytes 204..291 of 291 hold 10000ms
+  text done: 3 page(s) shown
+  [bubble] local 291 B（停 15000 ms）
+```
+
+即：**291 B / 97 码点完整进队列、完整上屏、自动翻完 3 页**。修复前这里会是
+`111 B, 37 cp`，第 2 页之后就没字了（截断还不带省略号，看起来像"说了一半"）。
+
+复跑方式：`node D:\Custom_Programs\ESP32\fake-bridge.cjs`（先停真 bridge，测完恢复）。
+日志：`serial-longtext2.log`。
+
+固件 `0x263630`（第 22 批 `0x263590`，+160 B）。

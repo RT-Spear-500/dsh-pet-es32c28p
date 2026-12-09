@@ -546,8 +546,10 @@ static void handle_voice_event(const net_voice_event_t *ev) {
         ui_stage_show_confirm(s_pending_asr);
         ESP_LOGI(TAG, "[voice] 识别结果：%s（等待确认）", s_pending_asr);
     } else if (ev->type == NET_VOICE_ASR_FAIL) {
-        char line[128];
-        snprintf(line, sizeof(line), "没听清：%s", ev->text[0] ? ev->text : "再说一次？");
+        /* 事件文本上限已提到 416 B（见 net_voice_event_t.text）：这里显式限长，
+         * 失败原因本身很短，超过 96 B 一定是脏数据，不必整段塞进气泡。 */
+        char line[160];
+        snprintf(line, sizeof(line), "没听清：%.96s", ev->text[0] ? ev->text : "再说一次？");
         bubble_show(line, BUBBLE_SRC_LOCAL);
         ui_set_mood(UI_MOOD_IDLE);
         ui_set_status_ring(720);

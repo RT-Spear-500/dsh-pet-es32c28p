@@ -248,7 +248,9 @@ static void apply_state_say(const cJSON *say, const cJSON *counter) {
  * 全部用临界区保护的小队列/小缓冲，不引入额外任务和信号量。
  *──────────────────────────────────────────────────────────────────────────*/
 
-#define VOICE_EVT_QUEUE 6
+/* 队列深度 4：UI 每拍就取一次，实际很少超过 2 条；而每条要能装下 100 码点的
+ * 派活结果摘要（见 net_voice_event_t.text），槽位变大后深度降一档省 RAM。 */
+#define VOICE_EVT_QUEUE 4
 static portMUX_TYPE s_voice_lock = portMUX_INITIALIZER_UNLOCKED;
 static net_voice_event_t s_voice_q[VOICE_EVT_QUEUE];
 static int s_voice_head;
@@ -264,10 +266,18 @@ static void push_voice_event(net_voice_event_type_t type, net_task_phase_t phase
     const int slot = (s_voice_head + s_voice_count) % VOICE_EVT_QUEUE;
     s_voice_q[slot].type = type;
     s_voice_q[slot].phase = phase;
-    strncpy(s_voice_q[slot].text, text != NULL ? text : "", sizeof(s_voice_q[slot].text) - 1);
+    const char *src = (text != NULL) ? text : "";
+    const size_t src_len = strlen(src);
+    strncpy(s_voice_q[slot].text, src, sizeof(s_voice_q[slot].text) - 1);
     s_voice_q[slot].text[sizeof(s_voice_q[slot].text) - 1] = '\0';
     s_voice_count++;
     taskEXIT_CRITICAL(&s_voice_lock);
+    /* 截断必须留痕：这条链路原来悄悄把长回复砍短，"文字比语音短"只能靠肉眼发现。
+     * 现在一旦真的超长（不该发生，见 net_voice_event_t.text 的容量说明）就报一条。 */
+    if (src_len >= sizeof(s_voice_q[slot].text)) {
+        ESP_LOGW(TAG, "语音事件文本被截断：%u B → %u B", (unsigned)src_len,
+                 (unsigned)(sizeof(s_voice_q[slot].text) - 1));
+    }
 }
 
 bool net_link_take_voice_event(net_voice_event_t *out) {

@@ -144,7 +144,16 @@ typedef enum net_task_phase {
 typedef struct net_voice_event {
     net_voice_event_type_t type;
     net_task_phase_t phase; /**< 仅 NET_VOICE_TASK 有意义 */
-    char text[112];         /**< 识别文本 / 进度文案 / 失败原因 */
+    /**
+     * 识别文本 / 进度文案 / 派活结果摘要。
+     *
+     * 大小由**最长那一路**决定：派活结果走 bridge 的 summarizeTaskText()，上限
+     * TASK_RESULT_SUMMARY_MAX_CP = 100 码点。100 个汉字 = 300 B，全用 4 字节
+     * emoji 也只有 400 B。原来这里是 112 B，结果 93 个汉字的回复（279 B）在入队
+     * 时就被悄悄砍成 37 个汉字 —— 而语音是拿**完整摘要**合成的，于是用户看到
+     * "文字被截断、语音却念全了"。这里必须 ≥ 401 B，留到 416。
+     */
+    char text[416];
 } net_voice_event_t;
 
 /**
