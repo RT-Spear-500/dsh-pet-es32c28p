@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "assets/local_assets.h"
 #include "cJSON.h"
 #include "driver/uart.h"
 #include "driver/usb_serial_jtag.h"
@@ -23,6 +24,7 @@
 #include "freertos/task.h"
 #include "soc/uart_pins.h"
 #include "settings/net_config.h"
+#include "storage/sd_card.h"
 
 static const char *TAG = "serialcfg";
 
@@ -75,6 +77,17 @@ static bool json_str(const cJSON *obj, const char *key, char *dst, size_t dstsz)
     return true;
 }
 
+/** TF 卡诊断：mounted=挂载成功, media=最近探活可读, source=当前资源包来源(sd/flash/none)。 */
+static void reply_sd(void)
+{
+    char buf[224];
+    snprintf(buf, sizeof(buf),
+             "PROV:SD {\"mounted\":%s,\"media\":%s,\"source\":\"%s\",\"info\":\"%s\"}",
+             sd_card_mounted() ? "true" : "false", sd_card_media_ok() ? "true" : "false",
+             local_assets_source(), sd_card_info());
+    reply(buf);
+}
+
 static void reply_status(void)
 {
     const net_config_t *cfg = net_config_get();
@@ -108,6 +121,11 @@ static bool handle_line(char *line)
         if (strcmp(cmd->valuestring, "ping") == 0) {
             cJSON_Delete(root);
             reply("PROV:PONG");
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "sd") == 0) {
+            cJSON_Delete(root);
+            reply_sd();
             return false;
         }
     }

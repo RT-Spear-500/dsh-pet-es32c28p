@@ -11,6 +11,7 @@
   .\provision.ps1                      # 用本地默认值配网（最常用）
   .\provision.ps1 -DryRun              # 只打印将要发送的内容（密码/token 脱敏）
   .\provision.ps1 -Status              # 查询设备当前生效的网络配置
+  .\provision.ps1 -Sd                  # 查询 TF 卡挂载/资源来源（热插拔排查）
   .\provision.ps1 -Ssid "MyWiFi" -Password "12345678" -BridgeHost 192.168.1.10
 .EXAMPLE
   .\provision.ps1 -ListPorts           # 列出串口
@@ -27,6 +28,7 @@ param(
     [string]$Token,
     [switch]$Status,
     [switch]$Ping,
+    [switch]$Sd,
     [switch]$DryRun,
     [switch]$ListPorts,
     [int]$TimeoutSec = 8
@@ -53,10 +55,10 @@ function Get-HeaderDefine([string]$name) {
 }
 
 # ── 默认值解析 ────────────────────────────────────────────────────────────────
-if (-not $Ssid -and -not $Status -and -not $Ping) {
+if (-not $Ssid -and -not $Status -and -not $Ping -and -not $Sd) {
     $Ssid = Get-HeaderDefine 'DSH_WIFI_SSID'
 }
-if (-not $Password -and -not $Status -and -not $Ping) {
+if (-not $Password -and -not $Status -and -not $Ping -and -not $Sd) {
     $Password = Get-HeaderDefine 'DSH_WIFI_PASS'
 }
 
@@ -68,7 +70,7 @@ if (-not $Token -and $bridgeJson) { $Token = [string]$bridgeJson.token }
 if (($BridgePort -le 0) -and $bridgeJson) { $BridgePort = [int]$bridgeJson.port }
 if ($BridgePort -le 0) { $BridgePort = 8790 }
 
-if (-not $BridgeHost -and -not $Status -and -not $Ping) {
+if (-not $BridgeHost -and -not $Status -and -not $Ping -and -not $Sd) {
     $bindIp = ''
     if ($bridgeJson -and $bridgeJson.bindIp) { $bindIp = [string]$bridgeJson.bindIp }
     if ($bindIp -and $bindIp -ne 'auto') {
@@ -91,7 +93,7 @@ if (-not $BridgeHost -and -not $Status -and -not $Ping) {
     }
 }
 
-if (-not $Status -and -not $Ping) {
+if (-not $Status -and -not $Ping -and -not $Sd) {
     if (-not $Ssid) { throw "缺 WiFi 名称：用 -Ssid 指定，或在 $wifiHeader 里填 DSH_WIFI_SSID" }
     if (-not $BridgeHost) { throw "缺 bridge 地址：用 -BridgeHost 指定（运行 bridge 的 PC 局域网 IP）" }
     if (-not $Password) {
@@ -106,6 +108,8 @@ if ($Status) {
     $payload = '{"cmd":"status"}'
 } elseif ($Ping) {
     $payload = '{"cmd":"ping"}'
+} elseif ($Sd) {
+    $payload = '{"cmd":"sd"}'
 } else {
     $obj = [ordered]@{
         ssid  = $Ssid
@@ -118,7 +122,7 @@ if ($Status) {
 }
 
 $masked = $payload
-if (-not $Status -and -not $Ping) {
+if (-not $Status -and -not $Ping -and -not $Sd) {
     $masked = $payload -replace '("pass"\s*:\s*")[^"]*', '$1***' -replace '("token"\s*:\s*")[^"]*', '$1***'
 }
 
@@ -129,7 +133,7 @@ if ($DryRun) {
     return
 }
 
-if (-not $Status -and -not $Ping) {
+if (-not $Status -and -not $Ping -and -not $Sd) {
     Write-Host ("串口配网：SSID={0}  bridge={1}:{2}  token长度={3}" -f $Ssid, $BridgeHost, $BridgePort, $Token.Length)
 }
 
@@ -146,7 +150,7 @@ try {
 }
 
 $sb = New-Object System.Text.StringBuilder
-$marker = if ($Status) { 'PROV:STATUS' } elseif ($Ping) { 'PROV:PONG' } else { 'PROV:(OK|ERR)' }
+$marker = if ($Status) { 'PROV:STATUS' } elseif ($Ping) { 'PROV:PONG' } elseif ($Sd) { 'PROV:SD' } else { 'PROV:(OK|ERR)' }
 $reply = $null
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 try {
@@ -192,6 +196,10 @@ if ($reply.StartsWith('PROV:STATUS')) {
 }
 if ($reply.StartsWith('PROV:PONG')) {
     Write-Host "设备在线（PROV:PONG）"
+    exit 0
+}
+if ($reply.StartsWith('PROV:SD')) {
+    Write-Host "TF 卡：$($reply.Substring(7).Trim())"
     exit 0
 }
 

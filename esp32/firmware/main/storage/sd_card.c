@@ -17,6 +17,7 @@
 #include "assets/local_play.h"
 #include "driver/sdmmc_host.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
@@ -40,16 +41,20 @@ static const char *TAG = "sd";
 /* ── 热插拔轮询参数 ────────────────────────────────────────────────────────
  * 板子的 TF 座没有 CD 引脚（见 docs/hardware.md），所以"卡在不在"只能靠软件探。
  * 三个数字都是刻意选的：
- *   - 5000 ms：调用方（LVGL 循环）也按 5 s 调一次，这里再节流一次是双保险，
- *     避免以后有人把它挪进更密的循环里，每拍都去碰 SDMMC 总线；
- *   - 连续 3 次失败才认定拔出：单次 I/O 抖动（电源/总线噪声）不能当拔卡，
- *     否则正常播放时会误卸载文件系统；3 × 5 s ≈ 15 s 给出结论，用户可接受；
- *   - 日志每 12 次轮询（≈1 分钟）重复提醒一次：UART 115200 下一行日志会阻塞
+ *   - 2000 ms：第 21 批从 5 s 提速到 2 s。插卡/拔卡后用户 2~4 s 内就能看到
+ *     气泡与动画切换，不再"插了没反应"；节流仍然保留，避免被挪进每拍循环；
+ *   - 连续 2 次失败才认定拔出：单次 I/O 抖动（电源/总线噪声）不能当拔卡；
+ *     2 × 2 s ≈ 4 s 给出结论，比旧版 3 × 5 s ≈ 15 s 快得多；
+ *   - 日志每 30 次轮询（≈1 分钟）重复提醒一次：UART 115200 下一行日志会阻塞
  *     几毫秒，24 fps 的本地播放对刷屏很敏感（见 docs/roadmap.md 技术债）。
  */
-#define SD_POLL_INTERVAL_MS 5000
-#define SD_PROBE_FAIL_LIMIT 3
-#define SD_LOG_EVERY_N 12
+#define SD_POLL_INTERVAL_MS 2000
+#define SD_PROBE_FAIL_LIMIT 2
+#define SD_LOG_EVERY_N 30
+/** 卡上资源包的路径：探活时就靠"随机偏移读 4 字节"强制一次真磁盘访问。 */
+#define SD_ASSETS_PATH "/sdcard/assets.pack"
+/** 未挂载时每试这么多次打一行重试日志（避免每 2 s 刷屏，又不能让人以为卡坏了）。 */
+#define SD_MOUNT_LOG_EVERY 30
 
 static bool s_mounted;
 /** 最近一次探活是否成功：与 s_mounted 分开，拔卡但安全闸拒绝卸载时也要能报"读不到" */
@@ -60,12 +65,13 @@ static sdmmc_card_t *s_card;
 static int64_t s_last_poll_us;   /**< 上次轮询时刻（0 = 还没轮询过） */
 static uint8_t s_probe_fails;    /**< 连续探测失败次数（饱和在 SD_PROBE_FAIL_LIMIT） */
 static uint16_t s_blocked_count; /**< 连续"卡读不到但不能/没能卸载"次数（只用于日志节流） */
+static uint16_t s_mount_tries;   /**< 未挂载期间尝试挂载的次数（日志节流用） */
 
 /**
  * 挂载实现。
  *
- * @param quiet true 时不打失败日志：热插拔轮询期间"没插卡"是常态，每 5 s 打一行
- *              INFO 会把串口刷爆（也拖慢播放），所以把失败日志降成 DEBUG。
+ * @param quiet true 时失败日志节流：热插拔轮询期间"没插卡"是常态，每 2 s 打一行
+ *              INFO 会把串口刷爆（也拖慢播放），所以只在第 1 次与每 ~1 分钟打一行。
  */
 static esp_err_t mount_internal(bool quiet)
 {
@@ -100,7 +106,12 @@ static esp_err_t mount_internal(bool quiet)
         /* 没插卡是**正常状态**（板子可以只靠 flash），所以正常路径打 INFO 就够了；
          * 轮询路径（quiet）连 INFO 都不打，避免没插卡时每 5 s 一行。 */
         if (quiet) {
-            ESP_LOGD(TAG, "TF 卡仍不可用（%s）", esp_err_to_name(err));
+            s_mount_tries++;
+            /* 热插拔等待期：每 ~1 分钟提醒一次，否则用户分不清"没插卡"和"程序没在试" */
+            if (s_mount_tries == 1 || (s_mount_tries % SD_MOUNT_LOG_EVERY) == 0) {
+                ESP_LOGI(TAG, "TF 卡未插/不可用（%s）：每 %d ms 自动重试（已试 %u 次）",
+                         esp_err_to_name(err), SD_POLL_INTERVAL_MS, (unsigned)s_mount_tries);
+            }
         } else {
             ESP_LOGI(TAG, "TF 卡不可用（%s）：本地动画回退到 flash 资源包", esp_err_to_name(err));
         }
@@ -108,7 +119,8 @@ static esp_err_t mount_internal(bool quiet)
     }
 
     s_mounted = true;
-        s_probe_ok = true;
+    s_probe_ok = true;
+    s_mount_tries = 0;
     const sdmmc_card_t *c = s_card;
     /* 容量 = 扇区数 × 扇区大小（不要拿 capacity 直接当字节数） */
     const double bytes = (double)c->csd.capacity * (double)c->csd.sector_size;
@@ -152,29 +164,50 @@ static bool assets_is_on_sd(void) { return strcmp(local_assets_source(), "sd") =
  *
  *  2. **资源包正在从卡上读**（来源是 sd）：必须走 FATFS —— VFS 的锁会把我们的
  *     opendir/readdir 和 local_play 的 fseek/fread 串起来；裸发 CMD13 会插进
- *     别人正在进行的多扇区传输，把总线搞乱。
- *     注意 f_opendir 对根目录可能只算地址不读盘（FatFs 的 follow_path 对根目录
- *     不做 I/O），所以必须再 readdir 一次，强制读目录扇区才能发现拔卡。
- *     这条路径下播放时窗口一直在变，探测可靠；即使偶尔吃到缓存，也只是晚一轮
- *     报警 —— 卸载本来就会被安全闸拒绝，不会误卸。
+ *     别人正在进行的多扇区传输，把总线搞乱。具体走 probe_pack_read()：对
+ *     assets.pack 做一次随机偏移读 4 字节。
+ *
+ * 为什么不用 opendir/readdir：FATFS 会把根目录扇区缓存住，卡拔了目录项还能
+ * 从缓存读出来，探活永远成功（第 20 批实测：用户拔卡后设备毫无反应）。随机
+ * 偏移读几乎不可能命中 FATFS 的单窗口缓存，必然真读盘；卡不在时 fread 返回
+ * 短读，稳定判失败。
  *
  * 另外**不能**用 stat("/sdcard") 探活：IDF 的 FATFS VFS 对"挂载点本身"做了特判
  * （vfs_fat_stat 看到 "/" 就直接返回"目录"、**不碰磁盘**），卡拔了也照样成功。
- * 也不能探 assets.pack：卡上没放包是合法状态（回退 flash），会误判成拔卡。
+ * 也不能无条件探 assets.pack：卡上没放包是合法状态（回退 flash），会误判成拔卡；
+ * 所以只有 resources 真在用卡（assets_is_on_sd()）时才走这条路径。
  */
+static bool probe_pack_read(void)
+{
+    FILE *fp = fopen(SD_ASSETS_PATH, "rb");
+    if (fp == NULL) {
+        return false;
+    }
+    bool ok = false;
+    if (fseek(fp, 0, SEEK_END) == 0) {
+        const long size = ftell(fp);
+        if (size > 0) {
+            long off = (long)(esp_random() % (uint32_t)size);
+            if (off > size - 4) {
+                off = size - 4;
+            }
+            if (fseek(fp, off, SEEK_SET) == 0) {
+                uint8_t probe[4];
+                ok = (fread(probe, 1, sizeof(probe), fp) == sizeof(probe));
+            }
+        }
+    }
+    fclose(fp);
+    return ok;
+}
+
 static bool probe_card(void)
 {
     if (!assets_is_on_sd()) {
+        /* 资源包来自 flash：运行时没有 FATFS I/O，直接发 CMD13 问卡在不在。 */
         return sdmmc_get_status(s_card) == ESP_OK;
     }
-
-    DIR *dir = opendir(SD_MOUNT_POINT);
-    if (dir == NULL) {
-        return false;
-    }
-    (void)readdir(dir); /* 强制读一个目录项：只 opendir 可能不产生真实 I/O */
-    closedir(dir);
-    return true;
+    return probe_pack_read();
 }
 
 void sd_card_poll_hotplug(void)
@@ -258,6 +291,7 @@ void sd_card_poll_hotplug(void)
     s_info[0] = '\0';
     s_probe_fails = 0;
     s_blocked_count = 0;
+    s_mount_tries = 0;
     if (err == ESP_OK) {
         /* 立刻再探一次：用户换卡往往是"拔旧卡、插新卡"几秒内完成，
          * 等 5 s 轮询再挂会让"换卡后不用重启"看起来像是没生效。 */
@@ -287,9 +321,10 @@ esp_err_t sd_card_unmount(void)
     s_info[0] = '\0';
     s_probe_fails = 0;
     s_blocked_count = 0;
+    s_mount_tries = 0;
     s_last_poll_us = 0;
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "FATFS 已卸载（关机流程）");
+        ESP_LOGI(TAG, "FATFS 已卸载（关机 / 卡读不到后重挂）");
     } else {
         ESP_LOGW(TAG, "FATFS 卸载返回 %s（关机流程继续）", esp_err_to_name(err));
     }

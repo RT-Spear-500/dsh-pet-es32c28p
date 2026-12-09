@@ -847,6 +847,9 @@ static void sd_hotplug_tick(void) {
     /* 1) 挂载状态变化：插上/拔掉。 */
     if (mounted != s_sd_was_mounted) {
         s_sd_was_mounted = mounted;
+        /* 拔插卡是用户的物理动作：点亮屏幕，让他能看到下面那句气泡（否则息屏时
+         * 插卡看起来像"没反应"，这是用户反馈"热插拔识别不了"的一个来源）。 */
+        power_mgr_note_activity();
         if (mounted) {
             /* 卡回来了：重扫资源包 → 卡上全量动画自动恢复，不用重启。 */
             local_play_stop_wait(300);
@@ -877,8 +880,15 @@ static void sd_hotplug_tick(void) {
         s_sd_was_ok = media_ok;
         if (!media_ok) {
             ESP_LOGW(TAG, "[sd] TF 卡读不到了 → 切到内置资源包");
+            power_mgr_note_activity(); /* 点亮屏幕，让"卡没了"的提示看得见 */
             local_play_stop_wait(300);
             const esp_err_t err = local_assets_reload(); /* 卡读不到 → 自动回退 flash */
+            /* 必须真正卸载：卡拔掉后 SDMMC 里的卡对象已失效，不重新走挂载/初始化的话，
+             * 就算把卡插回去也读不了（用户反馈"热插拔识别不了"的另一半原因）。
+             * local_assets 已关闭 FILE*，这里卸载是安全的。 */
+            (void)sd_card_unmount();
+            s_sd_was_mounted = false;
+            s_sd_was_ok = false;
             local_play_start("待机呼吸休闲", 24, true);
             bubble_show(err == ESP_OK ? "TF 卡读不到了，已切到内置动画（插回来自动恢复）"
                                       : "TF 卡读不到了，内置动画也不可用",
@@ -1012,7 +1022,7 @@ static void lvgl_task(void *arg) {
 
         /* P0 说话表情：TTS/打字期间切"思考冒泡"，说完恢复。 */
         speech_face_tick();
-        /* 待机小动作：完全空闲时随机播资源包里的彩蛋动画（设置页可关；暗屏/息屏不播）。 */
+        /* 待机小动作：完全空闲时随机播资源包里的彩蛋动画（设置页可关；暗屏也播、全灭才停）。 */
         {
             net_link_status_t nst = {0};
             net_link_get_status(&nst);
@@ -1023,7 +1033,7 @@ static void lvgl_task(void *arg) {
                 .speech_face_active = s_speech_face_active,
                 .recording = s_rec_active,
                 .settings_visible = ui_settings_visible(),
-                .screen_awake = power_mgr_awake(),
+                .screen_on = !power_mgr_screen_off(), /* 暗屏也允许小动作；全灭才停 */
                 .one_shot_busy = local_play_active() && !local_play_is_looping(),
             };
             idle_anim_tick(app_now_ms(), &idle_ctx);

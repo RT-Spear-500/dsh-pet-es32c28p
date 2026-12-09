@@ -29,12 +29,15 @@
 static const char *const TAG = "idle";
 
 /** 进入空闲后第一次小动作的等待区间（毫秒）：别刚待机就动，也别让人等太久。
- *  上限压到 20 s 是因为省电档默认 45 s 暗屏：等太久可能一条都没赶上常亮窗口。 */
-#define IDLE_FIRST_MIN_MS 8000u
-#define IDLE_FIRST_MAX_MS 20000u
-/** 两次小动作之间的间隔区间：35~90 s，接近"宠物自己玩一会儿"的节奏。 */
-#define IDLE_GAP_MIN_MS 35000u
-#define IDLE_GAP_MAX_MS 90000u
+ *  3~8 s 是照着 PC 桌宠的节奏定的 —— 它几乎一直在随机播小动作。 */
+#define IDLE_FIRST_MIN_MS 3000u
+#define IDLE_FIRST_MAX_MS 8000u
+/** 两段小动作之间的"呼吸空档"区间：1.5~6 s。
+ *  PC 桌宠是"播完立刻掷骰下一次"，板子留一点待机呼吸（也顺便避免 24 h 连续解码），
+ *  但整体看起来必须是一条**连续的小动作链**，而不是第 20 批那种 35~90 s 才动一次
+ *  （用户反馈："待机动画只有一个，不像桌面上的有很多组"）。 */
+#define IDLE_GAP_MIN_MS 1500u
+#define IDLE_GAP_MAX_MS 6000u
 /** 启动失败/候选抽不到时的重试间隔。 */
 #define IDLE_RETRY_MS 8000u
 /** 最近播过的动画名保留几个（用于避免连续重复）。 */
@@ -251,7 +254,7 @@ void idle_anim_tick(uint32_t now_ms, const idle_anim_ctx_t *ctx)
     /* 2) 现在能自己玩吗：任何一项"忙"都重新计时（避免刚忙完立刻冒动作）。 */
     const bool idle_ok = (ctx != NULL) && !ctx->sleeping && !ctx->working && !ctx->speaking &&
                          !ctx->speech_face_active && !ctx->recording && !ctx->settings_visible &&
-                         ctx->screen_awake && !ctx->one_shot_busy && !ctx->hold && !s_idle.playing;
+                         ctx->screen_on && !ctx->one_shot_busy && !ctx->hold && !s_idle.playing;
     if (!idle_ok) {
         if (!s_idle.playing) {
             s_idle.next_ms = now_ms + rnd_range(IDLE_FIRST_MIN_MS, IDLE_FIRST_MAX_MS);
