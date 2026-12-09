@@ -59,7 +59,7 @@ cd esp32\pc-sim
 | --- | --- |
 | 点宠物 | 演示层循环切换情绪（IDLE/HAPPY/THINKING/WORKING/SLEEPING） |
 | 按住左下角 PTT | 按下态高亮 + `on_ptt_press` 回调；松开发 `on_ptt_release` |
-| 点右下角 MENU | 打开 Dock（`on_menu_tap`） |
+| 点右下角 MENU | 打开互动菜单 Dock（`on_menu_tap`；固件里由 `on_open_menu` 返回 false 触发） |
 | 点 Dock 条目 | 回调 `on_dock_item(index)` 并关闭 Dock |
 | **从屏幕底部边缘上滑** | 打开 Dock（模拟「底部上滑」手势） |
 | Dock 打开后下滑 / 点暗色遮罩 | 关闭 Dock |
@@ -106,7 +106,7 @@ PNG 由内置的最小编码器写出（zlib stored 块，不压缩，无第三�
 | 文件 | 内容 |
 | --- | --- |
 | [`docs/idle.png`](docs/idle.png) | 默认 IDLE：气泡 + 状态环 72% + 宠物占位 + 底部栏 |
-| [`docs/dock.png`](docs/dock.png) | Dock 展开：11 项 4×3 网格、标题行、遮罩 |
+| [`docs/dock.png`](docs/dock.png) | 互动菜单展开：11 项中文（睡觉/醒来/吃饭/玩耍/工作/余额/回应/节日/特效/日常/设置）、4×3 网格、标题行、遮罩 |
 
 ![dock](docs/dock.png)
 

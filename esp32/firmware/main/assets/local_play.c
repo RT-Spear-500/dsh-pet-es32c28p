@@ -70,6 +70,12 @@ static char s_deferred_name[48];
 static uint8_t s_deferred_fps;
 static bool s_deferred_loop;
 static bool s_deferred;
+
+/** 链式下一段（互动菜单的 睡觉-开始 → 睡觉-循环）：一次性动作播完直接接上，不回落待机。 */
+static char s_next_name[48];
+static uint8_t s_next_fps;
+static bool s_next_loop;
+static bool s_has_next;
 static char s_current[48];
 
 /* 帧数据**双缓冲**：一帧正在解码上屏，下一帧已经在读了。
@@ -295,6 +301,36 @@ static void play_task(void *arg)
             s_active = false;
             s_current[0] = '\0';
             if (!interrupted) {
+                /* 链式下一段最优先：菜单「睡觉」= 睡觉-开始 → 睡觉-循环。
+                 * 中间绝不能插一帧待机（角色会先站起来再躺下，一眼穿帮），所以
+                 * 这条分支必须排在"排队环境动画"和"回落待机"之前。 */
+                char chained[48] = {0};
+                uint8_t chained_fps = 0;
+                bool chained_loop = false;
+                bool have_chain = false;
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                if (s_has_next) {
+                    snprintf(chained, sizeof(chained), "%s", s_next_name);
+                    chained_fps = s_next_fps;
+                    chained_loop = s_next_loop;
+                    have_chain = true;
+                    s_has_next = false;
+                }
+                xSemaphoreGive(s_lock);
+                if (have_chain) {
+                    const local_anim_t *na = local_assets_find(chained);
+                    if (na != NULL) {
+                        xSemaphoreTake(s_lock, portMAX_DELAY);
+                        s_cmd.anim = na;
+                        s_cmd.fps = chained_fps ? chained_fps : na->fps;
+                        s_cmd.loop = chained_loop;
+                        s_cmd.stop = false;
+                        xSemaphoreGive(s_lock);
+                        ESP_LOGI(TAG, "链式接上：%s（%s）", na->name, chained_loop ? "循环" : "一次");
+                        continue;
+                    }
+                    ESP_LOGW(TAG, "链式下一段不存在：%s（回落待机）", chained);
+                }
                 /* 有排队的环境动画：先接上它（PC 桌宠的一次性动作），不回落待机 */
                 if (s_deferred) {
                     const local_anim_t *queued = local_assets_find(s_deferred_name);
@@ -412,6 +448,7 @@ static bool start_ex(const char *name, uint8_t fps, bool loop, bool force, bool 
     s_cmd.loop = loop;
     s_cmd.stop = false;
     s_pending = true;
+    s_has_next = false; /* 新命令优先：旧的链式下一段作废 */
     xSemaphoreGive(s_lock);
     xSemaphoreGive(s_signal);
     return true;
@@ -427,6 +464,7 @@ void local_play_stop(void)
     s_cmd.anim = NULL;
     s_cmd.stop = true;
     s_pending = true;
+    s_has_next = false;
     xSemaphoreGive(s_lock);
     xSemaphoreGive(s_signal);
 }
@@ -440,11 +478,27 @@ bool local_play_start_ambient(const char *name, uint8_t fps, bool loop) { return
 /** 用户在说话表情期间戳宠物：绕开 hold，保证点击回应不被表情占用吞掉。 */
 bool local_play_start_override(const char *name, uint8_t fps, bool loop) { return start_ex(name, fps, loop, true, false); }
 
+bool local_play_queue_next(const char *name, uint8_t fps, bool loop)
+{
+    if (!s_ready || name == NULL || name[0] == '\0') {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(s_next_name, sizeof(s_next_name), "%s", name);
+    s_next_fps = fps;
+    s_next_loop = loop;
+    s_has_next = true;
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "排队下一段：%s（%s）", name, loop ? "循环" : "一次");
+    return true;
+}
+
 void local_play_set_hold(bool hold)
 {
     s_hold = hold;
     if (hold) {
         s_deferred = false; /* 说话表情接管舞台，排队的环境动画作废 */
+        s_has_next = false; /* 链式下一段同理 */
     }
 }
 

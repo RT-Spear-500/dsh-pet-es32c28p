@@ -37,6 +37,7 @@
 #include "idle_anim.h"
 #include "power/power_mgr.h"
 #include "assets/local_play.h"
+#include "pet_menu.h"
 #include "frame/frame_decode.h"
 #include "net/net_link.h"
 #include "net/provisioning.h"
@@ -92,6 +93,29 @@ static bool boot_key_held(void) {
 #define VOICE_MAX_MS 10000      /**< 一句话最长 10 s，防止误按占满录音缓冲 */
 
 static volatile bool s_rec_active; /**< 录音进行中（LVGL 任务读，用来画进度） */
+
+/** 互动菜单「睡觉」点出来的循环姿势：此时摸一下宠物 = 叫醒，而不是播点击回应。 */
+static bool s_sleep_pose;
+/** 进入睡觉姿势的时刻：local_play_current() 要等播放任务取走命令才更新，
+ *  刚点完的头一拍读到的还是上一个动画（实测 22 ms 后守卫误判"被顶掉"）。 */
+static uint32_t s_sleep_pose_ms;
+
+/**
+ * 互动菜单正在占用舞台（本地动作/睡姿）直到它播完回到待机循环。
+ *
+ * 为什么需要它：菜单动作是"用户主动点的"，必须完整播完 —— 但有三条路会来抢舞台：
+ *   1) bridge 周期性下发 anim（local_play_start，非 force）→ 用 local_play_set_hold()
+ *      挡住，播完再放开；
+ *   2) 说话表情（气泡打字也算"在说话"）：菜单自己会弹一句提示气泡，打字期间会触发
+ *      表情接管，把动作顶成"思考冒泡"（实测睡觉动作 20 ms 后就被顶掉）；
+ *   3) 待机小动作：一次性动作期间本来就让位（one_shot_busy），睡姿另有 s_sleep_pose。
+ */
+static bool s_menu_stage;
+/** 占用开始的时刻：作为兜底超时（防某段动画一直不结束把舞台永久占住）。 */
+static uint32_t s_menu_stage_ms;
+#define MENU_STAGE_TIMEOUT_MS 30000u
+
+
 static volatile bool s_rec_stop;   /**< 松开：录音任务看到就收尾 */
 static volatile int s_rec_level;   /**< 0..1000 峰值，给状态环 */
 static volatile uint32_t s_rec_ms;
@@ -127,6 +151,13 @@ static uint32_t s_page_hold_ms;
 static uint32_t s_page_per_char_ms;
 
 static uint32_t app_now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+/** 菜单动作开始时接管舞台（重复调用无副作用）。 */
+static void menu_take_stage(void) {
+    s_menu_stage = true;
+    s_menu_stage_ms = app_now_ms();
+    local_play_set_hold(true); /* 挡住 bridge 的 anim 轮换，让用户点的动作播完 */
+}
 
 /** 上屏一条气泡并**指定停留时长**（0 = 按来源规则，本地提示用默认 15 s）。 */
 static void bubble_show_hold(const char *text, bubble_src_t src, uint32_t hold_ms) {
@@ -388,21 +419,24 @@ static void on_settings_action(ui_set_action_t action, int delta, void *user)
              cfg->idle_anim ? "开" : "关", changed ? "，已保存" : "");
 }
 
-/** MENU 按钮 / 底部上滑：打开设置页。返回 true = 由我们接管，UI 不要弹 Dock。 */
+/** MENU 按钮 / 底部上滑：弹出「互动菜单」（Dock）。返回 false = 让 UI 自己滑出 Dock。 */
 static bool on_open_menu(void *user)
 {
     (void)user;
     if (s_rec_active) {
-        bubble_show("先松开说话，再开设置", BUBBLE_SRC_LOCAL);
+        bubble_show("先松开说话，再开菜单", BUBBLE_SRC_LOCAL);
+        return true;
+    }
+    if (ui_settings_visible()) {
+        ui_settings_hide(); /* 设置页开着时再按 MENU = 收起（和 Dock 的开关语义一致） */
         return true;
     }
     if (ui_stage_confirm_visible()) {
         ui_stage_hide_confirm();
     }
-    settings_refresh_ui();
-    ui_settings_show();
-    ESP_LOGI(TAG, "[settings] 打开设置页（MENU 按钮 / 底部上滑）");
-    return true;
+    power_mgr_note_activity(); /* 暗屏时按 MENU 先点亮 */
+    ESP_LOGI(TAG, "[menu] 打开互动菜单（MENU 按钮 / 底部上滑）");
+    return false; /* 交给 ui_app 弹 Dock（它才是 UI 的唯一 owner） */
 }
 /** 舞台提示（静音/音量切换等）转发到统一气泡：走 bubble_show 才有寿命/归属。
  *
@@ -459,9 +493,135 @@ static void on_menu_tap(void *user) {
     ESP_LOGI(TAG, "[menu] 点菜单 —— Dock 由 UI 自己滑出，这里只做通知");
 }
 
+/*────────────────────────────────────────────────────────────────────────────
+ * 互动菜单：让"只能主动触发"的动作也能在板子上看到
+ *
+ * 资源包里有 115 个动画，但 睡觉 / 吃饭 / 玩耍 / 工作 / 余额 / 点击回应 这些是
+ * "状态/回应"类：idle_anim 用前缀黑名单把它们排除（它们属于别的状态机，随机播会
+ * 显得错乱），bridge 也只会在干活/说话/摸头时下发对应动画 —— 结果用户永远点不到。
+ * 所以 Dock 里每一项都是「让它做点什么」：点一下本地直接播，不等网络。
+ * 选片逻辑在 pet_menu.c（按前缀分类 + 随机），这里只负责播放/气泡/状态。
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/** 录音期间先别播动作：会和"按住说话"抢舞台，用户也听不清。 */
+static bool menu_blocked(const char *what) {
+    if (s_rec_active) {
+        bubble_show("先松开说话，再玩", BUBBLE_SRC_LOCAL);
+        ESP_LOGW(TAG, "[menu] %s：录音中，忽略", what);
+        return true;
+    }
+    return false;
+}
+
+/** 播一个菜单动作（用户主动点的，绕开说话表情的 hold）。 */
+static void menu_play(const local_anim_t *anim, bool loop, const char *hint) {
+    if (anim == NULL) {
+        bubble_show("资源包里没有这个动画", BUBBLE_SRC_LOCAL);
+        return;
+    }
+    menu_take_stage();
+    if (!local_play_start_override(anim->name, 0, loop)) {
+        bubble_show("播放失败：资源包没准备好", BUBBLE_SRC_LOCAL);
+        return;
+    }
+    s_sleep_pose = false;
+    ui_set_status_ring(0);
+    if (hint != NULL && hint[0] != '\0') {
+        bubble_show(hint, BUBBLE_SRC_LOCAL);
+    }
+    ESP_LOGI(TAG, "[menu] 播 %s（%s）", anim->name, loop ? "循环" : "一次");
+}
+
+/** 睡觉：睡觉-开始（若在）→ 睡觉-循环（链式）；摸一下宠物醒来。 */
+static void menu_sleep(void) {
+    if (menu_blocked("睡觉")) {
+        return;
+    }
+    const local_anim_t *cycle = pet_menu_sleep_loop();
+    if (cycle == NULL) {
+        bubble_show("资源包里没有睡觉动画", BUBBLE_SRC_LOCAL);
+        return;
+    }
+    const local_anim_t *start = pet_menu_sleep_start();
+    menu_take_stage();
+    s_sleep_pose = true;
+    s_sleep_pose_ms = app_now_ms();
+    ui_set_mood(UI_MOOD_SLEEPING); /* 状态灯也跟着变成 SLEEPING（全黑，见 led_status） */
+    ui_set_status_ring(0);
+    if (start != NULL) {
+        /* 先躺下，播完直接接循环 —— 中间不回落待机（否则会先站起来再躺下）。 */
+        local_play_start_override(start->name, 0, false);
+        local_play_queue_next(cycle->name, 0, true);
+        ESP_LOGI(TAG, "[menu] 睡觉：%s → %s（循环，点宠物叫醒）", start->name, cycle->name);
+    } else {
+        local_play_start_override(cycle->name, 0, true);
+        ESP_LOGI(TAG, "[menu] 睡觉：%s（循环，点宠物叫醒）", cycle->name);
+    }
+    bubble_show("睡着了…点一下叫醒", BUBBLE_SRC_LOCAL);
+}
+
+/** 醒来：睡觉-起来（若在）→ 待机循环。 */
+static void menu_wake(void) {
+    const local_anim_t *wake = pet_menu_sleep_wake();
+    s_sleep_pose = false;
+    s_sleep_pose_ms = 0;
+    menu_take_stage(); /* 起来这段也要完整播完，别被 bridge 的 anim 半路顶掉 */
+    ui_set_mood(UI_MOOD_IDLE);
+    if (wake != NULL) {
+        local_play_start_override(wake->name, 0, false);
+        ESP_LOGI(TAG, "[menu] 醒来：%s", wake->name);
+        bubble_show("睡醒啦！", BUBBLE_SRC_LOCAL);
+        return;
+    }
+    const local_anim_t *idle = pet_menu_idle_anim();
+    if (idle != NULL) {
+        local_play_start_override(idle->name, 0, true);
+        ESP_LOGI(TAG, "[menu] 醒来（无 睡觉-起来）：回 %s", idle->name);
+    } else {
+        local_play_stop();
+        ESP_LOGI(TAG, "[menu] 醒来（无 睡觉-起来/待机动画）：停播");
+    }
+    bubble_show("睡醒啦！", BUBBLE_SRC_LOCAL);
+}
+
+/** 分类随机：吃饭/玩耍/工作/余额/回应/节日/特效/日常。 */
+static void menu_random(pet_menu_item_t item) {
+    if (menu_blocked(pet_menu_name(item))) {
+        return;
+    }
+    /* 工作/余额是"语义状态"类：随机播一段更自然的是同样带工作状态的动画。 */
+    if (item == PET_MENU_WORK) {
+        ui_set_mood(UI_MOOD_WORKING);
+    }
+    const local_anim_t *anim = pet_menu_pick(item);
+    menu_play(anim, false, pet_menu_hint(item));
+    ESP_LOGI(TAG, "[menu] %s 分类命中 %s", pet_menu_name(item), anim != NULL ? anim->name : "(空)");
+}
+
 static void on_dock_item(int index, void *user) {
     (void)user;
-    ESP_LOGI(TAG, "[dock] 第 %d 项被点击 —— M2：映射到 cmd.op", index);
+    power_mgr_note_activity(); /* 暗屏时点菜单先点亮 */
+    const pet_menu_item_t item = (pet_menu_item_t)index;
+
+    if (item == PET_MENU_SETTINGS) {
+        settings_refresh_ui();
+        ui_settings_show();
+        ESP_LOGI(TAG, "[settings] 从互动菜单进入设置页");
+        return;
+    }
+    if (item == PET_MENU_SLEEP) {
+        menu_sleep();
+        return;
+    }
+    if (item == PET_MENU_WAKE) {
+        menu_wake();
+        return;
+    }
+    if (item >= PET_MENU_FOOD && item < PET_MENU_COUNT) {
+        menu_random(item);
+        return;
+    }
+    ESP_LOGW(TAG, "[menu] 未知菜单条目 %d", index);
 }
 
 /*────────────────────────────────────────────────────────────────────────────
@@ -646,6 +806,12 @@ static const char *pick_local_click_anim(void)
  */
 static void on_pet_tap(void *user) {
     (void)user;
+    power_mgr_note_activity();
+    if (s_sleep_pose) {
+        /* 睡觉姿势下摸宠物 = 叫醒：不播"点击回应"（否则会在被窝里挥手）。 */
+        menu_wake();
+        return;
+    }
     const char *name = pick_local_click_anim();
     if (name != NULL && local_play_start_override(name, 0, false)) {
         ESP_LOGI(TAG, "[pet] 摸头 → 本地立刻播 %s（不等网络）", name);
@@ -728,6 +894,12 @@ static bool anim_takeoverable(const char *name) {
 
 /** LVGL 每拍调用：说话开始/结束时切换表情（边沿触发，稳定期零开销）。 */
 static void speech_face_tick(void) {
+    /* 互动菜单/睡姿占用舞台时，说话表情不参与：菜单自己的提示气泡也在"打字"，
+     * 不拦的话会在 20 ms 内把用户点的动作顶成思考冒泡（实测睡觉被顶掉）。 */
+    if (s_menu_stage || s_sleep_pose) {
+        s_speech_face_active = false;
+        return;
+    }
     const bool speaking = audio_out_stream_busy() || ui_bubble_is_typing();
     const uint32_t now = app_now_ms();
     if (speaking) {
@@ -994,8 +1166,12 @@ static void lvgl_task(void *arg) {
     for (;;) {
         ui_app_tick();
 
-        /* 板载指示灯：把"当前在干嘛"投影成颜色。状态灯是环境反馈，屏幕关了也看得见。
-         * 内部 25 Hz 节流，这里每拍调用没有额外开销。 */
+        /* 背光省电分级：无触摸 → 降亮度 → 关背光；触摸/语音自动唤醒（见 power_mgr）。
+         * 放在状态灯之前：息屏那一拍状态灯就能跟着熄，不用等下一拍。 */
+        power_mgr_tick();
+
+        /* 板载指示灯：把"当前在干嘛"投影成颜色。屏亮时是环境反馈；
+         * 屏幕全灭时一起熄（见 led_status_input_t.screen_off）。内部 25 Hz 节流。 */
         {
             net_link_status_t leds = {0};
             net_link_get_status(&leds);
@@ -1006,11 +1182,10 @@ static void lvgl_task(void *arg) {
                 .mood = ui_get_mood(),
                 .recording = s_rec_active,
                 .speaking = audio_out_stream_busy(),
+                .screen_off = power_mgr_screen_off(),
             };
             led_status_tick(&lin);
         }
-        /* 背光省电分级：无触摸 → 降亮度 → 关背光；触摸/语音自动唤醒（见 power_mgr）。 */
-        power_mgr_tick();
         /* 录音/朗读/看设置页期间保持常亮：用户正在操作，不该中途变暗。 */
         if (s_rec_active || audio_out_stream_busy() || ui_settings_visible()) {
             power_mgr_note_activity();
@@ -1039,9 +1214,49 @@ static void lvgl_task(void *arg) {
                 .recording = s_rec_active,
                 .settings_visible = ui_settings_visible(),
                 .screen_on = !power_mgr_screen_off(), /* 暗屏也允许小动作；全灭才停 */
-                .one_shot_busy = local_play_active() && !local_play_is_looping(),
+                /* 睡觉姿势是"用户让它睡的"：别再随机插彩蛋把它吵醒 */
+                .one_shot_busy = (local_play_active() && !local_play_is_looping()) || s_sleep_pose,
             };
             idle_anim_tick(app_now_ms(), &idle_ctx);
+        }
+
+        /* 串口调试命令 {"cmd":"menu","item":N}：请求在别的任务里攒着，这里（LVGL 任务）
+         * 才真正执行 —— LVGL 不是线程安全的，串口任务不能直接改 UI。 */
+        {
+            const int req = pet_menu_take_request();
+            if (req >= 0) {
+                ESP_LOGI(TAG, "[menu] 串口调试请求：条目 %d", req);
+                on_dock_item(req, NULL);
+            }
+        }
+
+        /* 睡觉姿势守卫：bridge 用别的动画（干活/说话表情/点击回应）顶掉睡觉循环时，
+         * 及时退出"睡觉"状态，否则下一次摸头会被误当成"叫醒"。
+         * 头 1 s 不看：刚点完睡觉时 local_play_current() 还是上一个动画名
+         * （播放任务还没取走命令），实测会在 22 ms 后误判成"被顶掉"。 */
+        if (s_sleep_pose && s_sleep_pose_ms != 0 &&
+            (uint32_t)(app_now_ms() - s_sleep_pose_ms) >= 1000u) {
+            const char *cur = local_play_current();
+            if (cur != NULL && cur[0] != '\0' && !pet_menu_is_sleep_name(cur)) {
+                s_sleep_pose = false;
+                s_sleep_pose_ms = 0;
+                ESP_LOGI(TAG, "[menu] 睡觉姿势被 %s 顶掉 → 退出睡觉状态", cur);
+            }
+        }
+
+        /* 互动菜单舞台交还：动作播完回到待机循环（或兜底超时）后放开 hold，
+         * 让 bridge 的 anim 轮换和说话表情恢复正常。 */
+        if (s_menu_stage) {
+            const char *cur = local_play_current();
+            const bool settled = (cur != NULL && cur[0] != '\0' && local_play_is_looping() &&
+                                  !pet_menu_is_sleep_name(cur));
+            const bool timed_out = (uint32_t)(app_now_ms() - s_menu_stage_ms) >= MENU_STAGE_TIMEOUT_MS;
+            if (!s_sleep_pose && (settled || timed_out)) {
+                s_menu_stage = false;
+                local_play_set_hold(false);
+                ESP_LOGI(TAG, "[menu] 舞台交还（%s）",
+                         (cur != NULL && cur[0] != '\0') ? cur : "超时，无动画");
+            }
         }
         battery_tick(); /* 60 s 一次电量检查（读不到电池时静默） */
         sd_hotplug_tick(); /* TF 卡热插拔轮询（内部 5 s 节流） */
@@ -1066,7 +1281,9 @@ static void lvgl_task(void *arg) {
                 const local_anim_t *owner = (const local_anim_t *)dsc->reserved;
                 if (owner != NULL) {
                     ui_set_pet_frame_ex(dsc, owner->anchor_x, owner->anchor_y);
-                } else {
+                } else if (!s_sleep_pose) {
+                    /* 睡觉姿势期间推流帧让位：bridge 不知道用户从菜单点了「睡觉」，
+                     * 它的点击回应流还在推 —— 不拦的话睡姿会被推流帧一帧帧盖掉（撕裂）。 */
                     ui_set_pet_frame(dsc);
                 }
             }
@@ -1132,9 +1349,14 @@ static void lvgl_task(void *arg) {
                 }
             }
 
-            /* 连上之后，状态环/心情跟着 bridge 的投影走（休眠 > 干活 > 待机） */
+            /* 连上之后，状态环/心情跟着 bridge 的投影走（休眠 > 干活 > 待机）。
+             * 例外：用户从互动菜单点了「睡觉」时以本地 s_sleep_pose 为准 —— bridge 的
+             * state 里 sleep=0（它不知道用户点了菜单），每 450 ms 投影一次会在 0.5 s 内
+             * 把睡眠心情拉回 IDLE：状态灯闪回暖白、舞台标签也变成"待机"（实测发生）。 */
             if (st.state == NET_LINK_READY) {
-                if (st.sleeping) {
+                if (s_sleep_pose) {
+                    ui_set_mood(UI_MOOD_SLEEPING);
+                } else if (st.sleeping) {
                     ui_set_mood(UI_MOOD_SLEEPING);
                 } else if (st.work > 0) {
                     ui_set_mood(UI_MOOD_WORKING);

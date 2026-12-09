@@ -79,6 +79,7 @@ static struct {
     uint32_t last_tick_ms;
     led_mode_t mode;
     bool mode_valid;
+    bool blanked; /**< 当前因为"屏幕全灭"被强制熄灯（恢复时按状态重刷一帧） */
 } s_led;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
@@ -109,6 +110,7 @@ void led_status_init(void)
     s_led.boot_us = esp_timer_get_time();
     s_led.last_tick_ms = 0;
     s_led.mode_valid = false;
+    s_led.blanked = false;
     dsh_hal_led_set(0, 0, 0);
 }
 
@@ -177,6 +179,21 @@ void led_status_tick(const led_status_input_t *in)
 {
     if (s_level == LED_LEVEL_OFF) {
         return;
+    }
+    /* 屏幕全灭 → 状态灯一起熄（用户要求"熄屏后别留一盏灯"）。
+     * 只做一次硬件写 + 一条日志；亮屏回来后把 mode_valid 清掉，按当时状态重新刷帧。 */
+    if (in != NULL && in->screen_off) {
+        if (!s_led.blanked) {
+            s_led.blanked = true;
+            s_led.mode_valid = false;
+            dsh_hal_led_set(0, 0, 0);
+            ESP_LOGI(TAG, "屏幕全灭 → 状态灯熄灭");
+        }
+        return;
+    }
+    if (s_led.blanked) {
+        s_led.blanked = false;
+        ESP_LOGI(TAG, "屏幕点亮 → 状态灯恢复");
     }
     const uint32_t now = now_ms();
     const uint32_t uptime = now - (uint32_t)(s_led.boot_us / 1000);

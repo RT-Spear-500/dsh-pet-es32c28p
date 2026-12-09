@@ -12,6 +12,8 @@
  * {"ssid":"...","pass":"...","host":"10.0.0.2","port":8790,"token":"..."}
  * {"cmd":"status"}     -> PROV:STATUS {"ssid":..,"host":..,"port":..,"tokenLen":..}
  * {"cmd":"ping"}       -> PROV:PONG
+ * {"cmd":"sd"}         -> PROV:SD {...}           TF 卡/资源包诊断
+ * {"cmd":"menu","item":N} -> PROV:MENU            模拟点互动菜单第 N 项（0..10，见 pet_menu.h）
  * ```
  * 设备回复（另起一行，PC 直接按前缀解析）：
  * ```

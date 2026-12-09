@@ -20,6 +20,7 @@ set(dsh_srcs
     "hal/hal_esp32.c"
     "idle_anim.c"
     "led_status.c"
+    "pet_menu.c"
     "frame/frame_decode.c"
     "net/net_link.c"
     "net/provisioning.c"

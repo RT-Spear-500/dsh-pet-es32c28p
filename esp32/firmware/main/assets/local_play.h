@@ -50,6 +50,26 @@ void local_play_set_hold(bool hold);
  */
 bool local_play_start_ambient(const char *name, uint8_t fps, bool loop);
 
+/**
+ * 给**下一段**排队（链式播放）：当前这一段（通常是一次性动作）正常播完后，
+ * 不回落待机，而是直接接上 
+ame。
+ *
+ * 为什么需要它：互动菜单的「睡觉」是 睡觉-开始 → 睡觉-循环 两段 —— 中间如果
+ * 插一帧待机呼吸（默认回落路径），角色会先站起来再躺下，看起来像穿帮。
+ *
+ * 语义：
+ *   - 只排一段（再调一次覆盖）；新命令（local_play_start / stop / override）会作废它；
+ *   - 若 
+ame 在资源包里不存在，等价于没排（照常回落待机）；
+ *   - 必须在当前动画已在播时调用才有意义（菜单是先 start 再 queue_next）。
+ *
+ * @param fps 0 = 用资源包原始帧率
+ * @param loop 接上的那一段是否循环（睡觉-循环 = true）
+ * @return true 表示已记下（不代表该动画一定存在）
+ */
+bool local_play_queue_next(const char *name, uint8_t fps, bool loop);
+
 /** 同 `local_play_start`，但**绕过 hold**（用户在说话表情期间戳宠物用）。 */
 bool local_play_start_override(const char *name, uint8_t fps, bool loop);
 

@@ -25,6 +25,7 @@
 #include "soc/uart_pins.h"
 #include "settings/net_config.h"
 #include "storage/sd_card.h"
+#include "pet_menu.h"
 
 static const char *TAG = "serialcfg";
 
@@ -126,6 +127,20 @@ static bool handle_line(char *line)
         if (strcmp(cmd->valuestring, "sd") == 0) {
             cJSON_Delete(root);
             reply_sd();
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "menu") == 0) {
+            /* 调试/自动化：模拟点一下互动菜单的第 N 项（0..10）。
+             * 只记一个待执行值，真正的播放由 LVGL 任务取走执行（LVGL 非线程安全）。 */
+            const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "item");
+            const int idx = cJSON_IsNumber(item) ? (int)item->valuedouble : -1;
+            cJSON_Delete(root);
+            if (idx < 0) {
+                reply("PROV:ERR bad_item");
+            } else {
+                pet_menu_request(idx);
+                reply("PROV:MENU");
+            }
             return false;
         }
     }

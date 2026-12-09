@@ -1,6 +1,13 @@
 /**
  * @file ui_dock.c
- * @brief Dock 菜单骨架：底部滑入的浮层 + 4x3 网格 11 项 + 模态遮罩。
+ * @brief 互动菜单（Dock）：底部滑入的浮层 + 4x3 网格 11 项 + 模态遮罩。
+ *
+ * 这是**与宠物互动的入口**：MENU 按钮 / 底部上滑打开，11 项都是「让它做点什么」
+ * （睡觉 / 醒来 / 吃饭 / 玩耍 / 工作 / 余额 / 回应 / 节日 / 特效 / 日常 + 设置）。
+ *
+ * 为什么不做成一整页动作列表：真机只有 320x240，115 个动作名里有 12 个用了
+ * GB2312 一级字库之外的字（会渲染成方框），而且列表滚起来也认不全；
+ * 按「玩什么」分类、由固件在该类里随机挑一个，和桌面版右键菜单的交互一致。
  *
  * 交互：
  *   - 底盘菜单按钮 / 从屏幕底部上滑 → ui_dock_show()
@@ -19,28 +26,31 @@
 #define DOCK_HANDLE_H 4
 #define DOCK_HANDLE_Y 10
 #define DOCK_COUNT_W 70
-#define ICON_Y 5
-#define TEXT_Y 21
+#define ICON_Y 4
+#define TEXT_Y 18
 #define SCRIM_OPA 130
 
 typedef struct dock_item_def {
-    const char *symbol; /**< LV_SYMBOL_* 图标（仅占位，真图标后续换成图片） */
-    const char *label;  /**< ASCII 占位文案（中文留给 CJK 字库阶段） */
+    const char *symbol; /**< LV_SYMBOL_* 图标（符号字体自带） */
+    const char *label;  /**< 中文标签（2 个字，14px 黑体） */
 } dock_item_def_t;
 
-/* 顺序与 dsh-pet 桌面右键菜单的主项对齐；M0 只做占位。 */
+/* 顺序 = 固件 pet_menu_item_t 的契约（main.c 的 on_dock_item 按 index 分发）：
+ *   0 睡觉  1 醒来  2 吃饭  3 玩耍  4 工作
+ *   5 余额  6 回应  7 节日  8 特效  9 日常  10 设置
+ * 前 10 项都是「让它做点什么」，最后一项保留系统入口。 */
 static const dock_item_def_t ITEMS[UI_DOCK_ITEM_COUNT] = {
-    { LV_SYMBOL_ENVELOPE, "CHAT" },
-    { LV_SYMBOL_BELL,     "PING" },
-    { LV_SYMBOL_IMAGE,    "MEME" },
-    { LV_SYMBOL_CHARGE,   "BALANCE" },
-    { LV_SYMBOL_TINT,     "WEATHER" },
-    { LV_SYMBOL_LIST,     "TODO" },
-    { LV_SYMBOL_PLAY,     "WORK" },
-    { LV_SYMBOL_POWER,    "SLEEP" },
-    { LV_SYMBOL_VIDEO,    "ANIM" },
-    { LV_SYMBOL_EYE_OPEN, "DISPLAY" },
-    { LV_SYMBOL_SETTINGS, "SETTINGS" },
+    { LV_SYMBOL_POWER,     "睡觉" },
+    { LV_SYMBOL_EYE_OPEN,  "醒来" },
+    { LV_SYMBOL_CHARGE,    "吃饭" },
+    { LV_SYMBOL_PLAY,      "玩耍" },
+    { LV_SYMBOL_LIST,      "工作" },
+    { LV_SYMBOL_DOWNLOAD,  "余额" },
+    { LV_SYMBOL_BELL,      "回应" },
+    { LV_SYMBOL_HOME,      "节日" },
+    { LV_SYMBOL_VIDEO,     "特效" },
+    { LV_SYMBOL_DIRECTORY, "日常" },
+    { LV_SYMBOL_SETTINGS,  "设置" },
 };
 
 static lv_obj_t *s_scrim;
@@ -141,8 +151,10 @@ static lv_obj_t *create_item(lv_obj_t *grid, int index)
     lv_obj_t *label = lv_label_create(item);
     lv_obj_remove_style_all(label);
     lv_obj_set_pos(label, 0, TEXT_Y);
-    lv_obj_set_size(label, UI_DOCK_ITEM_W, 12);
-    lv_obj_set_style_text_font(label, ui_fonts.tiny, 0);
+    lv_obj_set_size(label, UI_DOCK_ITEM_W, 16);
+    /* 中文必须用 CJK 字库（ui_fonts.small = dsh_pet_font_14）；
+     * ui_fonts.tiny 是 montserrat_10，只有 ASCII，中文会渲染成方框。 */
+    lv_obj_set_style_text_font(label, ui_fonts.small, 0);
     lv_obj_set_style_text_color(label, lv_color_hex(UI_COLOR_INK_FAINT), 0);
     lv_obj_set_style_text_letter_space(label, 1, 0);
     lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
@@ -193,17 +205,17 @@ void ui_dock_create(lv_obj_t *parent, void (*on_item)(int index, void *user), vo
     lv_obj_set_style_text_font(title, ui_fonts.small, 0);
     lv_obj_set_style_text_color(title, lv_color_hex(UI_COLOR_INK_DIM), 0);
     lv_obj_set_style_text_letter_space(title, 3, 0);
-    lv_label_set_text(title, "DOCK");
+    lv_label_set_text(title, "互动");
 
     lv_obj_t *count = lv_label_create(s_sheet);
     lv_obj_remove_style_all(count);
-    lv_obj_set_pos(count, UI_DOCK_W - 16 - DOCK_COUNT_W, DOCK_TITLE_Y + 2);
-    lv_obj_set_size(count, DOCK_COUNT_W, 14);
-    lv_obj_set_style_text_font(count, ui_fonts.tiny, 0);
+    lv_obj_set_pos(count, UI_DOCK_W - 16 - DOCK_COUNT_W, DOCK_TITLE_Y);
+    lv_obj_set_size(count, DOCK_COUNT_W, 16);
+    lv_obj_set_style_text_font(count, ui_fonts.small, 0);
     lv_obj_set_style_text_color(count, lv_color_hex(UI_COLOR_INK_FAINT), 0);
     lv_obj_set_style_text_letter_space(count, 1, 0);
     lv_obj_set_style_text_align(count, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_label_set_text(count, "11 ITEMS");
+    lv_label_set_text(count, "点一下");
 
     lv_obj_t *grid = lv_obj_create(s_sheet);
     lv_obj_remove_style_all(grid);
