@@ -9,17 +9,22 @@
 #include "sd_card.h"
 
 #include <dirent.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "assets/local_assets.h"
 #include "assets/local_play.h"
 #include "driver/sdmmc_host.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "sdmmc_cmd.h"
 
 static const char *TAG = "sd";
@@ -66,6 +71,14 @@ static int64_t s_last_poll_us;   /**< 上次轮询时刻（0 = 还没轮询过�
 static uint8_t s_probe_fails;    /**< 连续探测失败次数（饱和在 SD_PROBE_FAIL_LIMIT） */
 static uint16_t s_blocked_count; /**< 连续"卡读不到但不能/没能卸载"次数（只用于日志节流） */
 static uint16_t s_mount_tries;   /**< 未挂载期间尝试挂载的次数（日志节流用） */
+
+/* 第 27 批：读盘错误诊断 + 快速重探。
+ * 计数只需近似（诊断用），用 volatile 32 位整数即可；唯一需要原子性的是
+ * s_recheck 标志——用 bool 的读改写，最坏丢一次请求，不影响正确性。 */
+static volatile uint32_t s_io_ok_count;
+static volatile uint32_t s_io_err_count;
+static volatile uint32_t s_recheck_count;
+static volatile bool s_recheck_pending;
 
 /**
  * 挂载实现。
@@ -203,26 +216,54 @@ static bool probe_pack_read(void)
 
 static bool probe_card(void)
 {
-    if (!assets_is_on_sd()) {
-        /* 资源包来自 flash：运行时没有 FATFS I/O，直接发 CMD13 问卡在不在。 */
-        return sdmmc_get_status(s_card) == ESP_OK;
+    /* 单次探活里再重试一次：一次 CRC/超时在廉价卡 + GPIO matrix 走线上并不罕见，
+     * 但"连续 2 次探活都失败"（≈4 s，每次内部 2 次尝试）才判定拔出，避免误报。 */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        bool ok;
+        if (!assets_is_on_sd()) {
+            /* 资源包来自 flash：运行时没有 FATFS I/O，直接发 CMD13 问卡在不在。 */
+            ok = (sdmmc_get_status(s_card) == ESP_OK);
+        } else {
+            ok = probe_pack_read();
+        }
+        if (ok) {
+            return true;
+        }
+        if (attempt == 0) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
     }
-    return probe_pack_read();
+    return false;
 }
 
 void sd_card_poll_hotplug(void)
 {
+    /* 读盘错误触发的"立即重探"：跳过本次节流，让应用层在 ~1 拍内就知道卡还在不在。
+     * 只在真的有错误时才发生，所以不会把 2 s 一次的预算打穿。 */
+    const bool force = s_recheck_pending;
+    if (force) {
+        s_recheck_pending = false;
+        s_recheck_count++;
+        s_last_poll_us = 0;
+    }
+
     const int64_t now_us = esp_timer_get_time();
 
     /* 函数级节流（头文件里说明了为什么双保险）。首次调用只记时刻就返回：
      * app_main 启动时已经 sd_card_mount() 过一次，这里没必要立刻再试。 */
-    if (s_last_poll_us != 0 && now_us - s_last_poll_us < (int64_t)SD_POLL_INTERVAL_MS * 1000) {
+    if (!force && s_last_poll_us != 0 && now_us - s_last_poll_us < (int64_t)SD_POLL_INTERVAL_MS * 1000) {
         return;
     }
-    const bool first_call = (s_last_poll_us == 0);
-    s_last_poll_us = now_us;
-    if (first_call) {
-        return;
+    /* 首次调用只记时刻就返回（开机已经挂载过一次）；force 时不能走这条捷径，
+     * 否则"读失败 → 立即重探"会被当成开机首探吞掉。 */
+    if (force) {
+        s_last_poll_us = now_us;
+    } else {
+        const bool first_call = (s_last_poll_us == 0);
+        s_last_poll_us = now_us;
+        if (first_call) {
+            return;
+        }
     }
 
     /* ── 未挂载：每 5 s 试一次，等卡插回来 ── */
@@ -329,4 +370,100 @@ esp_err_t sd_card_unmount(void)
         ESP_LOGW(TAG, "FATFS 卸载返回 %s（关机流程继续）", esp_err_to_name(err));
     }
     return err;
+}
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 第 27 批：读盘错误诊断 / 快速重探 / 压力读测试
+ *──────────────────────────────────────────────────────────────────────────*/
+
+void sd_card_note_io_error(void)
+{
+    s_io_err_count++;
+    s_recheck_pending = true; /* 读失败 → 下一拍立刻探活，别等满 2 s */
+}
+
+void sd_card_note_io_ok(void) { s_io_ok_count++; }
+
+void sd_card_request_recheck(void) { s_recheck_pending = true; }
+
+void sd_card_get_io_stats(uint32_t *ok, uint32_t *err, uint32_t *rechecks)
+{
+    if (ok != NULL) {
+        *ok = s_io_ok_count;
+    }
+    if (err != NULL) {
+        *err = s_io_err_count;
+    }
+    if (rechecks != NULL) {
+        *rechecks = s_recheck_count;
+    }
+}
+
+esp_err_t sd_card_io_test(uint32_t chunks, uint32_t chunk_bytes, sd_card_io_test_t *out)
+{
+    if (out == NULL || chunks == 0 || chunk_bytes == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!s_mounted) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (chunks > 2000) {
+        chunks = 2000;
+    }
+    if (chunk_bytes < 512) {
+        chunk_bytes = 512;
+    }
+    if (chunk_bytes > 32768) {
+        chunk_bytes = 32768;
+    }
+
+    FILE *fp = fopen(SD_ASSETS_PATH, "rb");
+    if (fp == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return ESP_FAIL;
+    }
+    const long size = ftell(fp);
+    if (size <= (long)chunk_bytes + 512) {
+        fclose(fp);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    uint8_t *buf = heap_caps_malloc(chunk_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        buf = malloc(chunk_bytes);
+    }
+    if (buf == NULL) {
+        fclose(fp);
+        return ESP_ERR_NO_MEM;
+    }
+
+    const int64_t t_all = esp_timer_get_time();
+    for (uint32_t i = 0; i < chunks; i++) {
+        const long span = size - (long)chunk_bytes;
+        long off = (long)(esp_random() % (uint32_t)span);
+        off &= ~511L; /* 扇区对齐：避免把"跨扇区"的额外成本算进随机读 */
+        const int64_t t0 = esp_timer_get_time();
+        const bool ok = (fseek(fp, off, SEEK_SET) == 0) && (fread(buf, 1, chunk_bytes, fp) == chunk_bytes);
+        const uint32_t ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+        if (ms > out->max_ms) {
+            out->max_ms = ms;
+        }
+        out->chunks++;
+        if (ok) {
+            out->ok++;
+            sd_card_note_io_ok();
+        } else {
+            out->err++;
+            sd_card_note_io_error();
+            ESP_LOGW(TAG, "压力读失败：off=%ld len=%" PRIu32 "（第 %" PRIu32 " 块）", off, chunk_bytes, i + 1);
+        }
+    }
+    out->total_ms = (uint32_t)((esp_timer_get_time() - t_all) / 1000);
+    free(buf);
+    fclose(fp);
+    return ESP_OK;
 }

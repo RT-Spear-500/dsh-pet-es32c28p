@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "assets/local_assets.h"
+#include "assets/local_play.h"
 #include "cJSON.h"
 #include "driver/uart.h"
 #include "driver/usb_serial_jtag.h"
@@ -81,14 +82,51 @@ static bool json_str(const cJSON *obj, const char *key, char *dst, size_t dstsz)
     return true;
 }
 
-/** TF 卡诊断：mounted=挂载成功, media=最近探活可读, source=当前资源包来源(sd/flash/none)。 */
+/**
+ * TF 卡诊断：mounted=挂载成功, media=最近探活可读, source=当前资源包来源(sd/flash/none)。
+ *
+ * 第 27 批起附带读盘统计：ioOk/ioErr = 资源读取路径成功/失败次数，
+ * rechecks = 因读失败触发的"立即重探"次数，playErr = 播放器累计错误帧数。
+ * 用户反馈"卡偶尔掉"时，用这几个数就能区分"卡真读不了"和"播放器偶发"。
+ */
 static void reply_sd(void)
 {
-    char buf[224];
+    uint32_t io_ok = 0;
+    uint32_t io_err = 0;
+    uint32_t rechecks = 0;
+    uint32_t played = 0;
+    uint32_t play_err = 0;
+    uint32_t avg_ms = 0;
+    sd_card_get_io_stats(&io_ok, &io_err, &rechecks);
+    local_play_get_stats(&played, &play_err, &avg_ms);
+
+    char buf[384];
     snprintf(buf, sizeof(buf),
-             "PROV:SD {\"mounted\":%s,\"media\":%s,\"source\":\"%s\",\"info\":\"%s\"}",
+             "PROV:SD {\"mounted\":%s,\"media\":%s,\"source\":\"%s\",\"info\":\"%s\","
+             "\"ioOk\":%lu,\"ioErr\":%lu,\"rechecks\":%lu,\"played\":%lu,\"playErr\":%lu,\"avgMs\":%lu}",
              sd_card_mounted() ? "true" : "false", sd_card_media_ok() ? "true" : "false",
-             local_assets_source(), sd_card_info());
+             local_assets_source(), sd_card_info(), (unsigned long)io_ok, (unsigned long)io_err,
+             (unsigned long)rechecks, (unsigned long)played, (unsigned long)play_err,
+             (unsigned long)avg_ms);
+    reply(buf);
+}
+
+/** SD 压力读测试：`{"cmd":"sdtest","chunks":64}`，随机偏移读 4 KB/块，只读。 */
+static void reply_sd_test(uint32_t chunks)
+{
+    sd_card_io_test_t res;
+    const esp_err_t err = sd_card_io_test(chunks, 4096, &res);
+    if (err != ESP_OK) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "PROV:ERR sdtest_%s", esp_err_to_name(err));
+        reply(buf);
+        return;
+    }
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "PROV:SDTEST {\"chunks\":%lu,\"ok\":%lu,\"err\":%lu,\"maxMs\":%lu,\"totalMs\":%lu}",
+             (unsigned long)res.chunks, (unsigned long)res.ok, (unsigned long)res.err,
+             (unsigned long)res.max_ms, (unsigned long)res.total_ms);
     reply(buf);
 }
 
@@ -130,6 +168,29 @@ static bool handle_line(char *line)
         if (strcmp(cmd->valuestring, "sd") == 0) {
             cJSON_Delete(root);
             reply_sd();
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "sdfail") == 0) {
+            /* 调试/自动化：强制接下来 N 次 SD 资源读失败，验证播放器"读盘熔断 → 自愈"。
+             * 例：{"cmd":"sdfail","count":20}；count=0 关闭注入。 */
+            const cJSON *count_item = cJSON_GetObjectItemCaseSensitive(root, "count");
+            uint32_t count = cJSON_IsNumber(count_item) ? (uint32_t)count_item->valuedouble : 20;
+            cJSON_Delete(root);
+            local_assets_debug_fail_reads(count);
+            reply("PROV:SDFAIL");
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "sdtest") == 0) {
+            /* 调试/诊断：随机偏移压力读卡上资源包，量化误码率（只读，不改卡）。
+             * chunks 缺省 64（256 KB），上限 2000（8 MB）；读失败会驱动一次立即探活。 */
+            const cJSON *chunks_item = cJSON_GetObjectItemCaseSensitive(root, "chunks");
+            uint32_t chunks = cJSON_IsNumber(chunks_item) ? (uint32_t)chunks_item->valuedouble : 64;
+            cJSON_Delete(root);
+            if (chunks == 0 || chunks > 2000) {
+                reply("PROV:ERR bad_chunks");
+            } else {
+                reply_sd_test(chunks);
+            }
             return false;
         }
         if (strcmp(cmd->valuestring, "menu") == 0) {

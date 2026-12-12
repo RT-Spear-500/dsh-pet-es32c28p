@@ -10,6 +10,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "esp_err.h"
@@ -104,3 +105,16 @@ const char *local_play_current(void);
 
 /** 已播放帧数 / 解码失败帧数（诊断用）。 */
 void local_play_get_stats(uint32_t *played, uint32_t *errors, uint32_t *avg_ms);
+
+/**
+ * @brief 取走"读盘熔断"事件（第 27 批）。
+ *
+ * 播放任务连续 `LOCAL_PLAY_READ_FAIL_LIMIT` 帧读不到数据时会停播并置位这个标志；
+ * 主循环（LVGL 任务）下一拍取走，做两件事：请求 SD 立即重探 + 重启待机动画，
+ * 把"永久卡在同一帧"降级成"一次短暂停顿"。
+ *
+ * @param name     输出：熔断时正在播的动画名（可为 NULL）
+ * @param name_cap 输出缓冲大小
+ * @return true 表示本次取到了一次熔断事件（取走后自动清零）
+ */
+bool local_play_take_stall(char *name, size_t name_cap);

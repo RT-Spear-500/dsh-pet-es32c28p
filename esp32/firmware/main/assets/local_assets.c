@@ -19,6 +19,8 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "sdkconfig.h"
 #include "storage/sd_card.h"
 
@@ -56,6 +58,8 @@ typedef enum {
 static src_t s_src;
 static const esp_partition_t *s_part;
 static FILE *s_fp;
+/** 调试注入：剩余"强制读失败"次数（见 local_assets_debug_fail_reads）。 */
+static volatile uint32_t s_debug_fail_reads;
 static anim_entry_t s_anims[PACK_MAX_ANIMS];
 static int s_count;
 static uint32_t s_pack_bytes;
@@ -81,6 +85,54 @@ static uint32_t rd32(const uint8_t *p) {
 }
 
 /**
+ * 从 SD 读一段包内数据（带重试 + 诊断计数，第 27 批）。
+ *
+ * 为什么要重试：SDMMC 走 GPIO matrix（不是 IO_MUX 直连）上到 20 MHz，偶发 CRC/超时
+ * 在廉价卡上很常见 —— 一次失败就放弃会让播放器卡在同一帧（用户看到的"动作突然停顿"）。
+ * 重试 2 次（共 3 次尝试）通常就能过去；三次都失败才认为是真的坏块/卡掉线。
+ *
+ * 每次失败都会 `sd_card_note_io_error()`：主循环据此在下一拍立即探活，不用等满 2 s。
+ */
+static esp_err_t pack_read_sd(uint32_t off, void *buf, size_t len)
+{
+    /* 调试注入（第 27 批）：串口 sdfail 命令让读失败，用来验证熔断/自愈路径。 */
+    if (s_debug_fail_reads > 0) {
+        s_debug_fail_reads--;
+        sd_card_note_io_error();
+        if (s_debug_fail_reads == 0) {
+            ESP_LOGW(TAG, "调试注入：读盘失败次数已用完（本次 off=%" PRIu32 "）", off);
+        }
+        return ESP_FAIL;
+    }
+
+    /* 诊断日志节流：24 fps 下坏块会每帧失败，不能刷屏（UART 会拖慢渲染）。 */
+    static uint32_t retry_ok_logged;
+    static uint32_t fail_logged;
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (s_fp != NULL && fseek(s_fp, (long)off, SEEK_SET) == 0 && fread(buf, 1, len, s_fp) == len) {
+            sd_card_note_io_ok();
+            if (attempt > 0 && retry_ok_logged < 10) {
+                retry_ok_logged++;
+                ESP_LOGW(TAG, "SD 读重试成功（off=%" PRIu32 " len=%u，第 %d 次尝试）", off, (unsigned)len,
+                         attempt + 1);
+            }
+            return ESP_OK;
+        }
+        sd_card_note_io_error();
+        if (attempt < 2) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+    }
+
+    fail_logged++;
+    if (fail_logged <= 5 || (fail_logged % 50) == 0) {
+        ESP_LOGW(TAG, "SD 读失败（off=%" PRIu32 " len=%u，累计 %" PRIu32 " 次）", off, (unsigned)len, fail_logged);
+    }
+    return ESP_FAIL;
+}
+
+/**
  * 从当前数据源读一段包内数据。
  * @param off 包内绝对偏移
  */
@@ -90,13 +142,7 @@ static esp_err_t pack_read(uint32_t off, void *buf, size_t len)
         return esp_partition_read(s_part, off, buf, len);
     }
     if (s_src == SRC_SD) {
-        if (s_fp == NULL || fseek(s_fp, (long)off, SEEK_SET) != 0) {
-            return ESP_FAIL;
-        }
-        if (fread(buf, 1, len, s_fp) != len) {
-            return ESP_FAIL;
-        }
-        return ESP_OK;
+        return pack_read_sd(off, buf, len);
     }
     return ESP_ERR_INVALID_STATE;
 }
@@ -391,3 +437,9 @@ esp_err_t local_assets_read_frame(const local_anim_t *anim, int frame, uint8_t *
 }
 
 uint32_t local_assets_pack_bytes(void) { return s_pack_bytes; }
+
+void local_assets_debug_fail_reads(uint32_t n)
+{
+    s_debug_fail_reads = n;
+    ESP_LOGW(TAG, "调试注入：接下来 %" PRIu32 " 次 SD 资源读强制失败%s", n, n == 0 ? "（已关闭）" : "");
+}

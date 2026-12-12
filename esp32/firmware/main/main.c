@@ -1112,8 +1112,15 @@ static void sd_hotplug_tick(void) {
          * 插卡看起来像"没反应"，这是用户反馈"热插拔识别不了"的一个来源）。 */
         power_mgr_note_activity();
         if (mounted) {
-            /* 卡回来了：重扫资源包 → 卡上全量动画自动恢复，不用重启。 */
-            local_play_stop_wait(300);
+            /* 卡回来了：重扫资源包 → 卡上全量动画自动恢复，不用重启。
+             * 必须先确认播放器真的停了：它可能正卡在死卡的 fread 里，这时释放
+             * 帧表/关闭 FILE* 就是 use-after-free。没停下就保持"挂载状态未同步"，
+             * 下一拍重试这条分支。 */
+            if (!local_play_stop_wait(300)) {
+                ESP_LOGW(TAG, "[sd] 播放任务未在 300 ms 内停下，本轮不重扫（下一拍重试）");
+                s_sd_was_mounted = false;
+                return;
+            }
             const esp_err_t err = local_assets_reload();
             if (err == ESP_OK && local_play_start("待机呼吸休闲", 24, true)) {
                 bubble_show("TF 卡接上了，已切回卡上动画", BUBBLE_SRC_LOCAL);
@@ -1142,7 +1149,11 @@ static void sd_hotplug_tick(void) {
         if (!media_ok) {
             ESP_LOGW(TAG, "[sd] TF 卡读不到了 → 切到内置资源包");
             power_mgr_note_activity(); /* 点亮屏幕，让"卡没了"的提示看得见 */
-            local_play_stop_wait(300);
+            if (!local_play_stop_wait(300)) {
+                ESP_LOGW(TAG, "[sd] 播放任务未在 300 ms 内停下，本轮不卸载（下一拍重试）");
+                s_sd_was_ok = true;
+                return;
+            }
             /* 顺序很关键：先 release（关掉卡上的 FILE*），再卸载 FATFS，最后重扫。
              * 反过来先 reload 再卸载的话，万一探活是误报、卡其实还能读，reload 会重新
              * 打开 SD 上的 FILE*，卸载后就成了悬空句柄（fread 走已释放的 VFS）。
@@ -1161,7 +1172,11 @@ static void sd_hotplug_tick(void) {
             /* 卡从"读不到"恢复成"可读"：可能是同一张卡接触恢复，也可能是**换了一张卡**。
              * 必须重扫资源包，否则播放器还在用旧索引（甚至旧卡的文件表）。 */
             ESP_LOGI(TAG, "[sd] TF 卡恢复可读 → 重扫资源包（可能是换卡）");
-            local_play_stop_wait(300);
+            if (!local_play_stop_wait(300)) {
+                ESP_LOGW(TAG, "[sd] 播放任务未在 300 ms 内停下，本轮不重扫（下一拍重试）");
+                s_sd_was_ok = false;
+                return;
+            }
             const esp_err_t err = local_assets_reload();
             if (err == ESP_OK) {
                 local_play_start("待机呼吸休闲", 24, true);
@@ -1346,7 +1361,25 @@ static void lvgl_task(void *arg) {
             }
         }
         battery_tick(); /* 60 s 一次电量检查（读不到电池时静默） */
-        sd_hotplug_tick(); /* TF 卡热插拔轮询（内部 5 s 节流） */
+        sd_hotplug_tick(); /* TF 卡热插拔轮询（内部 2 s 节流） */
+
+        /* 播放读盘熔断（第 27 批）：连续多帧读不到数据 → 立即重探 + 重启待机动画。
+         * 修的是"TF 卡偶尔掉 → 宠物动作突然停顿"里最难受的一环：原来播放器会永远
+         * 重试同一帧（画面永久定格），现在 0.4 s 内自愈，卡真坏了再由上一行的
+         * sd_hotplug_tick 降级到内置动画并弹提示。 */
+        {
+            char stalled[48] = {0};
+            if (local_play_take_stall(stalled, sizeof(stalled))) {
+                ESP_LOGE(TAG, "[sd] 播放读盘连续失败（%s）→ 请求立即探活", stalled);
+                sd_card_request_recheck();
+                power_mgr_note_activity(); /* 万一是息屏时出错，让用户看到恢复画面 */
+                if (sd_card_media_ok()) {
+                    /* 卡还读得到：多半是坏块/瞬断，换一段动画继续，不打扰用户。 */
+                    local_play_start("待机呼吸休闲", 24, true);
+                }
+                /* 卡读不到 → sd_hotplug_tick 的降级路径下一拍触发（弹"已切内置动画"）。 */
+            }
+        }
         happy_mood_tick();
         /* 设置页可见时每 ~450 ms 刷新一次电池/网络信息（无电池时也能看到 ADC 原始电压）。 */
         if (ui_settings_visible() && (ticks % 45) == 0) {

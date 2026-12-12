@@ -110,3 +110,12 @@ esp_err_t local_assets_read_frame(const local_anim_t *anim, int frame, uint8_t *
 
 /** 资源包占用字节数（日志用）。 */
 uint32_t local_assets_pack_bytes(void);
+
+/**
+ * @brief 调试注入：让接下来 n 次"从 SD 读资源"强制失败（0 = 关闭）。
+ *
+ * 用于**验证播放器读盘熔断/自愈**这条新路径（第 27 批）——总不能真去拔卡或制造坏块。
+ * 只在串口调试命令 `{"cmd":"sdfail","count":N}` 里用；正常逻辑不会调用。
+ * 注入的失败同样计入 `sd_card_note_io_error()`，因此会触发立即探活，行为与真失败一致。
+ */
+void local_assets_debug_fail_reads(uint32_t n);

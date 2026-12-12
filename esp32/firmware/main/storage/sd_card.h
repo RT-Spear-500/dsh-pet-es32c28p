@@ -10,6 +10,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "esp_err.h"
 
@@ -65,6 +66,54 @@ bool sd_card_mounted(void);
 
 /** 卡的容量与文件系统名（给日志用；未挂载时返回空串）。 */
 const char *sd_card_info(void);
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 读盘错误上报 / 快速重探 / 诊断
+ *
+ * 背景（第 27 批）：用户反馈"TF 卡有时候会掉，宠物动作突然停顿"。播放路径原来只有
+ * "读失败就下一帧再试"——如果坏的是资源包里某一段（坏块/接触不良导致的 CRC），
+ * 探活的 4 字节随机读可能一直成功，播放器却会永久卡在同一帧。这里把"读失败"变成
+ * 一等信号：计数 + 请求立即重探，主循环据此恢复（详见 bring-up 第 27 批）。
+ *──────────────────────────────────────────────────────────────────────────*/
+
+/** @brief 资源/播放路径上报一次 SD 读**失败**（累计计数，并请求下一拍立即重探）。 */
+void sd_card_note_io_error(void);
+
+/** @brief 资源/播放路径上报一次 SD 读**成功**（累计计数，用于算误码率）。 */
+void sd_card_note_io_ok(void);
+
+/** @brief 请求下一拍立刻探活（不等 2 s 节流）。用于读失败后快速确认卡还在不在。 */
+void sd_card_request_recheck(void);
+
+/**
+ * @brief 读取诊断计数（串口 `{"cmd":"sd"}` 用）。
+ * @param ok       成功读次数（可为 NULL）
+ * @param err      失败读次数
+ * @param rechecks 因错误触发的立即重探次数
+ */
+void sd_card_get_io_stats(uint32_t *ok, uint32_t *err, uint32_t *rechecks);
+
+/** 卡上资源包压力读结果（串口 `{"cmd":"sdtest"}` 用）。 */
+typedef struct {
+    uint32_t chunks;   /**< 实际读的块数 */
+    uint32_t ok;       /**< 成功块数 */
+    uint32_t err;      /**< 失败块数 */
+    uint32_t max_ms;   /**< 单块最长耗时 */
+    uint32_t total_ms; /**< 总耗时 */
+} sd_card_io_test_t;
+
+/**
+ * @brief 对卡上 `/sdcard/assets.pack` 做随机偏移压力读（**只读**，不改卡）。
+ *
+ * 用途：区分"卡真的读不了"和"播放路径偶发"。PC 端串口命令能立刻得到误码率；
+ * 失败块会走 `sd_card_note_io_error()`，因此也会触发一次立即探活。
+ *
+ * @param chunks      读多少块（1..2000，建议 64~256）
+ * @param chunk_bytes 每块字节数（512..32768，建议 4096）
+ * @param out         结果
+ * @return ESP_OK 完成；ESP_ERR_INVALID_STATE 未挂载；ESP_ERR_NOT_FOUND 卡上没有资源包
+ */
+esp_err_t sd_card_io_test(uint32_t chunks, uint32_t chunk_bytes, sd_card_io_test_t *out);
 
 /**
  * @brief 主动卸载 FATFS（关机/深睡前，或"卡读不到后重新挂载"前用）。

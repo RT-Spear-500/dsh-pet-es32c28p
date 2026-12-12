@@ -43,6 +43,21 @@ static const char *TAG = "local_play";
 #define LOCAL_PLAY_ADAPT_MARGIN 1.15  /**< 目标周期 = 均耗时 × 该倍数 */
 #define LOCAL_PLAY_MIN_FPS 8          /**< 自适应下限 */
 
+/* ── 读盘失败熔断（第 27 批）───────────────────────────────────────────────
+ * 用户反馈"TF 卡有时候会掉，宠物动作突然停顿"。原实现在读帧失败时只是"下一拍
+ * 再读同一帧"：坏块/接触不良会让它**永远卡在同一帧**，而且日志只打前 3 条，
+ * 看起来就是"突然不动了"。
+ *
+ * 现在：连续失败 8 帧（≈330 ms）→ 判定本段读不下去 → 停播 + 置 stall 标志，
+ * 主循环下一拍立即探活并重启待机动画。把"永久冻结"降级成"一次短暂停顿"。
+ * 为什么是 8：单次 CRC/超时通常 1~2 帧内重试就恢复；8 帧足够确认不是瞬抖，
+ * 又不会让用户盯着静止画面超过 0.4 s。 */
+#define LOCAL_PLAY_READ_FAIL_LIMIT 8
+
+/** 播放任务读盘熔断时填的动画名（主循环取走用于日志） */
+static volatile bool s_stall_pending;
+static char s_stall_name[48];
+
 /** 播放命令（任务与调用方之间传递） */
 typedef struct {
     const local_anim_t *anim;
@@ -145,7 +160,21 @@ static void play_task(void *arg)
 
             if (local_assets_prepare(anim) != ESP_OK) {
                 ESP_LOGE(TAG, "帧表读取失败：%s", anim->name);
+                /* 修（第 27 批）：这里原来只置 s_active=false，却把 s_current 留成
+                 * 刚设的动画名 —— idle_anim 看到"当前动画 == 自己发起的动作"就以为
+                 * 它在播，再也不会重试，画面**永久定格**。现在清名 + 上报熔断，
+                 * 交给主循环立即探活并重启待机动画。 */
                 s_active = false;
+                s_current[0] = '\0';
+                snprintf(s_stall_name, sizeof(s_stall_name), "%s", anim->name);
+                s_stall_pending = true;
+                /* 顺带清掉旧命令，避免信号量残留导致同一段坏动画再试一次。 */
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                if (!s_pending) {
+                    s_cmd.anim = NULL;
+                    s_cmd.stop = true;
+                }
+                xSemaphoreGive(s_lock);
                 break;
             }
 
@@ -162,7 +191,9 @@ static void play_task(void *arg)
             int64_t next_us = esp_timer_get_time();
             const int64_t run_start_us = next_us;
             uint32_t decoded = 0;
+            uint32_t read_fail_streak = 0; /**< 连续读帧失败次数（熔断用） */
             bool interrupted = false;
+            bool stalled = false; /**< 熔断停播（区别于"被新命令打断"） */
 
             /* 预读第 0 帧到缓冲 0，之后每帧都"先渲染当前、再预读下一帧"。
              * 这样 SD 读延迟永远落在等下一帧的空间里，不占渲染关键路径。 */
@@ -196,10 +227,24 @@ static void play_task(void *arg)
                 }
                 if (!have[cur]) {
                     s_errors++;
-                    if (s_errors <= 3) {
-                        ESP_LOGE(TAG, "读帧失败（%s 帧 %d）", anim->name, frame);
+                    read_fail_streak++;
+                    if (read_fail_streak == 1 || read_fail_streak >= LOCAL_PLAY_READ_FAIL_LIMIT) {
+                        ESP_LOGE(TAG, "读帧失败（%s 帧 %d，连续 %" PRIu32 " 次）", anim->name, frame,
+                                 read_fail_streak);
                     }
+                    if (read_fail_streak >= LOCAL_PLAY_READ_FAIL_LIMIT) {
+                        /* 熔断：这一段读不下去了。停播并交给主循环"立即探活 + 重启待机动画"，
+                         * 不再无限重试同一帧（那正是"动作突然停顿"的直接原因）。 */
+                        snprintf(s_stall_name, sizeof(s_stall_name), "%s", anim->name);
+                        s_stall_pending = true;
+                        s_errors++;
+                        interrupted = true;
+                        stalled = true;
+                        break;
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(5)); /* 读失败别满速空转抢 CPU/WiFi */
                 } else {
+                    read_fail_streak = 0;
                     const int64_t trend = esp_timer_get_time();
                     const bool rendered =
                         frame_decode_render_owned(s_col_buf[cur], col_len[cur], s_mask_buf[cur], mask_len[cur], anim);
@@ -300,6 +345,17 @@ static void play_task(void *arg)
             }
             s_active = false;
             s_current[0] = '\0';
+            if (stalled) {
+                /* 熔断收尾：绝不能让外层命令循环"原地重播"同一段坏动画（实测会连撞）。
+                 * 清掉旧命令（若有新命令待处理则保留），回外层等主循环下发的待机动画。 */
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                if (!s_pending) {
+                    s_cmd.anim = NULL;
+                    s_cmd.stop = true;
+                }
+                xSemaphoreGive(s_lock);
+                break;
+            }
             if (!interrupted) {
                 /* 链式下一段最优先：菜单「睡觉」= 睡觉-开始 → 睡觉-循环。
                  * 中间绝不能插一帧待机（角色会先站起来再躺下，一眼穿帮），所以
@@ -550,4 +606,16 @@ void local_play_get_stats(uint32_t *played, uint32_t *errors, uint32_t *avg_ms)
     if (avg_ms != NULL) {
         *avg_ms = s_avg_ms;
     }
+}
+
+bool local_play_take_stall(char *name, size_t name_cap)
+{
+    if (!s_stall_pending) {
+        return false;
+    }
+    s_stall_pending = false;
+    if (name != NULL && name_cap > 0) {
+        snprintf(name, name_cap, "%s", s_stall_name);
+    }
+    return true;
 }
