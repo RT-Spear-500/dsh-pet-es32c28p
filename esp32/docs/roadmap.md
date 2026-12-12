@@ -31,6 +31,8 @@
 | M7.15 音效收尾 + 对话/碎碎念/图片 | ① 短音效（松手"哒"108 ms / 按下 238 ms）播完立刻 mute，但音频还在 128 ms I2S DMA 里 → 收尾先补 **144 ms 静音**排空 DMA 再关 PA（串口 `sound` 命令实测留证）。② Dock 11 → **14 项**（5×3）：新增「对话（不干活）」（一次性 chat、不弹派活确认）、「碎碎念」（`cmd whisper`）、「图片」（内置演示图 + 桌面表情包）；设置移到第 14 格。③ 新增设备**静帧图片** `kind=0x04`（独立 300×220 RGB565A8 PSRAM 缓冲 + 全屏浮层，点一下/到点收起），bridge `image.mjs` 表情包 PNG→JPEG（ffmpeg 强制 `yuvj420p`，ROM tjpgd 不解 4:4:4）+ 缓存；聊天/碎碎念回复带配图自动下发。④ 图片解码借用 `s_prod` 与动画解码串行（ROM tjpgd 工作池全进程一份）。实测 220×220 解码 49~60 ms、PSRAM 无泄漏；固件 `0x269470`（第 25 批，见 bring-up §25） |
 | M7.16 语速标定 + 「对话」移到确认条 | ① 用设备同音色（edge/zh-CN-XiaoyiNeural）合成 7 段台词实测：原始 4.10~5.43 字/秒（加权 226.5 ms/字，含 TTS 尾部固定 ~0.86 s 静音），去掉尾部静音后有效 **181~191 ms/字**；分页停留 **500 → 190 ms/字**、上限 **10 s → 12 s**（bridge `welcome.ui` 与固件缺省同步）。实测 121 字回复分三页 hold **7600 / 6840 / 7410 ms**，合计 21.85 s，与 TTS 22.45 s 相差 <3%。② 「对话（不干活）」从 Dock 移到语音识别后的确认条：**派活 / 对话 / 算了**三个按钮（对话只走 DSH `/chat`、不派活），Dock 回到 **13 项**（5×3，最后一行 3 个）。③ 串口新增 `asr` / `confirm` 调试注入（走真实语音事件队列 / 确认回调），没有麦克风也能回归三按钮；模拟器新增三按钮截图 `docs/confirm.png`。固件 `0x269740`（第 26 批，见 bring-up §26） |
 | M7.17 TF 卡读盘自愈 + 诊断 | 「TF 卡偶尔掉 → 宠物动作突然停顿」：抓到三处把「偶发读盘失败」放大成「永久定格」的软件缺陷——① SD 读没有重试；② 读帧失败后永远重试同一帧（日志只打前 3 条）；③ 帧表读失败时 `s_current` 残留动画名，`idle_anim` 以为在播而永不重试。修法：读盘 3 次重试 + 连续 8 帧失败熔断（≈0.33 s）+ 主循环立即探活并重启待机动画；热插拔降级路径检查 `local_play_stop_wait()` 返回值，避免释放播放任务正在读的帧表。新增串口诊断 `sd`（`ioOk/ioErr/rechecks`）、`sdtest`（随机 4 KB 压力读）、`sdfail`（读失败注入）。实测：压力读 64/64、注入 24 次失败后 **0.3 s 熔断、61 ms 内恢复播放**；7 分钟长跑 0 新增错误。固件 `0x26a320`（第 27 批，见 bring-up §27） |
+| M7.18 气泡自动过期 + 无消息隐藏气泡框 | 「接收到的消息不会自动过期」：根因是设备 `apply_state_say()` **先按 sayCounter 去重 return**，bridge 到期把 `say` 收敛成 null（counter 不变）时收起信号被吞掉 → 气泡永远停在最后一句（旧固件 3 分钟 TTS 实测 `[bubble] 收起` 0 次）。修法：空台词优先处理 + `sayDurMs` 精确时长 + toast/独立 say 的 `duration` + **12 s 兜底超时**（打字/翻页中到期则 pending，放完再收）+ `s_say_from_state` 来源标记（state 的清空不误收 toast）。`ui_bubble` 新增整框显隐：没有台词时底板+小尾巴+头像一起隐藏。bridge 投影新增 `sayDurMs`；串口新增 `{"cmd":"saysim"}`；模拟器新增 `--bubble-clear N`。实测：兜底 12020 ms / 显式 3018 ms / 真实 chat 10010 ms 自动收起；121 字长回复 4 页翻完才收；空框截图对比无残留。固件 `0x26a6a0`（第 28 批，见 bring-up §28） |
+| M7.19 唤醒词（计划） | 方案与可行性 spike 完成：ESP-SR 2.6.2 + WakeNet9 + AFE（1 mic+1 ref）；spike 实测模型 `srmodels.bin` **284 KB**（推荐分区 286K），AFE+WakeNet 官方开销 ≈ **内部 RAM 76 KB / PSRAM 1.06 MB / ~28% 单核**；`model` 分区放在原未使用的 `storage`（0xF20000，assets/coredump 偏移不变）。施工图见 [`docs/wake-word-plan.md`](wake-word-plan.md)（29-1 集成 → 29-2 指标 → 29-3 自动录音 → 29-4 AEC 可选） |
 
 ---
 
@@ -164,7 +166,7 @@ bridge 已经有 `/voice/speak` + `ffmpeg` 重采样 + `kind=0x02` PCM 分片 + 
 | 电池 | 代码完成、板上没电池 | 装电池 → 分压比标定 → 低电关机实测 |
 | TF 卡稳定性 | ✅ 已修「读盘失败 → 永久定格」并加诊断（第 27 批） | 若 sdtest 仍报错：SD 时钟 20 → 10 MHz 提高信号余量，或换卡/查卡座接触 |
 | AEC + 流式 ASR | 整段上传、播报时不录音 | 回声消除后做免提对话、边说边听、播报可打断 |
-| 唤醒词 | 按住说话 | ESP-SR WakeNet（RAM ~100 KB、误唤醒实测） |
+| 唤醒词 | 方案+spike 完成（[施工图](wake-word-plan.md)），代码未动 | 29-1 集成 esp-sr → 29-2 唤醒率/误唤醒实测 → 29-3 唤醒后自动录音；模型 284 KB 放 `model` 分区 |
 | 音频质量 | 断流/电音已修（第 17 批） | 用户复听特定音量下的小喇叭失真，必要时压上限/加余量 |
 | 时区/时间 | 固定东八区、靠 bridge 校时，断网重启回 `--:--` | `welcome.tzOffsetSec` / 设置页时区；想断电走时需 RTC |
 | 字库 | GB2312 一级 3755 字 | 扩 `tools/fontgen/charset.txt` 重新生成 |
@@ -189,10 +191,18 @@ bridge 已经有 `/voice/speak` + `ffmpeg` 重采样 + `kind=0x02` PCM 分片 + 
 
 ## P2 · 更远（语音自然化）
 
-### 9. 唤醒词
-现在是"按住说话"（可靠、隐私好、但一只手要空出来）。离线 KWS（如 ESP-SR 的
-WakeNet/dark_wakeword）加在 Core0 上，检测到"嘿，小蓝"再进录音，是体验质变；
-代价是 RAM（~100 KB 级）和误唤醒率，需要专门测。
+### 9. 唤醒词（已立项，第 29 批）
+现在是"按住说话"（可靠、隐私好、但一只手要空出来）。离线 KWS 方案已定：
+**ESP-SR 2.6.2 + WakeNet9 + AFE（1 mic + 1 ref）**，唤醒词先用内置「你好小智 / 你好小鑫」，
+「嗨小蓝」等链路稳定后再走定制。
+
+可行性 spike（2026-12-12，未上板）已量到硬指标：
+- `srmodels.bin = 291,149 B（284 KB）`（wn9_hilexin + vadnet1_medium，推荐分区 286K）；
+- 官方 S3 参考：AFE + WakeNet9 ≈ 内部 RAM 76 KB + PSRAM 1.06 MB + ~28% 单核；
+- `model` 分区可以放在**原未使用的 `storage`**（0xF20000/384 KB），assets 与 coredump 偏移不变，
+  不需要重烧 12 MB 资源包；
+- 集成障碍（`third_party/cjson` 与 `espressif__cjson` 命名冲突、组件管理器不能走代理等）
+  和分阶段计划见 [`docs/wake-word-plan.md`](wake-word-plan.md)。
 
 ### 10. 流式 ASR + AEC
 - 现在是一次性上传整段（松开后等 0.5~1 s）。流式识别能边说话边上屏；

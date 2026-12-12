@@ -53,6 +53,7 @@ bool show_hit;         /**< --show-hit：把宠物可点区画成虚线框（回
     ui_mood_t mood;        /**< --mood */
     int32_t ring;          /**< --ring：0..1000 */
     const char *bubble;    /**< --bubble：初始台词 */
+    uint32_t bubble_clear_at; /**< --bubble-clear：第 N 帧清空气泡（验证"没消息时隐藏整框"） */
     uint32_t page_hold_ms;     /**< --page-hold：单页固定值/上限（默认 12000） */
     uint32_t page_per_char_ms; /**< --page-per-char：每字毫秒，0 = 不按字数（默认 190 = 实测语速） */
     bool font_check;       /**< --font-check：只做中文字库自检然后退出 */
@@ -112,6 +113,7 @@ static void print_usage(const char *argv0)
     "  --settings           open the on-board settings page before capturing\n"
     "  --menu-tap           let the MENU button open the settings page (pair with --tap 292,220)\n"
            "  --bubble <text>      initial speech-bubble line (UTF-8; long text is auto-wrapped/paged)\n"
+           "  --bubble-clear <n>   clear the bubble at frame N (verifies the empty-bubble frame is hidden)\n"
            "  --bubble-preset <n>  preset demo line for bubble layout: short|zh|long\n"
            "                       (zh = 40 chars -> two 14px lines; long = 164 chars -> 5 pages)\n"
            "  --mood <name>        idle|happy|thinking|working|sleeping\n"
@@ -244,6 +246,8 @@ static int parse_args(int argc, char **argv, sim_options_t *opt)
             opt->font_check = true;
         } else if (strcmp(arg, "--bubble") == 0 && i + 1 < argc) {
             opt->bubble = argv[++i];
+        } else if (strcmp(arg, "--bubble-clear") == 0 && i + 1 < argc) {
+            opt->bubble_clear_at = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(arg, "--bubble-preset") == 0 && i + 1 < argc) {
             const char *preset = bubble_preset_text(argv[++i]);
             if (preset == NULL) {
@@ -638,6 +642,11 @@ static int run_headless(const sim_options_t *opt)
         inject_demo_tap(opt, &tap_stage, (uint64_t)i * 16u);
         inject_demo_drag(opt, &drag_stage, (uint64_t)i * 16u);
         (void)sim_display_pump_events(); /* 消费合成事件（headless 下队列照常工作） */
+        if (opt->bubble_clear_at != 0 && i == opt->bubble_clear_at) {
+            /* --bubble-clear：验证"没有消息时气泡框隐藏"（清空后整框不再绘制）。 */
+            ui_set_bubble_text("");
+            dsh_hal_log(DSH_HAL_LOG_INFO, "sim", "bubble cleared at frame %u", (unsigned)i);
+        }
         dsh_hal_delay_ms(16);
         ui_app_tick();
     }

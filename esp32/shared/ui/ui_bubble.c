@@ -89,6 +89,7 @@ typedef struct {
 } fit_budget_t;
 
 static lv_obj_t *s_root;
+static lv_obj_t *s_tail; /**< 小尾巴：和底板同生共隐，空内容时不留半截影子 */
 static lv_obj_t *s_label;
 static lv_obj_t *s_progress_track;
 static lv_obj_t *s_progress_fill;
@@ -221,6 +222,31 @@ static void layout_label(int32_t text_h, const lv_font_t *font)
     lv_obj_set_style_text_font(s_label, font, 0);
     lv_obj_set_pos(s_label, TEXT_X, (UI_BUBBLE_H - text_h) / 2);
     lv_obj_set_size(s_label, TEXT_W, text_h);
+}
+
+/**
+ * 整框显隐（底板 + 小尾巴；头像/文字/进度条都是 s_root 的子对象，跟着走）。
+ *
+ * 【为什么要隐藏而不是只清文字】气泡底板是常驻对象，清空文字后仍会画出一块
+ * 46px 高的空圆角条 + 小尾巴 —— 空闲时看就像屏幕上永远挂着一个"对话框占位"。
+ * 没有台词时整框隐藏，来台词时再显示，视觉上和"宠物自己冒出一句话"一致。
+ */
+static void frame_show(bool on)
+{
+    if (s_root == NULL) {
+        return;
+    }
+    if (on) {
+        lv_obj_remove_flag(s_root, LV_OBJ_FLAG_HIDDEN);
+        if (s_tail != NULL) {
+            lv_obj_remove_flag(s_tail, LV_OBJ_FLAG_HIDDEN);
+        }
+    } else {
+        lv_obj_add_flag(s_root, LV_OBJ_FLAG_HIDDEN);
+        if (s_tail != NULL) {
+            lv_obj_add_flag(s_tail, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
 }
 
 static void progress_show(bool on)
@@ -410,7 +436,7 @@ void ui_bubble_create(lv_obj_t *parent)
     }
 
     /* 先建尾巴、后建气泡：气泡在上层，尾巴上半被遮住 → 看起来是一个整体。 */
-    create_tail(parent);
+    s_tail = create_tail(parent);
 
     s_root = lv_obj_create(parent);
     lv_obj_remove_style_all(s_root);
@@ -451,6 +477,7 @@ void ui_bubble_create(lv_obj_t *parent)
     lv_timer_pause(s_flip);
 
     s_done = true;
+    frame_show(false); /* 启动时没有台词：先整框隐藏，来第一条台词再显示 */
 }
 
 void ui_bubble_set_page_timing(uint32_t fixed_ms, uint32_t per_char_ms)
@@ -537,6 +564,7 @@ void ui_bubble_set_text(const char *utf8)
         return;
     }
 
+    frame_show(true); /* 先显示整框，再排版（隐藏状态下量文字尺寸不受影响，但统一先显示更直观） */
     select_fit();
     s_cp_total = count_codepoints(s_len);
     s_cp_base = 0;
@@ -581,6 +609,7 @@ void ui_bubble_clear(void)
     lv_label_set_text(s_label, "");
     layout_label(lv_font_get_line_height(ui_fonts.body), ui_fonts.body);
     progress_show(false);
+    frame_show(false); /* 没有台词：整框（底板+小尾巴+头像）一起隐藏 */
 }
 
 bool ui_bubble_is_typing(void)

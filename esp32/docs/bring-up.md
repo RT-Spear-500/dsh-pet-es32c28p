@@ -2647,6 +2647,7 @@ I (68413) frame: 静帧图片解码：220x220，11554 字节 → 60 ms（不透�
 | `{"cmd":"sound","kind":"press"\|"release"}` | 直接播触摸音效（验证 25.1 的 DMA 排空，不必真的点屏幕） |
 | `{"cmd":"sdtest","chunks":64}` | 随机偏移压力读卡上 `assets.pack`（4 KB/块，只读），量化误码率/最大延迟（第 27 批） |
 | `{"cmd":"sdfail","count":24}` | 强制接下来 N 次 SD 资源读失败，验证播放器读盘熔断/自愈（第 27 批） |
+| `{"cmd":"saysim","text":"...","holdMs":3000}` | 注入一条网络台词（走真实邮箱/归属/到期路径），验证气泡自动收起与空框隐藏；holdMs=0 用 12 s 兜底（第 28 批） |
 
 ### 25.5 结论
 
@@ -2903,3 +2904,91 @@ PROV:SD {"mounted":true,"media":true,"source":"sd",...,"ioOk":10645,"ioErr":0,"r
 - 新增可复用诊断：`sd` 计数、`sdtest` 压力读、`sdfail` 注入。
 - 文件：`storage/sd_card.[ch]`、`assets/local_assets.[ch]`、`assets/local_play.[ch]`、
   `main.c`、`net/serial_config.c`。
+
+---
+
+## 第 28 批 · 气泡自动过期 + 无消息时隐藏气泡框（2026-12-12）
+
+用户反馈两件事：**“接收到的消息不会自动过期”**、**“没有消息时把气泡框隐藏”**。
+
+### 28.1 根因：过期信号被“同一句”去重吞掉了
+
+| # | 环节 | 原来的行为 | 结果 |
+|---|---|---|---|
+| 1 | bridge `state-projector` 到期收敛 | 只把投影里的 `say` 置空，**不改 say 叶子的 counter** | 下发的 `say=null` 与上一句 `sayCounter` 相同 |
+| 2 | 设备 `apply_state_say()` | **先按 counter 去重 `return`**，再看 null 分支 | 收起信号被整段吞掉，气泡永远停在最后一句 |
+| 3 | bridge `toast`（“已发给 DSH…”） | 设备侧 NET 来源 `hold=0`，没有对应的 clear 消息 | toast 也永不超时 |
+| 4 | `ui_bubble` 底板 | 常驻对象，清空只把文字置空 | 空闲时屏幕顶部永远挂一块 46px 空圆角条 + 小尾巴 |
+
+**旧固件的直接证据**：M7.17 真机跑 3 分钟 TTS（两次 chat + 分页），日志里
+`[bubble] 收起` **出现 0 次**，最后一句一直挂在气泡上。
+
+### 28.2 改动
+
+**设备侧（`net/net_link.c` / `net/net_link.h`）**
+- `apply_state_say()`：**空台词无条件优先当“收起”处理**，不再被 counter 去重拦下。
+- 新增 `sayDurMs` 解析：bridge 把 say 叶子的展示时长（缺省 10 s）随 state 下发，设备按它精确到期。
+- `toast` / `say` 消息支持 `duration` 字段；`take_say()` 现在把时长一起交给 UI。
+- 新增 `s_say_from_state` 来源标记：**只有 state 自己上屏的那句才认 `say=null` 收起**；
+  toast/独立 say 有自己的时长，不会被“恰好这拍 state 里 say 是空”误收。
+- 新增调试注入 `{"cmd":"saysim","text":"...","holdMs":N}`（走同一邮箱/归属/到期路径）。
+
+**设备侧（`main/main.c`）**
+- `BUBBLE_NET_HOLD_MS = 12000` **兜底超时**：bridge 没给时长、或 null 在 WS 重连/丢包时没送到，也会自己收。
+- 到期时若还在打字/翻页，走既有 `bubble_request_clear()` → 标 pending，**整段放完才收**（长回复不被腰斩）。
+
+**UI（`shared/ui/ui_bubble.c`）**
+- 新增 `s_tail` 与 `frame_show()`：没有台词时**底板 + 小尾巴 + 头像 + 进度条整框隐藏**，
+  来台词再显示；启动时默认隐藏。下方舞台/底栏布局不受影响（气泡位置固定，隐藏不占位）。
+
+**Bridge（`bridge/state-projector.mjs`）**
+- `state.pet` 新增 `sayDurMs`（来自 say 叶子的 `duration`，沿用 3 s~120 s 钳制）。
+
+**模拟器（`pc-sim`）**
+- 新增 `--bubble-clear <n>`：第 n 帧清空台词，用于回归“空内容隐藏整框”截图。
+
+### 28.3 上板验证（COM3，固件 `0x26a6a0`，较 M7.17 `0x26a320` +896 B）
+
+**① 兜底超时（bridge 不给时长）**
+
+```
+I (50064) app: [bubble] net 45 B（停 12000 ms）   ← {"cmd":"saysim","holdMs":0}
+I (62084) app: [bubble] 收起                     ← +12020 ms，兜底生效
+```
+
+**② 显式时长**
+
+```
+I (78115) app: [bubble] net 42 B（停 3000 ms）
+I (81133) app: [bubble] 收起                     ← +3018 ms
+```
+
+**③ 真实 bridge 台词（走 DSH /chat，带 sayDurMs）**
+
+```
+I (256763) app: [bubble] net 16 B（停 12000 ms）     ← bridge toast「已发给 DSH…」
+I (260324) app: [bubble] net 101 B（停 10000 ms）    ← 回复（bridge 下发 sayDurMs=10000）
+I (270334) app: [bubble] 收起                        ← +10010 ms，自动过期
+```
+
+**④ 长回复分页不被腰斩**：337 B / 121 码点 → 4 页（hold 6840/…/2090 ms），
+state 的 10 s 到期落在分页进行中 → 标 pending，**翻完最后一页才收**：
+
+```
+page 4 bytes 304..337 of 337 hold 2090ms   …  text done: 4 page(s) shown
+I (325093) app: [bubble] 收起     ← 距上屏 300726 共 24.4 s（分页结束即收）
+```
+
+**⑤ 空框隐藏（模拟器对比截图）**
+
+`--bubble-clear 10` 前（`sim-bubble-on.png`）气泡框 + 尾巴可见；清空后（`sim-bubble-off.png`）
+**底板、小尾巴、头像整块消失**，IDLE/音量环/宠物/底栏位置完全不变。
+
+### 28.4 结论
+
+- 根因不是“bridge 不收敛”，而是**设备把收敛后的 null 当成了“同一句”丢掉**；现在
+  state 空台词优先处理 + 12 s 兜底双保险，toast 也有自己的到期。
+- 没有消息时整框隐藏，空闲画面干净；长回复分页期间到期会等放完再收。
+- 新增可复用调试：`{"cmd":"saysim"}`、`--bubble-clear`。
+- 文件：`net/net_link.[ch]`、`main.c`、`shared/ui/ui_bubble.c`、`bridge/state-projector.mjs`、
+  `pc-sim/src/main.c`。

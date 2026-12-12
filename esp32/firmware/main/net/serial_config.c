@@ -193,6 +193,24 @@ static bool handle_line(char *line)
             }
             return false;
         }
+        if (strcmp(cmd->valuestring, "saysim") == 0) {
+            /* 调试/自动化：注入一条网络台词，验证"收到 → 到点收起 → 空内容隐藏整框"。
+             * holdMs 缺省 0 = 设备兜底超时（12 s）；例：{"cmd":"saysim","text":"测试","holdMs":3000}。 */
+            const cJSON *text_item = cJSON_GetObjectItemCaseSensitive(root, "text");
+            const cJSON *hold_item = cJSON_GetObjectItemCaseSensitive(root, "holdMs");
+            const uint32_t hold = cJSON_IsNumber(hold_item) ? (uint32_t)hold_item->valuedouble : 0;
+            if (!cJSON_IsString(text_item) || text_item->valuestring[0] == '\0') {
+                cJSON_Delete(root);
+                reply("PROV:ERR bad_text");
+                return false;
+            }
+            char text[NET_SAY_MAX];
+            snprintf(text, sizeof(text), "%s", text_item->valuestring);
+            cJSON_Delete(root);
+            net_link_debug_inject_say(text, hold);
+            reply("PROV:SAYSIM");
+            return false;
+        }
         if (strcmp(cmd->valuestring, "menu") == 0) {
             /* 调试/自动化：模拟点一下互动菜单的第 N 项（0..12，契约见 pet_menu_item_t）。
              * 只记一个待执行值，真正的播放由 LVGL 任务取走执行（LVGL 非线程安全）。 */

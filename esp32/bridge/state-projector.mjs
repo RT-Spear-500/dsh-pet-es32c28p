@@ -216,6 +216,11 @@ export function projectState(pollState, o) {
        * state 是整段投影，动画一变就会重推整段；没有这个字段的话设备会把同一句
        * 气泡重新打字、说话表情也跟着重启（用户实测的"动作被重置"来源之一）。 */
       sayCounter: leaves?.say?.counter ?? 0,
+      /* 这句台词的展示时长（毫秒）。设备用它在本地兜底收起：
+       * 正常路径是 bridge 到期把 say 收敛成 null（设备据此清气泡），但那次 null
+       * 若在 WS 重连/丢包时没送到，设备就永远停在最后一句。带上下发后设备可以
+       * "到点自己收"，不依赖链路状态。 */
+      sayDurMs: readSayDuration(sayData),
       anim,
       sleep: sleeping,
       work,

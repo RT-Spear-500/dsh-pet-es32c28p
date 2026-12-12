@@ -108,12 +108,25 @@ bool net_link_send_cmd(const char *op);
  * **空串表示"收起气泡"**：bridge 会在台词的展示时长（`duration`，缺省 10 s）到了之后
  * 把 `state.pet.say` 置空；设备据此清掉气泡，否则一句话会永远挂在屏幕上（"空闲时对话框被占用"）。
  *
+ * @param hold_ms 可选输出：这条台词自带的展示时长（毫秒，0 = bridge 没给）。
+ *                 `state.pet.say` 的时长来自 say 叶子的 `duration`（bridge 在投影里以
+ *                `sayDurMs` 下发）；`toast` 消息可带 `duration` 字段。设备侧还有兜底
+ *                超时，桥接端漏发/网络丢包也不会让气泡永久停留。
+ *
  * 网络任务不能碰 LVGL，所以它只把文字放进单槽邮箱，由 lvgl_task 每拍调用本函数
  * 取走并 `ui_set_bubble_text()`。返回 false 表示没有新台词。
  */
 #define NET_SAY_MAX 512 /**< 台词上限：bridge 侧 120 码点 ≈ 360 B，必须留足否则长文本永远分不了页 */
 
-bool net_link_take_say(char *buf, size_t len);
+bool net_link_take_say(char *buf, size_t len, uint32_t *hold_ms);
+
+/**
+ * @brief 调试注入一条网络台词（走与 bridge 台词完全相同的邮箱/归属/到期路径）。
+ *
+ * 只给串口 `{"cmd":"saysim","text":"...","holdMs":N}` 用：没有 bridge 也能回归
+ * "气泡收到 → 到点自己收起 → 空内容隐藏整框"这条链路，包括 holdMs=0 的兜底超时。
+ */
+void net_link_debug_inject_say(const char *text, uint32_t hold_ms);
 
 /** @brief 状态枚举 → 短名（"idle"/"wifi"/"ws"/"ready"），给日志与 UI 用。 */
 const char *net_link_state_name(net_link_state_t state);

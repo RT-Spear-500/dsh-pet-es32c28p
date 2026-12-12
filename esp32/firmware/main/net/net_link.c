@@ -113,6 +113,9 @@ static volatile bool s_wifi_got_ip;
 static portMUX_TYPE s_say_lock = portMUX_INITIALIZER_UNLOCKED;
 static char s_say_buf[NET_SAY_MAX];
 static volatile bool s_say_pending;
+static volatile uint32_t s_say_hold_ms; /**< 这条台词自带的展示时长（0 = bridge 没给） */
+/** 邮箱里这条台词是否来自 state.pet.say（只有它该被"say 变 null"收起）。 */
+static bool s_say_from_state;
 
 const char *net_link_state_name(net_link_state_t state) {
     switch (state) {
@@ -154,7 +157,7 @@ void net_link_get_status(net_link_status_t *out) {
     *out = s_status; /* 结构体小且无指针，允许轻微撕裂；UI 只用它显示文字 */
 }
 
-bool net_link_take_say(char *buf, size_t len) {
+bool net_link_take_say(char *buf, size_t len, uint32_t *hold_ms) {
     if (buf == NULL || len == 0 || !s_say_pending) {
         return false;
     }
@@ -163,6 +166,10 @@ bool net_link_take_say(char *buf, size_t len) {
     if (had) {
         strncpy(buf, s_say_buf, len - 1);
         buf[len - 1] = '\0';
+        if (hold_ms != NULL) {
+            *hold_ms = s_say_hold_ms;
+        }
+        s_say_hold_ms = 0;
         s_say_pending = false;
     }
     taskEXIT_CRITICAL(&s_say_lock);
@@ -183,14 +190,27 @@ static void push_say_clear(void) {
         return; /* 本来就是空的：不用打扰 UI */
     }
     s_last_say[0] = '\0';
+    s_say_from_state = false;
     taskENTER_CRITICAL(&s_say_lock);
     s_say_buf[0] = '\0';
+    s_say_hold_ms = 0;
     s_say_pending = true;
     taskEXIT_CRITICAL(&s_say_lock);
     strncpy(s_status.last_msg, "say-clear", sizeof(s_status.last_msg) - 1);
 }
 
-static void push_say(const char *text) {
+/**
+ * 把一条网络台词放进 UI 邮箱。
+ *
+ * @param hold_ms    这条台词的展示时长（毫秒，0 = bridge 没给，由 UI 兜底超时）。
+ * @param from_state true = 来自 `state.pet.say`（受 bridge 到期收敛控制）；
+ *                   false = toast / say 独立消息 / 调试注入（只由自己的时长收）。
+ *
+ * 【为什么区分来源】bridge 的 state 每拍都带 `say` 叶子。如果 toast 上屏后紧接着
+ * 来了一个 `say=null` 的 state，把 toast 当成"bridge 说该收了"就会把用户还没读完的
+ * 提示秒收掉。所以空 say 只收**state 自己上屏的**那一句。
+ */
+static void push_say_hold(const char *text, uint32_t hold_ms, bool from_state) {
     if (text == NULL || text[0] == '\0') {
         push_say_clear();
         return;
@@ -205,8 +225,10 @@ static void push_say(const char *text) {
     taskENTER_CRITICAL(&s_say_lock);
     strncpy(s_say_buf, text, sizeof(s_say_buf) - 1);
     s_say_buf[sizeof(s_say_buf) - 1] = '\0';
+    s_say_hold_ms = hold_ms;
     s_say_pending = true;
     taskEXIT_CRITICAL(&s_say_lock);
+    s_say_from_state = from_state;
     strncpy(s_status.last_msg, "say", sizeof(s_status.last_msg) - 1);
 }
 
@@ -216,26 +238,51 @@ static char s_state_say[192];
  * 导致"同一句"判断失效 —— 必须用 double 比。 */
 static double s_state_say_counter = -1;
 
-static void apply_state_say(const cJSON *say, const cJSON *counter) {
+/**
+ * @param hold_ms 这条 say 的展示时长（bridge 投影的 `sayDurMs`；0 = 没给）。
+ *
+ * 【第 28 批：为什么"空台词"必须放在 counter 去重之前】
+ * bridge 的到期收敛（state-projector 的 `project()`）只把投影里的 `say` 置空，
+ * **不会改 say 叶子的 counter** —— 所以下发的 `sayCounter` 仍等于上一句。旧实现
+ * 先按 counter 相等 `return`，收起信号被整段吞掉，气泡就永远停在最后一句。
+ * 现在空台词**先于去重**处理，且只认 state 自己上屏的那句（见 s_say_from_state），
+ * 不会误收 toast/独立 say。
+ */
+static void apply_state_say(const cJSON *say, const cJSON *counter, uint32_t hold_ms) {
     const bool has_counter = (counter != NULL && cJSON_IsNumber(counter));
     const double c = has_counter ? counter->valuedouble : -1;
+    const bool has_text = cJSON_IsString(say) && say->valuestring[0] != '\0';
+
+    if (!has_text) {
+        if (has_counter) {
+            s_state_say_counter = c;
+        }
+        s_state_say[0] = '\0';
+        /* 只收 state 自己上屏的那句：toast/独立 say 有自己的时长，不能被
+         * "恰好这拍 state 里 say 是 null"误收掉。 */
+        if (s_say_from_state) {
+            push_say_clear();
+        }
+        return;
+    }
+
     if (has_counter) {
         if (c == s_state_say_counter) {
             return; /* 同一句，state 只是被动画变化带着重推 */
         }
         s_state_say_counter = c;
+    } else if (strcmp(s_state_say, say->valuestring) == 0) {
+        return; /* 没有 counter 时的退路：文本相同就不重复上屏 */
     }
-    if (cJSON_IsString(say) && say->valuestring[0] != '\0') {
-        if (!has_counter && strcmp(s_state_say, say->valuestring) == 0) {
-            return; /* 没有 counter 时的退路：文本相同就不重复上屏 */
-        }
-        strncpy(s_state_say, say->valuestring, sizeof(s_state_say) - 1);
-        s_state_say[sizeof(s_state_say) - 1] = '\0';
-        push_say(say->valuestring);
-    } else {
-        s_state_say[0] = '\0';
-        push_say_clear();
-    }
+    strncpy(s_state_say, say->valuestring, sizeof(s_state_say) - 1);
+    s_state_say[sizeof(s_state_say) - 1] = '\0';
+    push_say_hold(say->valuestring, hold_ms, true);
+}
+
+void net_link_debug_inject_say(const char *text, uint32_t hold_ms) {
+    push_say_hold(text, hold_ms, false);
+    ESP_LOGI(TAG, "[debug] 注入网络台词：%s（hold=%u ms）", (text != NULL) ? text : "",
+             (unsigned)hold_ms);
 }
 
 /*────────────────────────────────────────────────────────────────────────────
@@ -1251,6 +1298,9 @@ static void handle_text(const char *json, int len) {
             const cJSON *name = cJSON_GetObjectItemCaseSensitive(pet, "name");
             const cJSON *say = cJSON_GetObjectItemCaseSensitive(pet, "say");
             const cJSON *say_counter = cJSON_GetObjectItemCaseSensitive(pet, "sayCounter");
+            /* 第 28 批：展示时长（毫秒）。bridge 从 say 叶子的 `duration` 读出来下发；
+             * 老 bridge 没有这个字段 → 0，设备用兜底超时。 */
+            const cJSON *say_dur = cJSON_GetObjectItemCaseSensitive(pet, "sayDurMs");
             const cJSON *anim = cJSON_GetObjectItemCaseSensitive(pet, "anim");
             const cJSON *work = cJSON_GetObjectItemCaseSensitive(pet, "work");
             const cJSON *sleep = cJSON_GetObjectItemCaseSensitive(pet, "sleep");
@@ -1273,7 +1323,8 @@ static void handle_text(const char *json, int len) {
              * **只在新的一句时上屏**：state 是整段投影，动画一变就会重推整段，
              * 同一句 say 若每次重推送，气泡会重新打字、说话表情反复重启（用户实测的
              * "动作被重置"）。优先用 sayCounter 判新旧，老 bridge 没有这个字段时退回文本比较。 */
-            apply_state_say(say, say_counter);
+            apply_state_say(say, say_counter,
+                            cJSON_IsNumber(say_dur) ? (uint32_t)say_dur->valuedouble : 0);
             ESP_LOGI(TAG, "state：pet=%s anim=%s work=%d sleep=%d net.ok=%d",
                      s_status.pet_name, s_status.pet_anim, (int)s_status.work, (int)s_status.sleeping,
                      (net && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(net, "ok"))) ? 1 : 0);
@@ -1284,15 +1335,19 @@ static void handle_text(const char *json, int len) {
                  s_status.pet_anim);
     } else if (strcmp(type, "say") == 0) {
         const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "text");
+        const cJSON *dur = cJSON_GetObjectItemCaseSensitive(root, "duration");
         if (cJSON_IsString(text)) {
-            ESP_LOGI(TAG, "say：%s", text->valuestring);
-            push_say(text->valuestring);
+            ESP_LOGI(TAG, "say：%s（%u ms）", text->valuestring,
+                     cJSON_IsNumber(dur) ? (unsigned)dur->valueint : 0u);
+            push_say_hold(text->valuestring, cJSON_IsNumber(dur) ? (uint32_t)dur->valueint : 0, false);
         }
     } else if (strcmp(type, "toast") == 0) {
         const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "text");
+        const cJSON *dur = cJSON_GetObjectItemCaseSensitive(root, "duration");
         if (cJSON_IsString(text)) {
-            ESP_LOGI(TAG, "toast：%s", text->valuestring);
-            push_say(text->valuestring);
+            ESP_LOGI(TAG, "toast：%s（%u ms）", text->valuestring,
+                     cJSON_IsNumber(dur) ? (unsigned)dur->valueint : 0u);
+            push_say_hold(text->valuestring, cJSON_IsNumber(dur) ? (uint32_t)dur->valueint : 0, false);
         }
     } else if (strcmp(type, "anim") == 0) {
         const cJSON *name = cJSON_GetObjectItemCaseSensitive(root, "name");

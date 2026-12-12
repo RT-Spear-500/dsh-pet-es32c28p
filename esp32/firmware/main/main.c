@@ -142,10 +142,21 @@ static char s_pending_asr[112]; /**< 已识别、等待确认的文本 */
 typedef enum { BUBBLE_SRC_NONE = 0, BUBBLE_SRC_NET, BUBBLE_SRC_LOCAL } bubble_src_t;
 
 #define BUBBLE_LOCAL_HOLD_MS 15000 /**< 本地提示停留时长；够读完成长文本（分页约 9 s） */
+/**
+ * 网络台词的**兜底**停留时长：bridge 没给 duration（toast）、或收起信号在链路
+ * 上丢了（WS 重连/丢包）时，到点自动收起。
+ *
+ * 为什么不是"绝不超时"：say 叶子的到期由 bridge 收敛，但那是**链路正常**的前提；
+ * 一旦那句 null 没送到（重连丢帧、老 bridge 不发 sayDurMs），气泡就永远停在最后
+ * 一句 —— 用户看到的就是"接收到的消息不会自动过期"。
+ * 为什么 12 s 不会截断长回复：到期时如果还在打字/翻页，`bubble_request_clear()`
+ * 会把它标成 pending，等**整段放完**才真正收起（见 bubble_tick）。
+ */
+#define BUBBLE_NET_HOLD_MS 12000
 
 static bubble_src_t s_bubble_src;
 static bool s_bubble_clear_pending; /**< 网络说了"收"，但这一句还没播完 */
-static uint32_t s_bubble_until_ms;  /**< 本地提示到期时刻（0 = 不收） */
+static uint32_t s_bubble_until_ms;  /**< 本地提示/网络台词到期时刻（0 = 不收） */
 
 /* bridge 最近一次下发的分页停留策略（0 = 还没收到有效值，气泡保持默认 10 s/页 + 500 ms/字）。
  * 用它做"值没变就不重复调 API"的去重，避免每 15 拍都刷一行日志。 */
@@ -161,7 +172,7 @@ static void menu_take_stage(void) {
     local_play_set_hold(true); /* 挡住 bridge 的 anim 轮换，让用户点的动作播完 */
 }
 
-/** 上屏一条气泡并**指定停留时长**（0 = 按来源规则，本地提示用默认 15 s）。 */
+/** 上屏一条气泡并**指定停留时长**（0 = 按来源规则：本地 15 s / 网络 12 s 兜底）。 */
 static void bubble_show_hold(const char *text, bubble_src_t src, uint32_t hold_ms) {
     if (text == NULL || text[0] == '\0') {
         return;
@@ -169,8 +180,8 @@ static void bubble_show_hold(const char *text, bubble_src_t src, uint32_t hold_m
     s_bubble_src = src;
     s_bubble_clear_pending = false;
     uint32_t ms = hold_ms;
-    if (ms == 0 && src == BUBBLE_SRC_LOCAL) {
-        ms = BUBBLE_LOCAL_HOLD_MS;
+    if (ms == 0) {
+        ms = (src == BUBBLE_SRC_LOCAL) ? BUBBLE_LOCAL_HOLD_MS : BUBBLE_NET_HOLD_MS;
     }
     s_bubble_until_ms = (ms != 0) ? (app_now_ms() + ms) : 0;
     ui_set_bubble_text(text);
@@ -1445,7 +1456,8 @@ static void lvgl_task(void *arg) {
              * 长句会被截成 ~30 个汉字，永远进不了"分页"档（用户看到的就是
              * "能分行但不会翻页"）。这里跟 net_link.h 的 NET_SAY_MAX 对齐。 */
             char say[NET_SAY_MAX];
-            if (net_link_take_say(say, sizeof(say))) {
+            uint32_t say_hold_ms = 0; /* bridge 给的展示时长（0 = 没给，用兜底 12 s） */
+            if (net_link_take_say(say, sizeof(say), &say_hold_ms)) {
                 if (say[0] == '\0') {
                     /* bridge 说"这句的展示时长到了"：只收网络台词，
                      * 不要踩掉用户正在看的本地提示（录音/确认/派活进度）。 */
@@ -1454,7 +1466,7 @@ static void lvgl_task(void *arg) {
                     }
                 } else {
             power_mgr_note_activity(); /* 有台词=它要说话，先点亮屏幕 */
-                    bubble_show(say, BUBBLE_SRC_NET);
+                    bubble_show_hold(say, BUBBLE_SRC_NET, say_hold_ms);
                 }
             } else if (st.state != last_state) {
                 switch (st.state) {

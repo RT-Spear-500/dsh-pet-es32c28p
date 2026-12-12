@@ -13,6 +13,9 @@
  * {"cmd":"status"}     -> PROV:STATUS {"ssid":..,"host":..,"port":..,"tokenLen":..}
  * {"cmd":"ping"}       -> PROV:PONG
  * {"cmd":"sd"}         -> PROV:SD {...}           TF 卡/资源包诊断
+ * {"cmd":"sdtest","chunks":64} -> PROV:SDTEST {...} 随机压力读卡上资源包（第 27 批）
+ * {"cmd":"sdfail","count":24}  -> PROV:SDFAIL      强制后续 N 次 SD 读失败（第 27 批）
+ * {"cmd":"saysim","text":"...","holdMs":3000} -> PROV:SAYSIM  注入网络台词，验证气泡到期/隐藏（第 28 批）
  * {"cmd":"menu","item":N} -> PROV:MENU            模拟点互动菜单第 N 项（0..10，见 pet_menu.h）
  * ```
  * 设备回复（另起一行，PC 直接按前缀解析）：
