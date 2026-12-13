@@ -2992,3 +2992,103 @@ I (325093) app: [bubble] 收起     ← 距上屏 300726 共 24.4 s（分页结�
 - 新增可复用调试：`{"cmd":"saysim"}`、`--bubble-clear`。
 - 文件：`net/net_link.[ch]`、`main.c`、`shared/ui/ui_bubble.c`、`bridge/state-projector.mjs`、
   `pc-sim/src/main.c`。
+
+## 第 29 批 · 唤醒词：MultiNet 自定义命令词「你好鲸鲸」+ 唤醒后自动录音（2026-12-13）
+
+用户选了**方案 B：不训练、不花钱的 MultiNet 自定义命令词**，唤醒词「你好鲸鲸」。
+本轮把它从计划稿落成真机可用的链路：
+
+```
+待机听 → 喊「你好鲸鲸」→ 提示音 + 气泡「我在听…说完停一下」
+      → 自动录音（能量断句）→ 上行 ASR → 确认条（派活/对话/算了）
+```
+
+### 29.1 选型与部署：mn5q8_cn 放 TF 卡
+
+| 项 | 结论 |
+|---|---|
+| 模型 | **mn5q8_cn**（MultiNet5 Q8 中文）。mn6/mn7 更大且内部 RAM 更紧；mn7 实测换上去直接起不来（WiFi `malloc buffer fail` + 反复重启） |
+| 体积 | `_MODEL_INFO_` 158 B + `mn5q8_data` 2,201,963 B + `mn5q8_index` 1,536 B ≈ 2.2 MB |
+| 位置 | **TF 卡 `/sdcard/srmodels/mn5q8_cn/`**，`esp_srmodel_init("/sdcard/srmodels")` 直接扫卡（`CONFIG_MODEL_IN_SDCARD=y`），**不改分区表、不占 flash** |
+| 命令词 | 运行时拼音下发：`esp_mn_commands_alloc` → `add(1,"ni hao jing jing")` → `esp_mn_commands_update()`；日志确认进入语言模型 |
+| 帧率 | MultiNet5 固定 512 样本/帧（16 kHz = 32 ms/帧），`~11 ms`/帧，CPU 常驻约 34% |
+
+上传模型不依赖读卡器：串口新增 `{"cmd":"sdput","path":…,"size":N,"chunk":2048}` + 裸二进制 +
+每块 `PROV:SDCHUNK <累计>` 流控、`{"cmd":"sdsum","path":…}` 回 CRC32、`{"cmd":"reboot"}`。
+真机两轮实测 3 个文件 CRC32 与 PC 完全一致（`bdf06acd` / `4827194a` / `ddbc8c34`），
+上传 2.2 MB 约 25 s。
+
+### 29.2 固件改动
+
+| 文件 | 改动 |
+|---|---|
+| `main/voice/wake_word.c/.h`（新增） | 模型加载、运行时命令词、监听任务（Core0 prio 6）、**录音共享环**（1 s PCM）、命中事件、`wake` 串口诊断 |
+| `main/main.c` | 唤醒后 `handle_wake_event()`：提示音 + 气泡 + `voice_start_auto()`；voice_task 新增自动录音模式（VAD 断句、无人声放弃、静音不送 ASR）；LVGL 每拍轮询唤醒事件 |
+| `main/net/serial_config.c` | `sdput`/`sdsum`/`reboot`/`mic`/`wake` 命令；任务栈 8192；USJ RX 环 4096；任务栈放 PSRAM |
+| `main/CMakeLists.txt`、`main/idf_component.yml` | 新源文件；依赖 `espressif/esp-sr ^2.6.2`（离线时需联网拉组件） |
+| `sdkconfig.defaults` | `CONFIG_MODEL_IN_SDCARD=y`、`CONFIG_SR_MN_CN_MULTINET5_RECOGNITION_QUANT8=y`、英文 MultiNet 关闭 |
+| `main/assets/local_play.c` | 帧节奏落后时补 `vTaskDelay(1)`，避免和常驻唤醒任务抢 CPU 时饿死 IDLE0 |
+| `bridge/discover.mjs`、`bridge/dsh-pet.mjs` | 请求带 `x-dsh-bridge` 共享密钥头（见 29.5） |
+
+### 29.3 三个坑，都是真机跑出来的
+
+**① IDLE0 被喂狗饿死（task_wdt 每 5 s 一条）**
+
+唤醒任务优先级最初设为 2，比本地播放（5）低：播放一帧要 40~90 ms，唤醒任务读到 512 样本
+后 detect 要 ~11 ms，帧越积越多 → `audio_in_read` 不再阻塞、任务一直 ready，IDLE0 拿不到
+CPU，`task_wdt` 报 `IDLE0`，当前任务在 `wake`/`local_play` 之间跳。
+
+修法：**唤醒任务提到 prio 6（与网络任务同优先级）**，让它每 32 ms 稳定拿 11 ms，
+`audio_in_read` 重新变成阻塞读。修后循环统计稳定在 **32.0~32.2 ms/帧**，WDT 消失。
+
+**② 内部 RAM 被挤爆，WiFi 初始化只拿到 7/16 个 rx buffer**
+
+加载模型前内部空闲 110 KB，模型 + 命令表建好后只剩 **14.8~17 KB**（约 95 KB 是
+MultiNet 的内部开销，比官方文档写的 16 KB 大得多）；加上串口任务栈 8 KB、USJ RX 环，
+WiFi 初始化报 `Expected to init 16 rx buffer, actual is 7` / `Failed to deinit Wi-Fi driver`。
+
+修法：唤醒/串口任务栈用 `xTaskCreatePinnedToCoreWithCaps(..., MALLOC_CAP_SPIRAM)` 放 PSRAM，
+USJ RX 环 8192→4096、上传 chunk 4096→2048，`sdput` 缓冲放 PSRAM。修后 WiFi 正常连上，
+内部水位当前 **~14 KB**、最低 568~1000 B（WiFi 初始化峰值），PSRAM 剩余 ~4.8 MB。
+
+**③ 录音电平突然变得极小（用户反馈“加唤醒词后录音一直很小”）**
+
+根因：每次录音前让唤醒任务 `audio_in_stop()`，录完再 `audio_in_start()`，
+**反复 i2s_channel_disable/enable 之后录音通路电平就坏了**。串口 `mic` 自检可复现：
+正常时语音峰值 1400~4300，切换后 RMS 只有 213（0.6%）、偶发满幅尖峰。
+
+修法：**I2S RX 从开机就常开**，不再关；录音改为从唤醒任务的共享环（16k 样本，PSRAM）
+取 PCM，和监听走同一条数据通路。修后同一段语音峰值回到 4353，自动录音峰值 240（≈7% 满量程），
+VAD 能正常断句。
+
+### 29.4 实测（COM3，115200）
+
+固件 `0x29bf20`（较第 28 批 `0x26a6a0` **+198 KB**，app 分区余 0x640e0 ≈ 400 KB）。
+
+
+| 场景 | 结果 |
+|---|---|
+| 加载 | `wake: 唤醒词就绪：模型 mn5q8_cn，512 样本/帧（16000 Hz），命令词 1 条` |
+| PC 喇叭放 TTS「你好鲸鲸」（1 m，音量 100%） | 稳定命中，`prob=0.28~0.57`，日志 `唤醒命中：cmd=1 prob=0.500「nihaojingjing」` |
+| 唤醒后说「帮我看看今天天气」 | 气泡「我在听…说完停一下」→ 录音 5.4 s → `静音 800 ms，自动收尾` → `asr_text：帮我看看今天天气。` → 确认条上屏 |
+| 唤醒后不说话 | 6 s 后放弃，**不再把 6 s 静音送给 ASR**（实测静音会被 ASR 猜成上一句） |
+| 误唤醒 | 未做系统长跑（正常聊天/电视/同音「静静」待补测） |
+| 内存 | 内部当前 ~14 KB / 最低 568~1000 B，PSRAM 剩余 4.78~4.83 MB |
+| 与 PTT 共存 | PTT 与自动录音互斥（`s_rec_active` 判断），都走同一条共享环 |
+
+**ASR 链路（bridge → DSH）**：DSH 新版给本机 webserver 加了鉴权（`/dsh-pet-7340/state`、
+`/voice/hear` 无 cookie 直接 401），bridge 启动时报“自动发现失败”。新增一个本机插件
+`dsh-bridge-auth`（注册一个认证 provider：请求头 `x-dsh-bridge` 等于共享密钥时按 owner 放行，
+**不关浏览器鉴权**），bridge 侧发现/请求都带这个头（环境变量 `DSH_BRIDGE_AUTH`）。
+修后 bridge 日志 `自动发现 DSH http://127.0.0.1:55436/dsh-pet-7340`、`DSH 可达`，
+设备 `net=ready`，ASR 全链路打通。
+
+### 29.5 已知问题 / 下一步
+
+1. **WS 反复重连后连接立即 ERROR**：bridge 停掉期间设备每 ~2 s 重试，累计 400+ 次后
+   再连 bridge 会在 14 ms 内失败（重启设备即恢复），疑似 socket/transport 未释放。下一批查。
+2. **确认条偶发自动确认**：ASR 结果上屏后 0.4~3 s 内日志出现 `用户确认，已派活/对话`，
+   像是有幽灵触摸落在按钮上；未复现到具体坐标，下一批查触摸/确认条状态机。
+3. **误唤醒**：需要正常聊天/电视/「静静」同音长跑（各 30 min）再给数字。
+4. **模型换 mn6/mn7**：内部 RAM 不够，除非用 `ESP_MN_LOAD_FROM_FLASH` 并接受 CPU 上升；
+   本批不做。

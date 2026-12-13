@@ -54,3 +54,10 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
 CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
 CONFIG_ESP_COREDUMP_MAX_TASKS_NUM=16
 CONFIG_ESP_COREDUMP_STACK_SIZE=1792
+# ── 唤醒词：MultiNet 命令词识别（第 29 批，模型放 TF 卡）──
+# 不开 WakeNet（内置唤醒词没有「你好鲸鲸」），改用 MultiNet 连续命令词识别；
+# 命令词在运行时用 esp_mn_commands_* 下发（拼音），见 main/voice/wake_word.c。
+# 模型不占 flash 分区：/sdcard/srmodels/mn5q8_cn/{_MODEL_INFO_,mn5q8_data,mn5q8_index}
+CONFIG_MODEL_IN_SDCARD=y
+CONFIG_SR_MN_CN_MULTINET5_RECOGNITION_QUANT8=y
+CONFIG_SR_MN_EN_NONE=y

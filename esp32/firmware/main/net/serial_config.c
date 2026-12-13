@@ -13,12 +13,19 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <inttypes.h>
+#include <sys/stat.h>
+#include <math.h>
 
 #include "assets/local_assets.h"
 #include "assets/local_play.h"
+#include "audio/audio_out.h"
 #include "cJSON.h"
 #include "driver/uart.h"
 #include "driver/usb_serial_jtag.h"
+#include "esp_heap_caps.h"
+#include "esp_rom_crc.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
@@ -30,6 +37,7 @@
 #include "net/net_link.h"
 #include "pet_menu.h"
 #include "app_debug.h"
+#include "voice/wake_word.h"
 
 static const char *TAG = "serialcfg";
 
@@ -37,16 +45,33 @@ static const char *TAG = "serialcfg";
 #define SER_CFG_BAUD 115200
 #define SER_CFG_RX_BUF 2048
 #define SER_CFG_TX_BUF 1024
-#define SER_CFG_USJ_RX_BUF 1024
+#define SER_CFG_USJ_RX_BUF 4096
 #define SER_CFG_USJ_TX_BUF 1024
 #define SER_CFG_LINE_MAX 512
-#define SER_CFG_TASK_STACK 4096
+#define SER_CFG_TASK_STACK 8192
 #define SER_CFG_TASK_PRIO 3
 #define SER_CFG_TASK_CORE 0
 
 static char s_line[SER_CFG_LINE_MAX];
 static size_t s_line_len;
 static bool s_started;
+
+/* ── 调试文件上传（sdput）──
+ * 为什么需要：唤醒词模型（mn5q8_cn 2.2 MB）放在 TF 卡上，但板子只有 USB 串口
+ * 能通到 PC，没法直接往卡里写文件。这里开一条"命令 + 裸二进制"通道：
+ *   PC: {"cmd":"sdput","path":"/sdcard/srmodels/mn5q8_cn/mn5q8_data","size":2201963}\r\n
+ *   设备: PROV:SDPUT ready\r\n   ← PC 收到后再发 size 字节裸数据
+ *   设备: PROV:SDPUT done\r\n
+ * 校验用 {"cmd":"sdsum","path":...} 回 CRC32（二进制用文本传会膨胀 4/3，不值得）。 */
+static FILE *s_put_fp;
+static uint32_t s_put_left;
+static uint32_t s_put_total;
+static uint32_t s_put_done;
+static TickType_t s_put_start;
+static char s_put_path[160];
+static uint16_t s_put_chunk;   /* 每个 ack 的块大小（流控：PC 收到 ack 才发下一块） */
+static uint16_t s_put_got;     /* 当前块已收字节 */
+static uint8_t *s_put_buf;
 
 /** 有界字符串拷贝（避免 -Werror=stringop-truncation）。 */
 static void copy_field(char *dst, size_t dstsz, const char *src)
@@ -79,6 +104,42 @@ static bool json_str(const cJSON *obj, const char *key, char *dst, size_t dstsz)
         return false;
     }
     copy_field(dst, dstsz, item->valuestring);
+    return true;
+}
+
+/** 逐级创建 path 的父目录（FATFS 的 mkdir 不支持 -p）。 */
+static void ensure_parent_dirs(const char *path)
+{
+    char tmp[160];
+    copy_field(tmp, sizeof(tmp), path);
+    for (char *p = tmp + 1; *p != '\0'; p++) {
+        if (*p != '/') {
+            continue;
+        }
+        *p = '\0';
+        (void)mkdir(tmp, 0777); /* 已存在返回 -1/EEXIST，忽略 */
+        *p = '/';
+    }
+}
+
+/** 文件 CRC32（校验 sdput 上传是否完整；PC 端用 zlib.crc32 对比）。 */
+static bool file_crc32(const char *path, uint32_t *out_size, uint32_t *out_crc)
+{
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return false;
+    }
+    static uint8_t buf[4096];
+    uint32_t crc = 0;
+    uint32_t total = 0;
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        crc = esp_rom_crc32_le(crc, buf, (uint32_t)n);
+        total += (uint32_t)n;
+    }
+    fclose(fp);
+    *out_size = total;
+    *out_crc = crc;
     return true;
 }
 
@@ -165,6 +226,13 @@ static bool handle_line(char *line)
             reply("PROV:PONG");
             return false;
         }
+        if (strcmp(cmd->valuestring, "reboot") == 0) {
+            cJSON_Delete(root);
+            reply("PROV:REBOOT");
+            vTaskDelay(pdMS_TO_TICKS(150)); /* 先把回复发出去再重启 */
+            esp_restart();
+            return false;
+        }
         if (strcmp(cmd->valuestring, "sd") == 0) {
             cJSON_Delete(root);
             reply_sd();
@@ -191,6 +259,143 @@ static bool handle_line(char *line)
             } else {
                 reply_sd_test(chunks);
             }
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "sdput") == 0) {
+            /* 把 PC 上的文件写进 TF 卡（唤醒词模型 2.2 MB 靠它上传）。
+             * 流控：PC 每发一块（默认 4 KB）等设备回 SDCHUNK 再发下一块，
+             * 避免 USB RX 环形缓冲在 SD 写盘卡顿时溢出丢字节。只允许 /sdcard/ 下。 */
+            char path[sizeof(s_put_path)];
+            const cJSON *size_item = cJSON_GetObjectItemCaseSensitive(root, "size");
+            const cJSON *chunk_item = cJSON_GetObjectItemCaseSensitive(root, "chunk");
+            const uint32_t size = cJSON_IsNumber(size_item) ? (uint32_t)size_item->valuedouble : 0;
+            uint32_t chunk = cJSON_IsNumber(chunk_item) ? (uint32_t)chunk_item->valuedouble : 2048;
+            if (chunk < 512 || chunk > 16384) {
+                chunk = 2048;
+            }
+            const bool ok = json_str(root, "path", path, sizeof(path)) && size > 0 &&
+                            size <= 16u * 1024u * 1024u && strncmp(path, "/sdcard/", 8) == 0;
+            cJSON_Delete(root);
+            if (!s_started) {
+                reply("PROV:ERR not_ready");
+                return false;
+            }
+            if (!ok) {
+                reply("PROV:ERR bad_sdput");
+                return false;
+            }
+            if (!sd_card_mounted()) {
+                reply("PROV:ERR no_sd");
+                return false;
+            }
+            ensure_parent_dirs(path);
+            FILE *fp = fopen(path, "wb");
+            if (fp == NULL) {
+                reply("PROV:ERR sdput_open");
+                return false;
+            }
+            if (s_put_buf == NULL || s_put_chunk != chunk) {
+                free(s_put_buf);
+                s_put_buf = heap_caps_malloc(chunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (s_put_buf == NULL) {
+                    s_put_buf = malloc(chunk);
+                }
+                if (s_put_buf == NULL) {
+                    fclose(fp);
+                    reply("PROV:ERR sdput_nomem");
+                    return false;
+                }
+                s_put_chunk = (uint16_t)chunk;
+            }
+            s_put_fp = fp;
+            s_put_left = size;
+            s_put_total = size;
+            s_put_done = 0;
+            s_put_got = 0;
+            s_put_start = xTaskGetTickCount();
+            copy_field(s_put_path, sizeof(s_put_path), path);
+            char buf[128];
+            snprintf(buf, sizeof(buf), "PROV:SDPUT ready %u chunk=%u", (unsigned)size,
+                     (unsigned)s_put_chunk);
+            reply(buf);
+            ESP_LOGI(TAG, "开始接收文件：%s（%u 字节）", s_put_path, (unsigned)size);
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "sdsum") == 0) {
+            /* 校验卡上文件：{"cmd":"sdsum","path":"/sdcard/...",} → 长度 + CRC32。 */
+            char path[sizeof(s_put_path)];
+            const bool ok = json_str(root, "path", path, sizeof(path));
+            cJSON_Delete(root);
+            uint32_t size = 0;
+            uint32_t crc = 0;
+            if (!ok) {
+                reply("PROV:ERR bad_sdsum");
+            } else if (!file_crc32(path, &size, &crc)) {
+                reply("PROV:ERR sdsum_open");
+            } else {
+                char buf[320];
+                snprintf(buf, sizeof(buf), "PROV:SDSUM {\"path\":\"%s\",\"size\":%u,\"crc32\":\"%08x\"}",
+                         path, (unsigned)size, (unsigned)crc);
+                reply(buf);
+            }
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "wake") == 0) {
+            /* 唤醒词诊断：wake（状态）/ wake sim=1（模拟命中，验证自动录音链路）。 */
+            const cJSON *sim_item = cJSON_GetObjectItemCaseSensitive(root, "sim");
+            const bool sim = cJSON_IsNumber(sim_item) && sim_item->valuedouble != 0;
+            cJSON_Delete(root);
+            if (sim) {
+                wake_word_debug_simulate();
+            }
+            char buf[160];
+            snprintf(buf, sizeof(buf),
+                     "PROV:WAKE {\"ready\":%s,\"hits\":%lu,\"sim\":%s,\"model\":\"mn5q8_cn\"}",
+                     wake_word_is_ready() ? "true" : "false", (unsigned long)wake_word_hits(),
+                     sim ? "true" : "false");
+            reply(buf);
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "mic") == 0) {
+            /* 麦克风自检：走和"唤醒自动录音"完全相同的共享环通路，打峰值/RMS。
+             * 用来区分"麦克风/增益问题"和"录音通路切换问题"。 */
+            const cJSON *ms_item = cJSON_GetObjectItemCaseSensitive(root, "ms");
+            int ms = cJSON_IsNumber(ms_item) ? (int)ms_item->valuedouble : 1500;
+            if (ms < 200 || ms > 10000) {
+                ms = 1500;
+            }
+            cJSON_Delete(root);
+            reply("PROV:MIC start");
+            if (wake_word_is_ready()) {
+                int16_t buf[320];
+                int32_t peak = 0;
+                double sumsq = 0.0;
+                uint32_t total = 0;
+                wake_word_capture_begin();
+                const TickType_t t0 = xTaskGetTickCount();
+                while ((xTaskGetTickCount() - t0) < pdMS_TO_TICKS(ms)) {
+                    const int got = wake_word_capture_read(buf, 320, 50);
+                    for (int i = 0; i < got; i++) {
+                        const int32_t v = buf[i];
+                        const int32_t a = (v < 0) ? -v : v;
+                        if (a > peak) {
+                            peak = a;
+                        }
+                        sumsq += (double)v * (double)v;
+                    }
+                    total += (uint32_t)got;
+                }
+                wake_word_capture_end();
+                const double rms = total ? sqrt(sumsq / (double)total) : 0.0;
+                ESP_LOGI(TAG, "共享环录音自检：%d ms / %" PRIu32 " 帧，峰值 %" PRId32 "，RMS %.0f",
+                         ms, total, peak, rms);
+            } else {
+                wake_word_pause();
+                wake_word_park_wait(500);
+                audio_in_selftest(ms);
+                wake_word_resume();
+            }
+            reply("PROV:MIC done");
             return false;
         }
         if (strcmp(cmd->valuestring, "saysim") == 0) {
@@ -406,6 +611,55 @@ static void serial_task(void *arg)
     (void)arg;
     char chunk[128];
     for (;;) {
+        /* sdput 的裸二进制阶段：按块收（每块 ≤ chunk），写盘后才回 ack。 */
+        if (s_put_fp != NULL) {
+            const uint16_t room = (uint16_t)(s_put_chunk - s_put_got);
+            const uint32_t want = (s_put_left < room) ? s_put_left : room;
+            uint8_t tmp[256];
+            const size_t cap = (want < sizeof(tmp)) ? want : sizeof(tmp);
+            int n = usb_serial_jtag_read_bytes(tmp, cap, pdMS_TO_TICKS(200));
+            if (n <= 0) {
+                n = uart_read_bytes(SER_CFG_UART, tmp, cap, pdMS_TO_TICKS(200));
+            }
+            if (n > 0) {
+                memcpy(s_put_buf + s_put_got, tmp, (size_t)n);
+                s_put_got = (uint16_t)(s_put_got + n);
+                s_put_start = xTaskGetTickCount();
+                if (s_put_got >= s_put_chunk || (uint32_t)s_put_got >= s_put_left) {
+                    const size_t w = fwrite(s_put_buf, 1, s_put_got, s_put_fp);
+                    if (w != s_put_got) {
+                        fclose(s_put_fp);
+                        s_put_fp = NULL;
+                        reply("PROV:ERR sdput_write");
+                        ESP_LOGW(TAG, "写卡失败：%s", s_put_path);
+                    } else {
+                        s_put_done += s_put_got;
+                        s_put_left -= s_put_got;
+                        s_put_got = 0;
+                        char buf[64];
+                        snprintf(buf, sizeof(buf), "PROV:SDCHUNK %u", (unsigned)s_put_done);
+                        reply(buf);
+                        if (s_put_left == 0) {
+                            fflush(s_put_fp);
+                            fclose(s_put_fp);
+                            s_put_fp = NULL;
+                            char done[256];
+                            snprintf(done, sizeof(done), "PROV:SDPUT done %u %s",
+                                     (unsigned)s_put_total, s_put_path);
+                            reply(done);
+                            ESP_LOGI(TAG, "文件接收完成：%s（%u 字节）", s_put_path,
+                                     (unsigned)s_put_total);
+                        }
+                    }
+                }
+            } else if (xTaskGetTickCount() - s_put_start > pdMS_TO_TICKS(15000)) {
+                fclose(s_put_fp);
+                s_put_fp = NULL;
+                reply("PROV:ERR sdput_timeout");
+                ESP_LOGW(TAG, "文件接收超时：%s（还差 %u 字节）", s_put_path, (unsigned)s_put_left);
+            }
+            continue;
+        }
         bool saved = false;
         const int n_usj = usb_serial_jtag_read_bytes(chunk, sizeof(chunk), pdMS_TO_TICKS(30));
         if (n_usj > 0) {
@@ -483,8 +737,11 @@ void serial_config_start(void)
         return;
     }
 
-    if (xTaskCreatePinnedToCore(serial_task, "serialcfg", SER_CFG_TASK_STACK, NULL,
-                                SER_CFG_TASK_PRIO, NULL, SER_CFG_TASK_CORE) != pdPASS) {
+    /* 栈放 PSRAM：内部 RAM 要留给 WiFi rx buffer（第 29 批唤醒模型占了 PSRAM，
+     * 内部 RAM 反而更紧；串口任务 8 KB 栈放内部会挤掉 WiFi 初始化）。 */
+    if (xTaskCreatePinnedToCoreWithCaps(serial_task, "serialcfg", SER_CFG_TASK_STACK, NULL,
+                                        SER_CFG_TASK_PRIO, NULL, SER_CFG_TASK_CORE,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         ESP_LOGE(TAG, "串口配网任务创建失败");
         return;
     }

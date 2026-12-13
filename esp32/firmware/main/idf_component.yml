@@ -1,0 +1,5 @@
+dependencies:
+  idf: ">=6.0"
+  espressif/esp-sr: "^2.6.2"
+  espressif/cjson:
+    override_path: "../../third_party/cjson"

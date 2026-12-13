@@ -108,3 +108,4 @@ esp32/firmware/assets.pack
 # 崩溃现场解析用的 ELF（18 MB，本地留档即可；coredump 需与它配对）
 /crash-*.elf
 /crash-*.map
+esp32/bridge/bridge-auth.secret

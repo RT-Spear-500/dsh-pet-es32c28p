@@ -1,14 +1,16 @@
 # 唤醒词（WakeNet）实施方案 —— 计划稿
 
-> 状态：**方案 + 可行性 spike 完成，待实施**（2026-12-12）。
-> 本文是下一批（第 29 批 / M7.19）的施工图；文末 spike 数据来自真实构建，不是估算。
+> 状态：**已完成并上板验证**（2026-12-13，第 29 批 / M7.19）。
+> **最终选型改为方案 B：MultiNet 自定义命令词「你好鲸鲸」**（不训练、不花钱），
+> 模型 `mn5q8_cn` 放 TF 卡而不是 flash；WakeNet9 方案保留在文末作为备选记录。
+> 落地细节、内存代价、真机坑与实测见 [`bring-up.md`](bring-up.md) §29。
 
 ## 1. 目标与验收
 
 **目标**：把现在的“按住说话”升级成“喊一声就听”：
 
 ```
-待机 → 喊「你好小智」→ 提示音 + 气泡「我在听…」→ 自动录音（静音断句）
+待机 → 喊「你好鲸鲸」→ 提示音 + 气泡「我在听…」→ 自动录音（静音断句）
      → 上行 ASR → 确认条（派活/对话/算了）→ 回到待机
 ```
 
@@ -154,3 +156,30 @@ coredump,   data, coredump, 0xFF0000, 0x10000,   # 不动
 - 分区替换已验证：`model` 放在原 `storage` 起始 0xF20000、长度 0x60000，
   assets（0x320000/12 MB）与 coredump（0xFF0000）偏移不变。
 - 结论：**方案 A 可行**；下一轮直接进入 29-1。
+
+## 9. 最终落地：方案 B（MultiNet，2026-12-13）
+
+方案 A（WakeNet9）的模型要进 flash 分区、AFE 常驻开销也大；真机把 WakeNet 换上去后
+内部 RAM 只剩几 KB，WiFi 都起不来。最后按用户拍的板走 **方案 B：MultiNet 自定义命令词**——
+不训练、不花钱、模型 2.2 MB 放 TF 卡，和三段式「唤醒 → 自动录音 → ASR」完全兼容。
+
+| 项 | 方案 A（WakeNet9，放弃） | 方案 B（MultiNet，落地） |
+|---|---|---|
+| 唤醒词 | 只能用官方自带词表 | **任意中文拼音**：`ni hao jing jing`（你好鲸鲸） |
+| 模型位置 | `model` 分区 286 KB（占 flash） | TF 卡 `/sdcard/srmodels/mn5q8_cn/` 2.2 MB |
+| 内部 RAM | AFE + WakeNet ≈ 76 KB | 模型 + 命令表实测 **≈ 95 KB**（110 KB → 14.8 KB） |
+| PSRAM | 1.06 MB | 模型常驻 2.2 MB + 共享录音环 32 KB |
+| 输出 | 只有“命中/未命中” | 带命令词 id（以后可加「开灯」「睡觉」等指令） |
+| 结论 | 内部 RAM 不够，回退 | **真机通过**：TTS 命中 prob 0.28~0.57，自动录音 → ASR 全链路打通 |
+
+实现要点（对应代码 `main/voice/wake_word.c`）：
+
+- `esp_srmodel_init("/sdcard/srmodels")` 扫卡（`CONFIG_MODEL_IN_SDCARD=y`），
+  日志里的模型名是 `mn5q8_cn`；分区表完全没动。
+- 命令词运行时下发：`esp_mn_commands_alloc` → `esp_mn_commands_add(1, "ni hao jing jing")`
+  → `esp_mn_commands_update()`，第二遍只在 `detect()` 的 DETECTED 状态下重新 arm。
+- **I2S RX 常开**：唤醒任务独占 RX，录音不再开关通道（反复 disable/enable 会把电平搞坏），
+  录音时同一份 512 样本 PCM 同时推进 PSRAM 共享环（1 s），`voice_task` 从环里取。
+- 唤醒任务 prio 6（必须 ≥ 本地播放，否则 detect 积压饿死 IDLE0 → task_wdt）。
+- VAD：峰值 > 30‰ 连续 200 ms 算听到；800 ms 静音收尾；6 s 没人声放弃且**不送静音**
+  （实测静音会被 ASR 猜成上一句）。

@@ -33,6 +33,7 @@
 #include "assets/local_assets.h"
 #include "storage/sd_card.h"
 #include "audio/audio_out.h"
+#include "voice/wake_word.h"
 #include "led_status.h"
 #include "idle_anim.h"
 #include "power/power_mgr.h"
@@ -94,7 +95,20 @@ static bool boot_key_held(void) {
 #define VOICE_CHUNK_SAMPLES 320 /**< 20 ms @ 16 kHz */
 #define VOICE_MAX_MS 10000      /**< 一句话最长 10 s，防止误按占满录音缓冲 */
 
+/* 唤醒后自动录音（第 29 批）：不用按按钮，靠能量断句。
+ * - 听到人声后，静音 700 ms 视为说完；
+ * - 一直没听到人声（2.5 s）就放弃，别白占一次 ASR；
+ * - 硬上限 8 s（比按住说话的 10 s 短一点，避免误唤醒后录太长）。 */
+#define VOICE_AUTO_MAX_MS 12000
+#define VOICE_AUTO_SILENCE_MS 800  /**< 说完后静音这么久收尾 */
+#define VOICE_AUTO_NO_SPEECH_MS 6000 /**< 唤醒后最多等这么久开口（用户可停顿 2~3 s） */
+#define VOICE_AUTO_SPEECH_PEAK 30 /**< 峰值阈值（≈1% 满量程；实测正常说话 30~150，环境底噪 4~8） */
+#define VOICE_AUTO_MIN_MS 600      /**< 短于这个就当成噪声，不送 ASR */
+
 static volatile bool s_rec_active; /**< 录音进行中（LVGL 任务读，用来画进度） */
+static volatile bool s_rec_auto;
+/** 唤醒后一直没人说话：voice_task 只置位，LVGL 任务负责上屏（LVGL 非线程安全）。 */
+static volatile uint8_t s_voice_no_speech; /**< 唤醒后没人说话：voice_task 置位，LVGL 上屏 */
 
 /** 互动菜单「睡觉」点出来的循环姿势：此时摸一下宠物 = 叫醒，而不是播点击回应。 */
 static bool s_sleep_pose;
@@ -488,6 +502,9 @@ static void on_ptt_press(void *user) {
     bubble_show("我在听…松开结束", BUBBLE_SRC_LOCAL);
     ui_set_mood(UI_MOOD_THINKING);
     ui_set_status_ring(0);
+    /* 让唤醒监听先停下：两边不能同时读同一个 I2S DMA。voice_task 开录前还会
+     * 再 park_wait 确认一次，这里只是尽早发暂停请求、少抢几帧。 */
+    wake_word_pause();
     xTaskNotifyGive(s_voice_task);
 }
 
@@ -499,6 +516,52 @@ static void on_ptt_release(void *user) {
     s_rec_stop = true;
     bubble_show("识别中…", BUBBLE_SRC_LOCAL);
     ui_set_status_ring(1000);
+}
+
+/** 唤醒命中后自动开录（不用按住）；失败时把麦克风还给监听。 */
+static void voice_start_auto(void) {
+    if (s_rec_active || s_voice_task == NULL) {
+        wake_word_resume();
+        return;
+    }
+    s_rec_auto = true;
+    s_rec_stop = false;
+    s_rec_level = 0;
+    s_rec_ms = 0;
+    s_rec_active = true;
+    xTaskNotifyGive(s_voice_task);
+}
+
+/** 处理一次唤醒命中（LVGL 上下文）：提示音 + 气泡 + 自动录音。 */
+static void handle_wake_event(int32_t cmd, int32_t prob) {
+    power_mgr_note_activity(); /* 用户喊了一声 = 交互，屏幕先亮 */
+    net_link_status_t st = {0};
+    net_link_get_status(&st);
+    if (st.state != NET_LINK_READY) {
+        ESP_LOGW(TAG, "[wake] 命中（cmd=%d）但网络没连上，跳过", (int)cmd);
+        wake_word_resume();
+        return;
+    }
+    if (s_rec_active || s_voice_task == NULL) {
+        ESP_LOGW(TAG, "[wake] 命中但正在录音/录音任务不可用，跳过");
+        wake_word_resume();
+        return;
+    }
+    if (ui_settings_visible()) {
+        ESP_LOGI(TAG, "[wake] 设置页打开中，忽略命中");
+        wake_word_resume();
+        return;
+    }
+    if (ui_stage_confirm_visible()) {
+        ui_stage_hide_confirm(); /* 新说的一句覆盖还没确认的旧结果 */
+    }
+    ESP_LOGI(TAG, "[wake] 唤醒命中（cmd=%d prob=%d.%03d）：提示音 + 自动录音", (int)cmd,
+             (int)prob / 1000, (int)prob % 1000);
+    dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE);
+    bubble_show("我在听…说完停一下", BUBBLE_SRC_LOCAL);
+    ui_set_mood(UI_MOOD_THINKING);
+    ui_set_status_ring(0);
+    voice_start_auto();
 }
 
 static void on_menu_tap(void *user) {
@@ -706,17 +769,35 @@ static void voice_task(void *arg) {
     static int16_t chunk[VOICE_CHUNK_SAMPLES];
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        if (!audio_in_start()) {
+        const bool auto_mode = s_rec_auto;
+        /* 唤醒监听常开着 RX：录音不再自己开关 I2S，而是从唤醒模块的共享环取 PCM
+         * （同一条 I2S 通路，电平与监听一致；切换 RX 会导致录音电平异常小）。
+         * 唤醒不可用时退回原来的"自己开 RX"路径。 */
+        const bool use_wake = wake_word_is_ready();
+        if (use_wake) {
+            wake_word_capture_begin();
+        } else {
+            wake_word_park_wait(300);
+        }
+        if (!use_wake && !audio_in_start()) {
             ESP_LOGE(TAG, "[voice] 启动录音失败");
             s_rec_active = false;
+            s_rec_auto = false;
+            wake_word_resume();
             continue;
         }
         s_rec_ms = 0;
         s_rec_stop = false;
-        ESP_LOGI(TAG, "[voice] 开始录音");
+        ESP_LOGI(TAG, "[voice] 开始录音（%s）", auto_mode ? "唤醒自动，靠静音断句" : "按住说话");
         int timeouts = 0;
-        while (!s_rec_stop && s_rec_ms < VOICE_MAX_MS) {
-            const int got = audio_in_read(chunk, VOICE_CHUNK_SAMPLES);
+        uint32_t silence_ms = 0; /* 自动模式：说完后的静音累计 */
+        uint32_t speech_ms = 0;  /* 自动模式：连续超过阈值的语音累计（防提示音误触发） */
+        bool heard = false;      /* 自动模式：是否听到过人声 */
+        int peak_max = 0;        /* 本次录音最大电平（诊断用） */
+        const uint32_t max_ms = auto_mode ? VOICE_AUTO_MAX_MS : VOICE_MAX_MS;
+        while (!s_rec_stop && s_rec_ms < max_ms) {
+            const int got = use_wake ? wake_word_capture_read(chunk, VOICE_CHUNK_SAMPLES, 200)
+                                     : audio_in_read(chunk, VOICE_CHUNK_SAMPLES);
             if (got <= 0) {
                 if (++timeouts > 100) { /* 2 s 读不到数据 → 放弃（别卡死在这） */
                     ESP_LOGW(TAG, "[voice] 录音读超时，提前收尾");
@@ -737,6 +818,9 @@ static void voice_task(void *arg) {
             if (s_rec_level > 1000) {
                 s_rec_level = 1000;
             }
+            if (s_rec_level > peak_max) {
+                peak_max = s_rec_level;
+            }
             /* 上行环满时返回 false：不阻塞录音，只记日志（net_task 会追上）。 */
             if (!net_link_audio_push(chunk, (size_t)got)) {
                 static bool warned;
@@ -745,14 +829,62 @@ static void voice_task(void *arg) {
                     ESP_LOGW(TAG, "[voice] 上行环满，采样被丢弃（网络跟不上）");
                 }
             }
-            s_rec_ms += (uint32_t)((got * 1000) / 16000);
+            const uint32_t frame_ms = (uint32_t)((got * 1000) / 16000);
+            s_rec_ms += frame_ms;
+            /* 唤醒自动录音：听不到人声就早点放弃；听到后静音 700 ms 收尾。 */
+            if (auto_mode) {
+                if (s_rec_level >= VOICE_AUTO_SPEECH_PEAK) {
+                    if (!heard) {
+                        /* 提示音（约 150 ms）也会被麦克风收到：要求连续 200 ms
+                         * 超过阈值才算"人开始说话"，避免"叮"一声就把录音收掉。 */
+                        speech_ms += frame_ms;
+                        if (speech_ms >= 200) {
+                            heard = true;
+                            silence_ms = 0;
+                        }
+                    } else {
+                        silence_ms = 0;
+                    }
+                } else if (heard) {
+                    silence_ms += frame_ms;
+                    if (silence_ms >= VOICE_AUTO_SILENCE_MS) {
+                        ESP_LOGI(TAG, "[voice] 静音 %u ms，自动收尾", (unsigned)silence_ms);
+                        break;
+                    }
+                }
+                if (s_rec_ms >= VOICE_AUTO_MAX_MS) {
+                    ESP_LOGI(TAG, "[voice] 到达自动录音上限 %d ms，收尾", VOICE_AUTO_MAX_MS);
+                    break;
+                }
+            if (!heard && s_rec_ms >= VOICE_AUTO_NO_SPEECH_MS) {
+                    ESP_LOGW(TAG, "[voice] 唤醒后 %d s 没听到人声，放弃",
+                             VOICE_AUTO_NO_SPEECH_MS / 1000);
+                    break;
+                }
+            }
         }
-        audio_in_stop();
+        if (use_wake) {
+            wake_word_capture_end();
+        } else {
+            audio_in_stop();
+        }
         s_rec_active = false;
         s_rec_level = 0;
-        ESP_LOGI(TAG, "[voice] 录音结束：%u ms，上送 %.1f KB", (unsigned)s_rec_ms,
-                 (double)(s_rec_ms * 32) / 1000.0);
-        net_link_audio_commit(s_rec_ms);
+        const uint32_t rec_ms = s_rec_ms;
+        ESP_LOGI(TAG, "[voice] 录音结束：%u ms，上送 %.1f KB，峰值电平 %d（%s）", (unsigned)rec_ms,
+                 (double)(rec_ms * 32) / 1000.0, peak_max, use_wake ? "共享环" : "自开 RX");
+        if (auto_mode && rec_ms < VOICE_AUTO_MIN_MS) {
+            ESP_LOGW(TAG, "[voice] 自动录音太短（%u ms），不送 ASR", (unsigned)rec_ms);
+        } else if (auto_mode && !heard) {
+            /* 一直没听到人声：别把 6 s 静音送给 ASR（实测会认出上一次的话）。 */
+            ESP_LOGW(TAG, "[voice] 唤醒后没听到人声，不送 ASR（避免静音被瞎猜）");
+            s_voice_no_speech = 1;
+        } else {
+            net_link_audio_commit(rec_ms);
+        }
+        s_rec_auto = false;
+        /* 录音结束：麦克风交还给唤醒监听。 */
+        wake_word_resume();
     }
 }
 
@@ -1512,6 +1644,16 @@ static void lvgl_task(void *arg) {
             last_state = st.state;
         }
 
+        /* 唤醒词命中（MultiNet 命令词，模型在 TF 卡）：命中后自动进入录音。
+         * 放在语音事件前面：同一拍里先开录音，后面到 ASR 结果时状态已经是"录音中"。 */
+        {
+            int32_t wake_cmd = 0;
+            int32_t wake_prob = 0;
+            if (wake_word_take_event(&wake_cmd, &wake_prob)) {
+                handle_wake_event(wake_cmd, wake_prob);
+            }
+        }
+
         /* M5：语音事件（识别结果 / 派活进度）由网络任务入队，这里在 LVGL 上下文消费。
          * 每拍都查：用户刚松手就等着看结果，慢一拍都会被感知成"卡"。 */
         {
@@ -1544,6 +1686,11 @@ static void lvgl_task(void *arg) {
             }
         }
 
+        /* 唤醒后没人说话：voice_task 置位，这里在 LVGL 上下文里提示一次。 */
+        if (s_voice_no_speech != 0) {
+            s_voice_no_speech = 0;
+            bubble_show("没听到，再说一次", BUBBLE_SRC_LOCAL);
+        }
         /* 气泡收尾：网络台词到点（bridge 置空）、本地提示到期、或"等这一句放完再收"。 */
         bubble_tick();
 
@@ -1570,7 +1717,9 @@ static void lvgl_task(void *arg) {
                      fs.mask_ms, (unsigned)fs.last_w, (unsigned)fs.last_h, fs.last_seq);
             /* **长时间运行的硬指标**：最小空闲堆/PSRAM 是"自开机以来的最低水位"，
              * 只要它还在往下掉就说明有泄漏；掉到接近 0 就是下一次 OOM 崩溃。 */
-            ESP_LOGI(TAG, "内存水位：内部最小空闲 %" PRIu32 " B，PSRAM 最小空闲 %" PRIu32,
+            ESP_LOGI(TAG, "内存水位：内部当前 %" PRIu32 " B / 最小 %" PRIu32
+                          " B，PSRAM 最小 %" PRIu32,
+                     (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                      (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                      (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
         }
@@ -1762,6 +1911,17 @@ void app_main(void) {
         }
     } else {
         ESP_LOGW(TAG, "麦克风不可用，语音入口关闭");
+    }
+
+    /* 唤醒词监听（第 29 批）：模型从 TF 卡加载，失败只降级成"按住说话"。
+     * 放在 voice_task 之后：它要和录音任务协调 I2S RX。 */
+    if (audio_in_ready()) {
+        const esp_err_t wake_err = wake_word_init();
+        if (wake_err == ESP_OK) {
+            ESP_LOGI(TAG, "唤醒词监听启动（模型 /sdcard/srmodels，命令词「你好鲸鲸」）");
+        } else {
+            ESP_LOGW(TAG, "唤醒词监听未启动：%s（仍可用按住说话）", esp_err_to_name(wake_err));
+        }
     }
 
     /* 设置先落地：配网模式/正常模式都要先有正确的亮度、灯、分压比。 */

@@ -332,6 +332,13 @@ static void play_task(void *arg)
                 } else if (now - next_us > (int64_t)frame_us * 3) {
                     /* 落后超过 3 帧：重置基准，避免"追赶式快放" */
                     next_us = now;
+                    /* 重置后仍要睡 1 tick：否则"解码比帧预算慢"时会满速空转，
+                     * 把 IDLE0 饿死 → task_wdt 报 IDLE0（第 29 批加唤醒监听后
+                     * CPU0 变紧，实测 8.9 s/17.6 s 两次触发）。 */
+                    vTaskDelay(1);
+                } else if (next_us <= now) {
+                    /* 落后但不足 3 帧：至少让出 1 tick，给 IDLE0/低优先级任务活路 */
+                    vTaskDelay(1);
                 }
 
                 if (!cmd.loop && decoded >= anim->frames) {

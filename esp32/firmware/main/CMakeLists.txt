@@ -25,6 +25,7 @@ set(dsh_srcs
     "net/net_link.c"
     "net/provisioning.c"
     "net/serial_config.c"
+    "voice/wake_word.c"
     "storage/sd_card.c"
     "power/power_mgr.c"
     "settings/app_settings.c"
@@ -62,6 +63,7 @@ set(dsh_requires
     esp_http_server
     tcp_transport
     cjson
+    espressif__esp-sr
     heap
     nvs_flash
     lvgl

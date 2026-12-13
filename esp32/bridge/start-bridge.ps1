@@ -44,4 +44,22 @@ if ([string]::IsNullOrEmpty($env:DEEPSEEK_API_KEY)) {
     Write-Host "[bridge] 已注入 DEEPSEEK_API_KEY（长度 $($env:DEEPSEEK_API_KEY.Length)）" -ForegroundColor DarkGray
 }
 
+# DSH 新版本机 webserver 也加鉴权：bridge 用 `x-dsh-bridge` 共享密钥放行
+# （配套本机插件 dsh-bridge-auth；不关浏览器鉴权）。密钥来源优先级：
+#   已存在的环境变量 > 同目录 bridge-auth.secret（本机文件，已 gitignore）> 用户级环境变量。
+$secretFile = Join-Path $PSScriptRoot 'bridge-auth.secret'
+if ([string]::IsNullOrEmpty($env:DSH_BRIDGE_AUTH) -and (Test-Path -LiteralPath $secretFile)) {
+    $env:DSH_BRIDGE_AUTH = (Get-Content -Raw -LiteralPath $secretFile).Trim()
+}
+if ([string]::IsNullOrEmpty($env:DSH_BRIDGE_AUTH)) {
+    $env:DSH_BRIDGE_AUTH = [Environment]::GetEnvironmentVariable('DSH_BRIDGE_AUTH', 'User')
+}
+if ([string]::IsNullOrEmpty($env:DSH_BRIDGE_AUTH)) {
+    Write-Host '[bridge] 警告：没有 DSH_BRIDGE_AUTH。DSH 新版会 401 挡住 bridge（自动发现失败）。' -ForegroundColor Yellow
+    Write-Host '         配法：把 dsh-bridge-auth 插件里的 secret 写进 esp32/bridge/bridge-auth.secret，' -ForegroundColor Yellow
+    Write-Host '         或设用户级环境变量 DSH_BRIDGE_AUTH。见 docs/bring-up.md §29.4。' -ForegroundColor Yellow
+} else {
+    Write-Host '[bridge] 已注入 DSH_BRIDGE_AUTH（x-dsh-bridge 共享密钥）' -ForegroundColor DarkGray
+}
+
 node index.mjs

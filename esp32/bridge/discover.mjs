@@ -71,7 +71,9 @@ export async function listLoopbackPorts(opts = {}) {
 async function probePort(port, mount, timeoutMs) {
   const url = `http://127.0.0.1:${port}/${mount}/state`;
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    /* DSH 新版鉴权：配了共享密钥就带 x-dsh-bridge 头，否则探测必然 401。 */
+    const headers = process.env.DSH_BRIDGE_AUTH ? { 'x-dsh-bridge': process.env.DSH_BRIDGE_AUTH } : {};
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) return false;
     const body = await res.json();
     // 只认"像 dsh-pet /state"的响应，避免误判其它本地服务

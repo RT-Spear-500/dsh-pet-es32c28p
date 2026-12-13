@@ -117,6 +117,11 @@ export function createDshPetClient(opts) {
     const timer = setTimeout(() => controller.abort(new Error('request timeout')), timeoutMs);
     const signal = anySignal(controller.signal, o.signal);
     const headers = {};
+    /* DSH 新版给本机 webserver 也加了鉴权：浏览器用登录 cookie，bridge 没有。
+     * 配了共享密钥就带上 x-dsh-bridge 头（配合 dsh-bridge-auth 插件放行）。 */
+    if (process.env.DSH_BRIDGE_AUTH) {
+      headers['x-dsh-bridge'] = process.env.DSH_BRIDGE_AUTH;
+    }
     let payload;
     if (o.body !== undefined) {
       headers['content-type'] = 'application/json';
