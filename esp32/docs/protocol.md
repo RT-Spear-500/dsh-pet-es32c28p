@@ -69,7 +69,7 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
 | `cmd` | `op`, `args` | 调 dsh-pet 的菜单动作。`op` ∈ `pet`/`anim`/`sleep`/`wake`/`work-status`/`whisper`/`balance`/`weather`/`todo`/`display`/`home`/`image`（`args.name` 可选，缺省随机） |
 | `frame_ack` | `seq`, `decode_ms` | 帧解码完成回报，bridge 用它做自适应降档 |
 | `audio_ack` | `seq` | PCM 分片播完 |
-| `asr_commit` | `dur_ms` | 录音结束，bridge 把累计的 PCM 合并成 WAV 送 `/voice/hear` |
+| `asr_commit` | `dur_ms`, `utt` | 录音结束，bridge 把累计的 PCM 合并成 WAV 送 `/voice/hear`。`utt` 是设备给每次录音编的递增序号（从 1 开始），bridge 必须原样带回 `asr_text`/`error` |
 | `log` | `level`, `msg` | 设备异常上报，bridge 落盘 |
 
 设备 → bridge 的**二进制**消息：`kind = 0x03`，内容是**裸 PCM16 分片**（16kHz 单声道，小端），用于录音上行。分片大小由设备决定，bridge 按序拼接直到 `asr_commit`。
@@ -87,8 +87,14 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
 | `say` | `text`, `ttl_ms` | 气泡文字（可带打字机效果） |
 | `toast` | `text`, `level` | 一闪而过的提示（如"已派活"、"网络抖了"） |
 | `task` | `phase`, `text`, 以及 done/error 上的扩展字段 | 派活进度。`phase` ∈ `need_confirm`/`started`/`working`/`done`/`error`。见下方 §5.1 |
-| `asr_text` | `text`, `final`(bool) | 语音识别结果；`final:false` 是中间结果（v1 只有 final） |
-| `error` | `code`, `msg` | 协议级错误，设备应显示并记录 |
+| `asr_text` | `text`, `final`(bool), `utt` | 语音识别结果；`final:false` 是中间结果（v1 只有 final）。`utt` 回显 `asr_commit` 的序号：**设备只接受等于"当前这一句"的结果，迟到的旧结果丢弃** |
+| `error` | `code`, `msg`, `utt` | 协议级错误，设备应显示并记录；`code` 以 `asr_` 开头时同样带 `utt` |
+
+> **识别是异步的**：上一句的 `asr_text` 完全可能在用户已经开始说下一句时才回来。
+> 设备每次开始录音就把"期待序号"清零、提交时 +1；bridge 侧也记录本次连接最新的
+> `utt`，发现结果回来时已有更新的 `asr_commit`（或有新录音分片）就直接丢弃、不下发。
+> 两层一起保证屏幕上永远不会出现"上一次的识别内容"。旧 bridge 不带 `utt` 时设备
+> 按"无序号"放行（前向兼容），但那时没有这层保护。
 
 bridge → 设备的**二进制**消息：
 - `kind = 0x01` 帧（布局见 `docs/frame-format.md` §4）
@@ -253,4 +259,3 @@ dsh-pet 的 `say` 叶子**不会自己过期**：它只记"最近说过什么"�
 2. **默认宠物不能死认 `main`**。实测用户的 `main` 是 `display:"none"` 的隐藏宠物，
    **根本不出现在 `/state.pets` 里**，死认它会导致设备永远没有表情。
    bridge 的选择优先级：显式 `petId` > 出现在 `pets` 里的 `main` > 有状态的实例 > `main` > 第一个。
-

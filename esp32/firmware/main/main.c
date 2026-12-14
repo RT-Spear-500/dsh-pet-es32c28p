@@ -499,6 +499,8 @@ static void on_ptt_press(void *user) {
     s_rec_level = 0;
     s_rec_ms = 0;
     s_rec_active = true;
+    /* 新一句开始：上一句迟到的识别结果作废（见 net_link_audio_begin 注释）。 */
+    net_link_audio_begin();
     bubble_show("我在听…松开结束", BUBBLE_SRC_LOCAL);
     ui_set_mood(UI_MOOD_THINKING);
     ui_set_status_ring(0);
@@ -529,6 +531,8 @@ static void voice_start_auto(void) {
     s_rec_level = 0;
     s_rec_ms = 0;
     s_rec_active = true;
+    /* 新一句开始：上一句迟到的识别结果作废。 */
+    net_link_audio_begin();
     xTaskNotifyGive(s_voice_task);
 }
 
@@ -891,7 +895,20 @@ static void voice_task(void *arg) {
 /** 处理一条语音事件（LVGL 上下文）。 */
 static void handle_voice_event(const net_voice_event_t *ev) {
     power_mgr_note_activity(); /* 语音事件=用户在操作，屏幕不该正巧变暗 */
+    /* 已经开始录下一句：上一句的结果/失败都过期了，别再上屏（用户反馈的
+     * "识别显示出上一次的识别内容"就是这里漏掉的时序）。utt 正常时
+     * net_link 已经按序号挡过一次，这里是没带 utt / 更早版本的第二道闸。 */
+    if (s_rec_active && (ev->type == NET_VOICE_ASR_TEXT || ev->type == NET_VOICE_ASR_FAIL)) {
+        ESP_LOGW(TAG, "[voice] 正在录下一句，忽略上一句的识别%s：%s",
+                 ev->type == NET_VOICE_ASR_TEXT ? "结果" : "失败", ev->text);
+        return;
+    }
     if (ev->type == NET_VOICE_ASR_TEXT) {
+        if (ev->text[0] == '\0') {
+            /* 旧 bridge 对静音可能回空串；不弹空气泡/空确认条。 */
+            ESP_LOGW(TAG, "[voice] 收到空识别结果，忽略");
+            return;
+        }
         strncpy(s_pending_asr, ev->text, sizeof(s_pending_asr) - 1);
         s_pending_asr[sizeof(s_pending_asr) - 1] = '\0';
         /* 直接把识别文本原样上屏：**不要加「」括号** —— 字库只覆盖 GB2312
@@ -907,6 +924,12 @@ static void handle_voice_event(const net_voice_event_t *ev) {
          * 失败原因本身很短，超过 96 B 一定是脏数据，不必整段塞进气泡。 */
         char line[160];
         snprintf(line, sizeof(line), "没听清：%.96s", ev->text[0] ? ev->text : "再说一次？");
+        /* 这次没识别出来 = 上一次的确认条已经作废：收掉它，否则屏幕停着上一句，
+         * 看起来就像"识别显示了上一次的内容"。 */
+        if (ui_stage_confirm_visible()) {
+            ui_stage_hide_confirm();
+        }
+        s_pending_asr[0] = '\0';
         bubble_show(line, BUBBLE_SRC_LOCAL);
         ui_set_mood(UI_MOOD_IDLE);
         ui_set_status_ring(720);

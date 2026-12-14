@@ -160,6 +160,8 @@ export function createBridgeWsServer(opts) {
       lastAnimName: null,
       /** 已提示过"缺少动画"的名字，避免反复 toast。 */
       warnedMissing: new Set(),
+      /** 最近一次 asr_commit 的序号：迟到的旧结果按它丢弃（设备每次录音 +1）。 */
+      asrLatest: 0,
       /** 录音会话（收到第一个上行 PCM 分片时创建）。 */
       recorder: null,
       /** 音频播放状态。 */
@@ -365,6 +367,9 @@ export function createBridgeWsServer(opts) {
     if (payload.length <= 1) return;
     if (!session.recorder) {
       session.recorder = audio.createRecorder();
+      /* 新一句的第一个分片 = 上一条 asr_text 已经过期：哪怕它还在路上，
+       * 也按 asrLatest=0 在回来时丢掉，避免"显示上一次识别内容"。 */
+      session.asrLatest = 0;
       log.debug('开始录音累积', { session: session.id });
     }
     const result = session.recorder.append(payload.subarray(1));
@@ -377,34 +382,81 @@ export function createBridgeWsServer(opts) {
   async function handleAsrCommit(session, msg) {
     const recorder = session.recorder;
     session.recorder = null;
+    /* 设备给每次录音编了递增序号 `utt`：识别是异步的，上一句的结果可能在用户
+     * 已经开始说下一句时才回来。带上它回传，设备据此丢掉迟到的旧结果；bridge
+     * 这边也按它判断"结果回来时是不是已经有更新的一次 commit"，有就干脆不发。 */
+    const utt = Number.isSafeInteger(msg.utt) && msg.utt > 0 ? msg.utt : null;
+    if (utt !== null) session.asrLatest = utt;
     if (!recorder || recorder.bytes === 0) {
-      session.sendJson({ t: 'error', code: 'asr_failed', msg: '没收到录音数据' });
+      session.sendJson({
+        t: 'error',
+        code: 'asr_failed',
+        msg: '没收到录音数据',
+        ...(utt === null ? {} : { utt }),
+      });
       return;
     }
     let wav;
     let durationMs;
+    let bytes;
     try {
+      bytes = recorder.bytes;
       ({ wav, durationMs } = recorder.commit());
     } catch (error) {
-      session.sendJson({ t: 'error', code: 'asr_failed', msg: '录音为空' });
+      session.sendJson({
+        t: 'error',
+        code: 'asr_failed',
+        msg: '录音为空',
+        ...(utt === null ? {} : { utt }),
+      });
       log.warn('asr_commit 时没有可用录音', { session: session.id });
       return;
     }
     const expectedMs = Number(msg.dur_ms);
     log.info('开始识别', {
       session: session.id,
-      bytes: recorder.bytes,
+      utt: utt ?? '—',
+      bytes,
       durationMs,
       durMsFromDevice: Number.isFinite(expectedMs) ? expectedMs : null,
     });
     try {
       const text = await dsh.hear(wav);
       if (session.ws.readyState !== WebSocket.OPEN) return;
-      session.sendJson({ t: 'asr_text', text, final: true });
-      log.info('识别完成', { session: session.id, chars: Array.from(text).length });
+      if (utt !== null && session.asrLatest !== utt) {
+        log.info('识别结果已过期（期间又提交了新录音），丢弃', {
+          session: session.id,
+          utt,
+          latest: session.asrLatest,
+        });
+        return;
+      }
+      /* provider 对纯静音/噪声会回空串：这不是"识别成功"，别让设备弹一个空气泡
+       * 和确认条（否则用户看到的就是"上一条还挂着"或空内容）。 */
+      if (text.trim() === '') {
+        session.sendJson({
+          t: 'error',
+          code: 'asr_failed',
+          msg: '没听清，再说一次',
+          ...(utt === null ? {} : { utt }),
+        });
+        log.info('识别结果为空（静音/噪声）', { session: session.id, utt: utt ?? '—' });
+        return;
+      }
+      session.sendJson({ t: 'asr_text', text, final: true, ...(utt === null ? {} : { utt }) });
+      log.info('识别完成', { session: session.id, utt: utt ?? '—', chars: Array.from(text).length });
     } catch (error) {
+      if (utt !== null && session.asrLatest !== utt) {
+        log.warn('旧录音识别失败且已过期，丢弃', { session: session.id, utt, latest: session.asrLatest });
+        return;
+      }
       log.warn('语音识别失败', { session: session.id, error: error instanceof Error ? error.message : String(error) });
-      session.sendJson({ t: 'error', code: 'asr_failed', msg: audio.summarizeError(error) });
+      session.sendJson({
+        t: 'error',
+        code: 'asr_failed',
+        msg: audio.summarizeError(error),
+        ...(utt === null ? {} : { utt }),
+      });
     }
   }
 

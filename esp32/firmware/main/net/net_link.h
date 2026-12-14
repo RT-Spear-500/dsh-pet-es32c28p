@@ -189,6 +189,15 @@ bool net_link_audio_push(const int16_t *samples, size_t count);
  */
 bool net_link_audio_commit(uint32_t dur_ms);
 
+/**
+ * @brief 开始一次新录音：作废上一句还没回来的识别结果。
+ *
+ * 识别是异步的，上一句的 asr_text 可能在用户已经开始说下一句时才回来。
+ * 录音开始时调一次，设备会把"旧 utt"的结果（以及上一句没发完的音频）全部丢弃，
+ * 从根上避免"显示上一次识别内容"。
+ */
+void net_link_audio_begin(void);
+
 /** @brief 环里还没发出去的采样数（诊断/背压用）。 */
 size_t net_link_audio_pending(void);
 

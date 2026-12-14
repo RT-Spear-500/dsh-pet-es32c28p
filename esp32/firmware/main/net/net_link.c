@@ -364,6 +364,10 @@ static size_t s_tx_count;  /**< 已有采样数 */
 static bool s_tx_commit_pending;
 static uint32_t s_tx_dur_ms;
 static volatile bool s_tx_dropped; /**< 曾经丢过采样（诊断用） */
+/** 录音序号：每提交一次 +1；asr_text/asr_failed 带着它回来，用来丢掉迟到的旧结果。 */
+static uint32_t s_tx_utt_next;
+/** 当前期待结果的序号（0 = 不期待任何结果；新一句开始或已收到结果后清 0）。 */
+static uint32_t s_tx_utt;
 
 bool net_link_audio_push(const int16_t *samples, size_t count) {
     if (samples == NULL || count == 0) {
@@ -395,11 +399,36 @@ size_t net_link_audio_pending(void) {
 }
 
 bool net_link_audio_commit(uint32_t dur_ms) {
+    uint32_t utt;
     taskENTER_CRITICAL(&s_tx_lock);
     s_tx_commit_pending = true;
     s_tx_dur_ms = dur_ms;
+    utt = ++s_tx_utt_next;
+    s_tx_utt = utt;
     taskEXIT_CRITICAL(&s_tx_lock);
+    ESP_LOGI(TAG, "提交录音：dur=%" PRIu32 " ms，utt=%" PRIu32, dur_ms, utt);
     return s_status.ws_connected;
+}
+
+void net_link_audio_begin(void) {
+    bool dropped = false;
+    taskENTER_CRITICAL(&s_tx_lock);
+    /* 新一句开始：上一句的结果到此为止，再回来的 asr_text 一律按过期丢弃。 */
+    s_tx_utt = 0;
+    if (s_tx_commit_pending) {
+        /* 上一句连 commit 都没发出去（网络慢/刚断线）：它的音频已经没有意义，
+         * 直接清掉，免得和新一句的采样混在同一段 WAV 里。 */
+        s_tx_commit_pending = false;
+        s_tx_dur_ms = 0;
+        s_tx_head = 0;
+        s_tx_count = 0;
+        s_tx_dropped = false;
+        dropped = true;
+    }
+    taskEXIT_CRITICAL(&s_tx_lock);
+    if (dropped) {
+        ESP_LOGW(TAG, "上一句录音还没发完就被新一句取代，丢弃未发送部分");
+    }
 }
 
 /* 派活请求：只留最新一条（连点两次派活没有意义）。 */
@@ -1107,9 +1136,11 @@ static int flush_pending_audio(void) {
 static void flush_pending_commit(void) {
     bool pending;
     uint32_t dur_ms;
+    uint32_t utt;
     taskENTER_CRITICAL(&s_tx_lock);
     pending = s_tx_commit_pending && s_tx_count == 0;
     dur_ms = s_tx_dur_ms;
+    utt = s_tx_utt;
     if (pending) {
         s_tx_commit_pending = false;
     }
@@ -1123,7 +1154,10 @@ static void flush_pending_commit(void) {
     }
     cJSON_AddStringToObject(root, "t", "asr_commit");
     cJSON_AddNumberToObject(root, "dur_ms", (double)dur_ms);
-    ESP_LOGI(TAG, "上行 asr_commit：dur=%" PRIu32 " ms", dur_ms);
+    if (utt != 0) {
+        cJSON_AddNumberToObject(root, "utt", (double)utt);
+    }
+    ESP_LOGI(TAG, "上行 asr_commit：dur=%" PRIu32 " ms，utt=%" PRIu32, dur_ms, utt);
     ws_send_json(root);
     cJSON_Delete(root);
     if (s_tx_dropped) {
@@ -1218,6 +1252,35 @@ static void send_ping(void) {
                  (unsigned)s_status.ping_rtt_max_ms, (esp_timer_get_time() - s_last_rx_us) / 1000,
                  (int)s_status.ps_mode);
     }
+}
+
+/**
+ * 判断一条识别结果是不是"当前这一句"的，并消费掉期待序号。
+ *
+ * 背景：识别是异步的。上一句的 asr_text 可能在用户已经开始说下一句时才回来，
+ * 直接上屏就是用户反馈的"显示上一次的识别内容"。设备每次录音提交都带一个递增
+ * `utt`，bridge 原样回传：不等于当前期待值的结果丢弃。
+ * 老 bridge 不回 `utt` 时放行（前向兼容），行为退回 M7.19 之前。
+ */
+static bool asr_utt_accept(const cJSON *utt_item) {
+    if (!cJSON_IsNumber(utt_item)) {
+        return true;
+    }
+    const uint32_t got = (uint32_t)utt_item->valuedouble;
+    bool ok = false;
+    uint32_t expect;
+    taskENTER_CRITICAL(&s_tx_lock);
+    expect = s_tx_utt;
+    ok = (expect != 0 && got == expect);
+    if (ok) {
+        s_tx_utt = 0; /* 只认一次：重复投递的同一结果不再上屏 */
+    }
+    taskEXIT_CRITICAL(&s_tx_lock);
+    if (!ok) {
+        ESP_LOGW(TAG, "迟到的识别结果（utt=%" PRIu32 "，当前=%" PRIu32 "），丢弃",
+                 got, expect);
+    }
+    return ok;
 }
 
 /** 处理一条下行文本消息。未知 `t` 必须忽略（协议 §3 前向兼容）。 */
@@ -1400,6 +1463,10 @@ static void handle_text(const char *json, int len) {
          * 所以"识别 → 确认 → 派活"三拍不能省。 */
         const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "text");
         const char *t = cJSON_IsString(text) ? text->valuestring : "";
+        if (!asr_utt_accept(cJSON_GetObjectItemCaseSensitive(root, "utt"))) {
+            cJSON_Delete(root);
+            return;
+        }
         ESP_LOGI(TAG, "asr_text：%s", t);
         push_voice_event(NET_VOICE_ASR_TEXT, NET_TASK_NEED_CONFIRM, t);
         snprintf(s_status.last_msg, sizeof(s_status.last_msg), "asr_text(%d 字)", (int)strlen(t));
@@ -1437,6 +1504,11 @@ static void handle_text(const char *json, int len) {
         const cJSON *msg = cJSON_GetObjectItemCaseSensitive(root, "msg");
         const char *cd = cJSON_IsString(code) ? code->valuestring : "?";
         const char *mg = cJSON_IsString(msg) ? msg->valuestring : "?";
+        if (strncmp(cd, "asr_", 4) == 0 &&
+            !asr_utt_accept(cJSON_GetObjectItemCaseSensitive(root, "utt"))) {
+            cJSON_Delete(root);
+            return;
+        }
         ESP_LOGE(TAG, "bridge 报错：%s/%s", cd, mg);
         /* 语音链路的失败要立刻反映到 UI（用户刚松手，正等着看识别结果）。 */
         if (strncmp(cd, "asr_", 4) == 0 || strcmp(cd, "recording_full") == 0) {
