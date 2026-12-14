@@ -3195,3 +3195,103 @@ VAD 能正常断句。
 - 如果 bridge 启动时既没有环境变量 `DSH_BRIDGE_AUTH`、也没有 `bridge-auth.secret`，
   那么不只是配图，`/state`、`/voice/hear` 都会 401；`start-bridge.ps1` 已经会读
   `bridge-auth.secret` 并打印提示（见 §29.4）。
+
+---
+
+## 第 32 批 · 电池实装 + 屏上电量 + 深度睡眠（2026-12-14）
+
+用户给开发板接上了电池（JP1，`BAT+`/GND），要求：电池读数真正可用、屏上能看电量、
+息屏后能进深度睡眠。约束不变：**验收尽量不放声音**，用串口命令 + 日志。
+
+### 32.1 根因：分压比不是 5:1，实测是 2:1
+
+电池接上后旧固件仍显示「无电池」，串口 `{"cmd":"bat"}` 读到
+`ADC ≈ 2080 mV`、按默认 `5000/1000` 换算成 `10.4 V` → 被判越界。
+
+看原理图确认：`BAT+` → **R14 200K** 串 → **R15 200K** 落地，分压点进 GPIO9；
+`R11 100K` 是 TP4054 `CHRG` 开漏输出的上拉，**不参与分压**。所以分压比是
+`(200K+200K)/200K = 2:1`，`2080 mV × 2 = 4160 mV`，正好是满电/充电中的 `BAT+`。
+
+处理：
+
+- 默认值 `BSP_BAT_DIVIDER_DEN` **5000 → 2000**，注释写明 2026-12-14 实测；
+- NVS 里用户以前手动调过的 `batt_div`（本机是 `5300`）在 `app_settings_load()` 里
+  **自动迁移**：落在 `4500..6000` 的一律改成 2000 并立刻回写，日志打警告；
+- 设置页「电池分压比」仍可 ±0.10 微调（换板/换电阻时不用重烧），
+  `{"cmd":"batdiv","den":N}` 可运行期改。
+
+实测（电池已接、USB 同时插着充电）：
+
+```
+PROV:BAT {"valid":1,"div":2000,"adcMv":2082,"batMv":4164,"percent":100,"raw":2418}
+```
+
+启动日志：`电池：ADC 2082 mV → 电池 4164 mV → ~100%`，不再打「无电池」。
+
+### 32.2 屏上电量胶囊
+
+屏没有状态栏，舞台内左上角已被 mood 标签（`x24,y5`）、右上角被声音胶囊（`x250,y6`）
+占着，宠物在 `116..204 / y36..`。电量胶囊放在 **舞台 local `(178,2)`，62×20**：
+左边电池描边体（18×9）+ 电量条（最大 12 px）+ 正极帽，右边 `%d%%` 文字（`ui_fonts.icon`）。
+
+- 颜色：`>30%` 绿 `0x7FCB9A`；`≤30%` 暖橙 `UI_COLOR_ACCENT_WARM`；`≤10%` 红 `UI_COLOR_DANGER`；
+- 没有有效电池读数时**整颗隐藏**（USB 供电是正常态，不留空胶囊）；
+- 固件里 `battery_tick()` 每 15 s 回填；模拟器启动时固定 `ui_stage_set_battery(true, 76)` 方便截图。
+
+### 32.3 深度睡眠
+
+#### 为什么不用 BOOT 键当唤醒源
+
+KEY1 是硬复位，KEY2=BOOT(GPIO0)：按住 GPIO0 上电会进 **下载模式**，误触代价太大。
+触摸 INT = **GPIO17**，FT6336G 由 `VCC3V3` 常供、空闲高/按下低，正好能当 RTC
+`EXT1` 低电平唤醒源 —— **唤醒方式：摸一下屏幕**。
+
+#### 进入条件与清理顺序
+
+`deep_sleep_tick()` 每拍检查，全部满足才睡：
+
+1. 设置页「深度睡眠」档位非「关」（默认 **15 分钟**，NVS `slp_s`）；
+2. `power_mgr_screen_off()` 为真（息屏）；
+3. 不忙：没在录音、没在播 TTS、设置页没开、没在配网；
+4. **电池读数有效**（USB 供电/没装电池时不自动睡，没必要拿重启换电）。
+
+进入前 `deep_sleep_now()` 依次：存 NVS → 停流式播放 → `local_play_stop_wait(400)`
+→ 重载资源（释放 TF 上开着的文件）→ 卸载 FATFS → 关背光/状态灯；
+然后 `deep_sleep_enter()` 拉高并 hold 触摸复位、关功放、配 GPIO17 EXT1 低唤醒、
+`esp_deep_sleep_start()`。唤醒 = **整机重启**（约 2 s，WiFi/唤醒词重连）。
+
+#### 四个新串口命令
+
+| 命令 | 作用 |
+|---|---|
+| `{"cmd":"sleep"}` | 立即深睡（清理在 LVGL 任务做，串口任务只置标志） |
+| `{"cmd":"sleep","timer":N}` | 验收用：N 秒后 RTC 定时唤醒（生产路径不设置） |
+| `{"cmd":"sleepinfo"}` | 返回 `wake/count/boot/reset/sleepAfter/screenOff` 诊断 |
+| `{"cmd":"sleepafter","s":N}` | 改「息屏后多久深睡」（0=关，0..7200，落 NVS） |
+
+注意：**串口任务里不能直接 `nvs_commit`** —— 它的栈在 PSRAM，写 flash 时关 cache 会
+触发 `esp_task_stack_is_sane_cache_disabled()` assert。所以 `sleepafter`/`batdiv`
+只改 RAM + 置「请求落盘」标志，由 LVGL 任务调 `app_settings_save()`。
+
+### 32.4 验证（全部不放声音）
+
+| 验证 | 方法 | 结果 |
+|---|---|---|
+| 电池读数 | 串口 `{"cmd":"bat"}` | `valid=1 div=2000 adcMv=2082 batMv=4164 percent=100 raw=2418` |
+| NVS 迁移 | 烧录后抓启动日志 | 旧 `5300` 被识别为 5:1 估算，自动改 `2000` 并回写 |
+| 电量胶囊 | PC 模拟器 `--shot`（同一份 `ui_stage.c`） | 屏上显示「🔋 76%」，不压 mood / 声音胶囊 / 宠物 |
+| 深睡进入 | 串口 `{"cmd":"sleep"}` | 日志「进入深度睡眠」→ 背光灭、USB CDC 消失、bridge 心跳超时 |
+| 触摸唤醒 | **用户摸一下屏幕** | 屏幕亮起、设备重新联网，bridge `设备连接` 出现在触摸那一刻 |
+| 自动深睡 | `{"cmd":"sleepafter","s":5}` → 等息屏 | 观察到设备断连（bridge 心跳超时），再触摸唤醒 |
+| 构建 | `idf.py -DDSH_WEB_PROVISION=OFF build` | 0 error / 0 warning，固件 `0x29db90` |
+
+### 32.5 限制 / 注意
+
+- **没有 CHRG 状态脚**：TP4054 的 CHRG 只经 R11 上拉，没接 GPIO → 屏上做不了充电图标；
+- **没有 VBUS 检测**：区分不了「USB 供电」和「电池供电」，只能靠电池电压粗判；
+- 深睡唤醒在 **USB 供电**下，`esp_reset_reason()` 常报 `ESP_RST_USB`，RTC 里的
+  `RTC_DATA_ATTR` 计数也不保留（USB Serial/JTAG 的复位路径），所以
+  「唤醒原因」诊断在插 USB 时不可靠；以屏幕亮起 + bridge 重新连接为准；
+- 唤醒后约 2 s 才恢复，WiFi 重连可能再花几秒；bridge 看到 disconnect/reconnect 属预期；
+- 低电安全关机（`power_off_graceful()`）仍是独立路径，**没有唤醒源**（按 KEY1 复位），
+  避免低电时触摸唤醒反复启动把电耗干。

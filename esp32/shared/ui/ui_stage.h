@@ -46,6 +46,14 @@ void ui_stage_set_blank_tap_cb(void (*cb)(void *user), void *user);
 void ui_stage_set_ring(int32_t permille);
 
 /**
+ * @brief 更新左上角电量胶囊（百分比 + 电池图形）。
+ *
+ * @param valid   false = 没装电池/读数无效 → 整个胶囊隐藏（USB 供电时是正常态）
+ * @param percent 0..100（越界自动夹紧）
+ */
+void ui_stage_set_battery(bool valid, int percent);
+
+/**
  * 重新读一遍 HAL 的静音/音量并刷新右上角声音胶囊。
  *
  * 什么时候需要：HAL 侧状态被外部改动过（例如开机从 NVS 恢复音量、

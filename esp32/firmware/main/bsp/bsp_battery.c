@@ -2,30 +2,16 @@
  * @file bsp_battery.c
  * @brief 电池电压/电量实现：ADC1_CH8(GPIO9) oneshot + eFuse 校准 + 分段线性百分比。
  *
- * 【标定（上板做一次，约 2 分钟）】
- * 板上没有电量计，只有一颗电阻分压；分压比在原理图上**没有可靠数值**
- * （docs/hardware.md §2 明确写了"必须上板实测标定"）。本文件把它收敛成两个整数常量：
+ * 【标定（2026-12-14 已实测）】
+ * 板上没有电量计，只有一颗电阻分压。本文件把它收敛成两个整数常量：
  *
  *     电池 mV = ADC 引脚 mV × BSP_BAT_DIVIDER_DEN / BSP_BAT_DIVIDER_NUM
  *
- * 步骤：
- *   1) 装好电池、开串口（115200）。开机第一段日志会打出基线，例如：
- *        `电池：ADC 771 mV → 电池 3855 mV → 51%（开机基线，可用万用表核对）`
- *      其中 ADC 771 mV 就是分压后落到 GPIO9 的电压（已用 IDF 的 eFuse 校准换算）。
- *   2) 万用表量 BAT+ 与 GND 之间的实际电压，假设 3850 mV。
- *   3) 算比值：3850 / 771 = 4.99，即 DEN = 4990（NUM 保持 1000）。
- *   4) 把下面 BSP_BAT_DIVIDER_DEN 改成 4990，重烧。之后开机日志里的"电池 xxx mV"
- *      应与万用表一致（差 ±10 mV 内）。
+ * 实测结论：**分压比 2:1**（R14=200K 串、R15=200K 落地；R11=100K 是 TP4054 CHRG
+ * 上拉，不参与分压）。装电池、USB 供电时 ADC≈2080 mV，换算 BAT+≈4160 mV，与实测吻合。
+ * 旧版本按 5:1 估算导致 4.16 V 被算成 10.4 V 判「越界」——这是"装了电池却显示无电池"
+ * 的真正原因。换板/换电阻时仍可用设置页「电池分压比」±0.10 微调，不必重烧。
  *
- * 【还没买电池时怎么先粗标】插着 USB、不装电池，TP4054 会把 BAT+ 维持在一个直流电平上；
- * 此时万用表与 ADC 量的是**同一个节点**，比值仍然成立，可以先把 DEN 粗标出来。
- * 但如果日志报"读数抖动异常"（充电器在反复充/停，节点在跳），那次读数不可用于标定 ——
- * 等装上电池后在"不插 USB、带载"状态下复核一次最准。
- *
- * 为什么默认 5000/1000（5:1）：原理图上 R14/R15 各 200K 串在 BAT+ 与分压节点之间、
- * R11 100K 落地，即 400K:100K ≈ 5:1（4.2 V → 0.84 V，在 12 dB 量程 ~3.1 V 里余量充足）。
- * **这只是按阻值估的，没有实测**，所以开机日志必须把原始 mV 和换算结果都打出来 ——
- * 用户手上只要有一块万用表就能自己标定，不需要示波器/原理图。
  * ⚠️ 电压准了但百分比不准时改 kBatCurve（那是电芯特性）；**不要**为了凑百分比去改分压比。
  *
  * 【为什么百分比用分段线性】单节锂电的放电曲线不是直线：4.1 V 以上和 3.5 V 以下各有一段
@@ -70,11 +56,13 @@ static const char *TAG = "bat";
 #define BSP_BAT_DIVIDER_NUM 1000
 
 /**
- * 分压比分母。**默认值是按原理图阻值估的，必须上板实测标定**：
- * 原理图 R14/R15(各 200K) 串在 BAT+ 与分压节点之间、R11(100K) 落地，
- * 即 400K:100K ≈ 5:1。实测后改成"实测比值 × 1000"（例如实测 4.99:1 → 4990）。
+ * 分压比分母。**2026-12-14 实装电池后校准为 2:1**：
+ * 原理图 R14=200K 串在 BAT+ 与分压节点之间、R15=200K 落地（R11=100K 是
+ * TP4054 CHRG 开漏的上拉，不参与分压）。实测：BAT+≈4.16 V 时 ADC≈2080 mV，
+ * 正好 2:1。旧注释按 5:1 估算是错的，会让 4.16 V 被算成 10.4 V 判「越界」。
+ * 换板/换电阻时仍可用设置页「电池分压比」微调（±0.10）。
  */
-#define BSP_BAT_DIVIDER_DEN 5000
+#define BSP_BAT_DIVIDER_DEN 2000
 
 /** 空电定义：单节锂电 3.30 V 记为 0%。 */
 #define BSP_BAT_EMPTY_MV 3300
@@ -173,6 +161,7 @@ static bat_state_t s_state = BAT_STATE_UNKNOWN;
 static int64_t s_last_sample_us;    /**< 上一次采样时刻（0 = 还没采过） */
 static int s_last_bat_mv;           /**< 最近一次有效采样的电池电压（mV）；无效时为 0 */
 static int s_last_adc_mv;           /**< 最近一次采样的 ADC 引脚电压（mV）；0 = 还没采过 */
+static int s_last_raw;              /**< 最近一次采样的 ADC 原始码平均值（诊断用）；-1 = 还没采过 */
 /** 运行期分压比分母（默认 = BSP_BAT_DIVIDER_DEN；设置页可改，不用重烧）。 */
 static int s_div_den = BSP_BAT_DIVIDER_DEN;
 static int s_last_percent;          /**< 最近一次有效采样的电量（0..100）；无效时为 0 */
@@ -315,6 +304,7 @@ static void report(bat_state_t st, bool verbose, int adc_mv, int bat_mv, int rip
 static void do_sample(bool verbose)
 {
     int mv_sum = 0;
+    int raw_sum = 0;
     int mv_min = 0;
     int mv_max = 0;
     int mv_n = 0;
@@ -329,6 +319,7 @@ static void do_sample(bool verbose)
             }
             continue;
         }
+        raw_sum += raw;
         const int mv = raw_to_mv(raw);
         if (mv_n == 0) {
             mv_min = mv;
@@ -343,6 +334,9 @@ static void do_sample(bool verbose)
         }
         mv_sum += mv;
         mv_n++;
+    }
+    if (mv_n > 0) {
+        s_last_raw = raw_sum / mv_n;
     }
 
     bat_state_t st;
@@ -531,6 +525,13 @@ bool bsp_battery_read_raw(int *adc_mv, int *bat_mv)
         *bat_mv = (s_state == BAT_STATE_OK) ? s_last_bat_mv : bat_mv_from_adc_mv(s_last_adc_mv);
     }
     return true;
+}
+
+int bsp_battery_read_counts(void)
+{
+    /* 原始码只作诊断（标定分压比时对照万用表）：raw / 4095 与 ADC mV 应线性对应。
+     * 还没采过返回 -1，避免调用方把 0 当成"读到 0"。 */
+    return (s_last_adc_mv > 0) ? s_last_raw : -1;
 }
 
 bool bsp_battery_read(int *out_mv, int *out_percent)

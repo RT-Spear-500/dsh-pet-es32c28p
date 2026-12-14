@@ -900,6 +900,8 @@ int main(int argc, char **argv)
 
     ui_settings_set_action_cb(demo_on_settings_action, NULL);
     ui_stage_set_confirm_cb(demo_on_confirm, NULL);
+    /* 电量胶囊预览：固件里由 battery_tick 回填；模拟器固定 76% 方便截图/看排版。 */
+    ui_stage_set_battery(true, 76);
 
     /* 分页停留时长：命令行优先，缺省与固件一致（12 s 上限、190 ms/字 = 实测语速）。
      * 必须在第一次 ui_set_bubble_text() 之前设好 —— page_begin() 里就按它算本页时长。 */

@@ -33,8 +33,9 @@ typedef struct app_settings {
     uint16_t off_after_s; /**< 无操作多久全灭（秒；0 = 不灭；必须 >= dim_after_s） */
     uint8_t led_level;   /**< 板载 RGB 状态灯亮度档位：0=关 1=低 2=中 3=高（默认 2） */
     uint8_t wifi_ps;     /**< WiFi 省电（1 = WIFI_PS_MIN_MODEM，0 = NONE） */
-    uint16_t batt_div;   /**< 电池分压比分母（NUM=1000：5000 = 5.00:1） */
+    uint16_t batt_div;   /**< 电池分压比分母（NUM=1000：2000 = 2.00:1，本板实测） */
     uint8_t idle_anim;   /**< 待机小动作（随机播放资源包里的彩蛋动画）：1=开 0=关（默认开） */
+    uint16_t sleep_after_s; /**< 息屏后多久进深度睡眠（秒；0 = 永不自动深睡；默认 900） */
 } app_settings_t;
 
 /** 载入设置（NVS 缺省/损坏时用默认值并补写一次）。返回最终生效值（只读指针）。 */
@@ -58,6 +59,11 @@ bool app_settings_set_led_level(int level);
 bool app_settings_set_wifi_ps(bool on);
 bool app_settings_set_batt_div(int divider);
 bool app_settings_set_idle_anim(bool on);
+bool app_settings_set_sleep_after(int seconds);
+
+/** 深度睡眠档位表（供设置页轮换）：0 = 关，其余为分钟数。 */
+int app_settings_sleep_step_count(void);
+int app_settings_sleep_step(int index); /**< 返回秒数（0 = 关） */
 
 /** 息屏档位表（供设置页轮换）：dim 与 off 成对。 */
 int app_settings_dim_step_count(void);

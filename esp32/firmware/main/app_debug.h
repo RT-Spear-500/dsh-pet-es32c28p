@@ -34,6 +34,32 @@ bool app_debug_inject_asr(const char *text);
  */
 void app_debug_inject_confirm(int action);
 
+/**
+ * @brief 请求下一拍 LVGL 进入深度睡眠（串口 `{"cmd":"sleep"}` 用）。
+ *
+ * 深睡前要停播放/落盘/卸载 TF 卡，必须在 LVGL 任务里做，不能从串口任务直接睡。
+ */
+void app_debug_request_deep_sleep(int timer_s);
+
+/**
+ * @brief 取走"请求深睡"标志（LVGL 任务每拍调用）。
+ *
+ * @param[out] out_timer_s 验收用定时唤醒秒数（0 = 只认触摸唤醒）
+ * @return true = 有请求
+ */
+bool app_debug_take_deep_sleep(int *out_timer_s);
+
+/**
+ * @brief 请求在 LVGL 任务里落盘设置（串口改完设置后调用）。
+ *
+ * **不要在串口任务里直接 nvs_commit**：串口任务栈在 PSRAM，写 flash 时要关 cache，
+ * IDF 会 assert（spi_flash_disable_interrupts_caches_and_other_cpu）。
+ */
+void app_debug_request_settings_save(void);
+
+/** 取走"落盘设置"请求（LVGL 任务每拍调用）。 */
+bool app_debug_take_settings_save(void);
+
 #ifdef __cplusplus
 }
 #endif

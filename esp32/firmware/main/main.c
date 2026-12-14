@@ -37,6 +37,7 @@
 #include "led_status.h"
 #include "idle_anim.h"
 #include "power/power_mgr.h"
+#include "power/deep_sleep.h"
 #include "assets/local_play.h"
 #include "pet_menu.h"
 #include "app_debug.h"
@@ -283,6 +284,7 @@ static void settings_fill_state(ui_settings_state_t *st)
     st->batt_mv = valid ? mv : (have_raw ? bat_mv_raw : 0);
     st->batt_percent = valid ? pct : 0;
     st->idle_anim = cfg->idle_anim != 0;
+    st->sleep_after_s = (int)cfg->sleep_after_s;
     const net_config_t *nc = net_config_get();
     snprintf(st->ssid, sizeof(st->ssid), "%s", nc->ssid);
 
@@ -406,6 +408,31 @@ static void on_settings_action(ui_set_action_t action, int delta, void *user)
                             BUBBLE_SRC_LOCAL);
             }
             break;
+        case UI_SET_SLEEP: {
+            /* 轮换档位：关 → 5 → 15 → 30 → 60 min → 关。 */
+            const int n = app_settings_sleep_step_count();
+            int idx = 0;
+            for (int i = 0; i < n; i++) {
+                if ((int)cfg->sleep_after_s == app_settings_sleep_step(i)) {
+                    idx = i;
+                    break;
+                }
+            }
+            const int next = app_settings_sleep_step((idx + 1) % n);
+            if (app_settings_set_sleep_after(next)) {
+                changed = true;
+                char note[64];
+                if (next == 0) {
+                    snprintf(note, sizeof(note), "深度睡眠：关");
+                } else if (next < 3600) {
+                    snprintf(note, sizeof(note), "深度睡眠：息屏 %d 分钟后", next / 60);
+                } else {
+                    snprintf(note, sizeof(note), "深度睡眠：息屏 1 小时后");
+                }
+                bubble_show(note, BUBBLE_SRC_LOCAL);
+            }
+            break;
+        }
         case UI_SET_PROVISION:
             /* 重启进配网模式：不在运行期热切 WiFi（STA 断开风暴 + net_task 重入不值得）。
              * 配网方式：USB 串口（provision.ps1）/ TF 卡 wifi.conf /（可选）SoftAP 网页。 */
@@ -1006,6 +1033,8 @@ static void on_confirm(ui_confirm_action_t action, void *user) {
 
 /** 0 = 没有待处理；1..3 = action+1（LVGL 任务下一拍消费）。 */
 static volatile int s_debug_confirm;
+static volatile int s_debug_deep_sleep; /* 0 = 无请求；否则为验收定时唤醒秒数（可 0） */
+static volatile bool s_debug_save_settings;
 
 bool app_debug_inject_asr(const char *text) { return net_link_debug_asr_text(text); }
 
@@ -1015,6 +1044,31 @@ void app_debug_inject_confirm(int action)
         return;
     }
     s_debug_confirm = action + 1;
+}
+
+void app_debug_request_deep_sleep(int timer_s) { s_debug_deep_sleep = (timer_s > 0) ? timer_s : -1; }
+
+bool app_debug_take_deep_sleep(int *out_timer_s)
+{
+    if (s_debug_deep_sleep == 0) {
+        return false;
+    }
+    if (out_timer_s != NULL) {
+        *out_timer_s = (s_debug_deep_sleep > 0) ? s_debug_deep_sleep : 0;
+    }
+    s_debug_deep_sleep = false;
+    return true;
+}
+
+void app_debug_request_settings_save(void) { s_debug_save_settings = true; }
+
+bool app_debug_take_settings_save(void)
+{
+    if (!s_debug_save_settings) {
+        return false;
+    }
+    s_debug_save_settings = false;
+    return true;
 }
 
 /* 从本地资源包里挑一个"点击回应"动画（名字前缀匹配），随机化避免每次一样。
@@ -1364,7 +1418,10 @@ static void battery_tick(void) {
     s_batt_next_ms = app_now_ms() + BATT_CHECK_MS;
     int mv = 0;
     int percent = 0;
-    if (!bsp_battery_read(&mv, &percent)) {
+    const bool batt_valid = bsp_battery_read(&mv, &percent);
+    /* 舞台左上角电量胶囊：无电池（USB 供电）时隐藏，是正常态。 */
+    ui_stage_set_battery(batt_valid, percent);
+    if (!batt_valid) {
         s_batt_low_streak = 0;
         return; /* 未装电池/读数无效：模块自己会节流打日志 */
     }
@@ -1393,6 +1450,77 @@ static void battery_tick(void) {
         ESP_LOGW(TAG, "[bat] 电量低：%d%%（%d mV）", percent, mv);
     }
 }
+
+/*────────────────────────────────────────────────────────────────────────────
+ * 第 32 批 · 深度睡眠（电池供电下的长待机）
+ *
+ * 为什么需要：息屏只关背光，CPU/WiFi/唤醒词仍在跑（实测几十 mA），电池撑不过一天。
+ * deep sleep 电流 μA 级，代价是"唤醒=整机重启"（约 2 s，WiFi 重连）且唤醒词不可用，
+ * 所以只在**息屏满 N 分钟 + 电池读数有效**时进入；默认 15 分钟，设置页可关。
+ *
+ * 为什么不用 BOOT(GPIO0) 当唤醒键：按住 GPIO0 上电会进下载模式，误触的代价太大；
+ * 触摸 INT(GPIO17) 由 FT6336G 常供，低电平唤醒最自然。唤醒方式：**摸一下屏幕**。
+ *──────────────────────────────────────────────────────────────────────────*/
+static uint32_t s_screen_off_since_ms;
+
+/** 真正进深睡：先落盘/停播放/卸卡，再交给 deep_sleep 模块（不返回）。 */
+static void deep_sleep_now(const char *why)
+{
+    ESP_LOGW(TAG, "[sleep] %s → 进入深度睡眠（摸屏幕唤醒）", why);
+    app_settings_save();
+    audio_out_stream_reset();
+    local_play_stop_wait(400);
+    (void)local_assets_reload(); /* 释放 TF 卡上可能开着的 FILE* */
+    sd_card_unmount();           /* 卸载 FATFS，避免深睡后文件系统脏 */
+    bsp_display_set_brightness(0);
+    led_status_set_level(LED_LEVEL_OFF);
+    dsh_hal_led_set(0, 0, 0);
+    deep_sleep_enter(why);
+}
+
+static void deep_sleep_tick(void)
+{
+    /* 串口改设置只能在这里落盘（串口任务栈在 PSRAM，直接 nvs_commit 会 assert）。 */
+    if (app_debug_take_settings_save()) {
+        app_settings_save();
+    }
+    int test_timer_s = 0;
+    if (app_debug_take_deep_sleep(&test_timer_s)) {
+        deep_sleep_set_test_timer((uint32_t)test_timer_s);
+        deep_sleep_now("串口调试请求");
+    }
+    const app_settings_t *cfg = app_settings_get();
+    if (cfg->sleep_after_s == 0U) {
+        s_screen_off_since_ms = 0;
+        return;
+    }
+    if (!power_mgr_screen_off()) {
+        s_screen_off_since_ms = 0;
+        return;
+    }
+    /* 忙的时候不睡：录音/朗读/设置页/配网都必须让用户看得见、能操作。 */
+    if (s_rec_active || audio_out_stream_busy() || ui_settings_visible() || provisioning_active()) {
+        s_screen_off_since_ms = 0;
+        return;
+    }
+    /* 只有电池读数有效才自动睡：USB 供电/没装电池时没必要用重启换电。 */
+    int mv = 0;
+    int pct = 0;
+    if (!bsp_battery_read(&mv, &pct)) {
+        s_screen_off_since_ms = 0;
+        return;
+    }
+    const uint32_t now = app_now_ms();
+    if (s_screen_off_since_ms == 0U) {
+        s_screen_off_since_ms = (now != 0U) ? now : 1U;
+        ESP_LOGI(TAG, "[sleep] 息屏计时开始（%u s 后深睡）", (unsigned)cfg->sleep_after_s);
+        return;
+    }
+    if ((uint32_t)(now - s_screen_off_since_ms) >= (uint32_t)cfg->sleep_after_s * 1000U) {
+        deep_sleep_now("息屏超时");
+    }
+}
+
 /* 点空白处的"在呢"回应：情绪高兴一小会儿再回待机（别把派活/录音的情绪盖掉）。 */
 static uint32_t s_happy_until_ms;
 static void happy_mood_tick(void) {
@@ -1527,6 +1655,7 @@ static void lvgl_task(void *arg) {
             }
         }
         battery_tick(); /* 60 s 一次电量检查（读不到电池时静默） */
+        deep_sleep_tick(); /* 息屏超时 → 深睡；串口 sleep 也在这里执行 */
         sd_hotplug_tick(); /* TF 卡热插拔轮询（内部 2 s 节流） */
 
         /* 播放读盘熔断（第 27 批）：连续多帧读不到数据 → 立即重探 + 重启待机动画。
@@ -1780,6 +1909,11 @@ void app_main(void) {
         }
         ESP_LOGW(TAG, "本次启动复位原因：%s（esp_reset_reason=%d）", why, (int)rr);
     }
+    /* 深睡唤醒：ESP_RST_DEEPSLEEP 只说明"从深睡回来"，具体是触摸还是其它 EXT1
+     * 源要看 esp_sleep_get_ext1_wakeup_status()。这里只读一次并缓存，后面 UI
+     * 起来后用它决定要不要打招呼。 */
+    const deep_sleep_wake_t wake_why = deep_sleep_wake_cause();
+    ESP_LOGW(TAG, "深睡唤醒原因：%s", deep_sleep_wake_name(wake_why));
 
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -1835,6 +1969,10 @@ void app_main(void) {
     /* 电池电量：读不到（未装电池）不算错误，只影响"低电提醒"。 */
     bsp_battery_init();
     power_mgr_init();
+    if (wake_why == DEEP_SLEEP_WAKE_TOUCH) {
+        bubble_show("醒啦～摸摸我继续", BUBBLE_SRC_LOCAL);
+        ESP_LOGI(TAG, "从深度睡眠被触摸唤醒，已恢复待机");
+    }
 
     /* 气泡分页停留时长：先按默认值（10 s/页、500 ms/字）定下来，bridge 的 welcome.ui
      * 稍后会下发真正的配置（在下面每 15 拍的状态投影里应用）；没下发就一直用默认值。 */

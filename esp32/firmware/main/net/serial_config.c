@@ -21,7 +21,10 @@
 #include "assets/local_assets.h"
 #include "assets/local_play.h"
 #include "audio/audio_out.h"
+#include "bsp/bsp_battery.h"
+#include "bsp/bsp_pins.h"
 #include "cJSON.h"
+#include "driver/gpio.h"
 #include "driver/uart.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_heap_caps.h"
@@ -32,9 +35,12 @@
 #include "freertos/task.h"
 #include "soc/uart_pins.h"
 #include "settings/net_config.h"
+#include "settings/app_settings.h"
 #include "storage/sd_card.h"
 #include "hal/hal.h"
 #include "net/net_link.h"
+#include "power/deep_sleep.h"
+#include "power/power_mgr.h"
 #include "pet_menu.h"
 #include "app_debug.h"
 #include "voice/wake_word.h"
@@ -480,6 +486,94 @@ static bool handle_line(char *line)
             cJSON_Delete(root);
             pet_menu_request(PET_MENU_IMAGE);
             reply("PROV:PICTURE");
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "bat") == 0) {
+            /* 电池诊断（实装电池后标定/排查用）：同时给原始码、ADC mV、换算电压、百分比。
+             * 例：{"cmd":"bat"} → PROV:BAT {"valid":1,"div":2000,...} */
+            int adc_mv = 0;
+            int bat_mv_raw = 0;
+            const bool have_raw = bsp_battery_read_raw(&adc_mv, &bat_mv_raw);
+            int mv = 0;
+            int pct = 0;
+            const bool valid = bsp_battery_read(&mv, &pct);
+            char line[220];
+            snprintf(line, sizeof(line),
+                     "PROV:BAT {\"valid\":%d,\"div\":%d,\"adcMv\":%d,\"batMv\":%d,"
+                     "\"percent\":%d,\"raw\":%d,\"chargingPin\":\"none\"}",
+                     valid ? 1 : 0, bsp_battery_get_divider(), have_raw ? adc_mv : 0,
+                     valid ? mv : (have_raw ? bat_mv_raw : 0), valid ? pct : 0,
+                     bsp_battery_read_counts());
+            cJSON_Delete(root);
+            reply(line);
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "batdiv") == 0) {
+            /* 运行期改分压比并落盘（换板/换电阻时不用重烧）。例：{"cmd":"batdiv","den":2000} */
+            const cJSON *dv = cJSON_GetObjectItemCaseSensitive(root, "den");
+            const int den = cJSON_IsNumber(dv) ? (int)dv->valuedouble : 0;
+            cJSON_Delete(root);
+            if (den < 1000 || den > 20000) {
+                reply("PROV:ERR bad_den");
+            } else {
+                app_settings_set_batt_div(den);
+                bsp_battery_set_divider(den);
+                /* 不在串口任务里写 flash（栈在 PSRAM，关 cache 会 assert）：交给 LVGL 任务落盘。 */
+                app_debug_request_settings_save();
+                char line[64];
+                snprintf(line, sizeof(line), "PROV:BATDIV %d", den);
+                reply(line);
+            }
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "sleepafter") == 0) {
+            /* 设置"息屏后多久自动深睡"（秒，0=关）。例：{"cmd":"sleepafter","s":60} */
+            const cJSON *sv = cJSON_GetObjectItemCaseSensitive(root, "s");
+            const int sec = cJSON_IsNumber(sv) ? (int)sv->valuedouble : -1;
+            cJSON_Delete(root);
+            if (sec < 0 || sec > 7200) {
+                reply("PROV:ERR bad_seconds");
+            } else {
+                app_settings_set_sleep_after(sec);
+                app_debug_request_settings_save();
+                char line[64];
+                snprintf(line, sizeof(line), "PROV:SLEEPAFTER %d", sec);
+                reply(line);
+            }
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "sleep") == 0) {
+            /* 立即深睡（验收用）：真正的清理在 LVGL 任务里做，这里只置标志。
+             * 可选 timer=N（秒）：N 秒后 RTC 定时唤醒，用于无人值守的自动化验收。 */
+            const cJSON *tv2 = cJSON_GetObjectItemCaseSensitive(root, "timer");
+            const int timer_s = cJSON_IsNumber(tv2) ? (int)tv2->valuedouble : 0;
+            cJSON_Delete(root);
+            app_debug_request_deep_sleep(timer_s);
+            reply("PROV:SLEEP");
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "sleepinfo") == 0) {
+            /* 深睡诊断：本次启动的唤醒原因 + RTC 里累计的深睡唤醒次数。
+             * 深睡后 USB CDC 会重新枚举，抓不到开机日志时用这条确认"确实是被触摸/定时器叫醒的"。 */
+            const deep_sleep_wake_t why = deep_sleep_wake_cause();
+            char line[160];
+            snprintf(line, sizeof(line),
+                     "PROV:SLEEPINFO {\"wake\":\"%s\",\"count\":%u,\"boot\":%u,\"reset\":%d,"
+                     "\"sleepAfter\":%d,\"screenOff\":%d}",
+                     deep_sleep_wake_name(why), (unsigned)deep_sleep_wake_count(),
+                     (unsigned)deep_sleep_boot_seq(),
+                     (int)esp_reset_reason(), (int)app_settings_get()->sleep_after_s,
+                     power_mgr_screen_off() ? 1 : 0);
+            cJSON_Delete(root);
+            reply(line);
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "tpint") == 0) {
+            /* 验收深睡唤醒用：触摸 INT(GPIO17) 空闲必须是高电平，否则 EXT1 低唤醒会立刻醒。 */
+            char line[64];
+            snprintf(line, sizeof(line), "PROV:TPINT level=%d", gpio_get_level(BSP_TP_INT));
+            cJSON_Delete(root);
+            reply(line);
             return false;
         }
         if (strcmp(cmd->valuestring, "asr") == 0) {

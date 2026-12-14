@@ -52,6 +52,16 @@
 #define SND_CHIP_X (HAL_DISPLAY_WIDTH - SND_CHIP_W - 8) /* 250 */
 #define SND_CHIP_Y 6
 
+/* 电量胶囊：舞台左上角、状态环上沿之外（mood 标签右侧到声音胶囊之间）。
+ * 只读展示，不可点：电量没有可交互语义，点击热点留给宠物/空白。 */
+#define BAT_CHIP_W 62
+#define BAT_CHIP_H 20
+#define BAT_CHIP_X 178
+#define BAT_CHIP_Y 2
+#define BAT_BODY_W 18
+#define BAT_BODY_H 9
+#define BAT_FILL_MAX 12
+
 /* 底部确认条（M5 确认闸，M7.16 加「对话」变三个按钮）：横跨舞台底部。
  * 尺寸上刻意做大：这是"可能花错钱/做错事"的最后一道闸，宁可挡住一点画面。
  * 320 px 宽放三个 82 px 按钮：3×82 + 2×8 = 262，居中 x=29。
@@ -74,6 +84,9 @@ static ui_mood_t s_mood_current;     /**< 当前情绪：给板载指示灯等�
 static lv_obj_t *s_mood_dot;
 static lv_obj_t *s_mood_label;
 static lv_obj_t *s_snd_chip;  /**< 右上角声音胶囊（点击静音 / 长按调音量） */
+static lv_obj_t *s_bat_chip;  /**< 左上角电量胶囊（无电池时隐藏） */
+static lv_obj_t *s_bat_fill;  /**< 电量胶囊里的电量条 */
+static lv_obj_t *s_bat_label; /**< 电量百分比文字 */
 static lv_obj_t *s_confirm_bar; /**< M5 确认条（派活/对话/算了），默认隐藏 */
 static lv_obj_t *s_snd_label; /**< 胶囊里的文字："♪80" / "静音" */
 static bool s_snd_long_fired; /**< 声音胶囊长按已触发：抑制随后的 CLICKED，避免"调音量又静音" */
@@ -546,6 +559,92 @@ static lv_obj_t *create_snd_chip(lv_obj_t *parent)
     return chip;
 }
 
+/* 电量胶囊：电池图形（描边 + 内部电量条 + 正极帽）+ 百分比。
+ * 颜色：>30% 绿、11~30% 暖橙、≤10% 红；读数无效时整个胶囊隐藏（USB 无电池是正常态）。 */
+static lv_obj_t *create_bat_chip(lv_obj_t *parent)
+{
+    lv_obj_t *chip = lv_obj_create(parent);
+    lv_obj_remove_style_all(chip);
+    lv_obj_set_pos(chip, BAT_CHIP_X, BAT_CHIP_Y);
+    lv_obj_set_size(chip, BAT_CHIP_W, BAT_CHIP_H);
+    lv_obj_set_style_bg_color(chip, lv_color_hex(UI_COLOR_PANEL), 0);
+    lv_obj_set_style_bg_opa(chip, LV_OPA_70, 0);
+    lv_obj_set_style_radius(chip, BAT_CHIP_H / 2, 0);
+    lv_obj_set_style_border_width(chip, 1, 0);
+    lv_obj_set_style_border_color(chip, lv_color_hex(UI_COLOR_LINE), 0);
+    lv_obj_remove_flag(chip, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *body = lv_obj_create(chip);
+    lv_obj_remove_style_all(body);
+    lv_obj_set_pos(body, 6, (BAT_CHIP_H - BAT_BODY_H) / 2);
+    lv_obj_set_size(body, BAT_BODY_W, BAT_BODY_H);
+    lv_obj_set_style_bg_opa(body, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(body, 1, 0);
+    lv_obj_set_style_border_color(body, lv_color_hex(UI_COLOR_INK_DIM), 0);
+    lv_obj_set_style_radius(body, 2, 0);
+    lv_obj_remove_flag(body, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+    s_bat_fill = lv_obj_create(body);
+    lv_obj_remove_style_all(s_bat_fill);
+    lv_obj_set_pos(s_bat_fill, 1, 1);
+    lv_obj_set_size(s_bat_fill, BAT_FILL_MAX, BAT_BODY_H - 2);
+    lv_obj_set_style_bg_color(s_bat_fill, lv_color_hex(0x7FCB9A), 0);
+    lv_obj_set_style_bg_opa(s_bat_fill, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_bat_fill, 1, 0);
+    lv_obj_remove_flag(s_bat_fill, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+    /* 正极帽：贴在电池图形右侧。 */
+    lv_obj_t *cap = lv_obj_create(chip);
+    lv_obj_remove_style_all(cap);
+    lv_obj_set_pos(cap, 6 + BAT_BODY_W, (BAT_CHIP_H - 4) / 2);
+    lv_obj_set_size(cap, 2, 4);
+    lv_obj_set_style_bg_color(cap, lv_color_hex(UI_COLOR_INK_DIM), 0);
+    lv_obj_set_style_bg_opa(cap, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(cap, 1, 0);
+    lv_obj_remove_flag(cap, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+
+    s_bat_label = lv_label_create(chip);
+    lv_obj_remove_style_all(s_bat_label);
+    lv_obj_set_pos(s_bat_label, 6 + BAT_BODY_W + 5, (BAT_CHIP_H - 12) / 2);
+    lv_obj_set_size(s_bat_label, BAT_CHIP_W - (6 + BAT_BODY_W + 5) - 4, 12);
+    lv_obj_set_style_text_font(s_bat_label, ui_fonts.icon, 0);
+    lv_obj_set_style_text_color(s_bat_label, lv_color_hex(UI_COLOR_INK), 0);
+    lv_obj_set_style_text_align(s_bat_label, LV_TEXT_ALIGN_LEFT, 0);
+    lv_label_set_text(s_bat_label, "100");
+
+    lv_obj_add_flag(chip, LV_OBJ_FLAG_HIDDEN); /* 没读到有效电池前不占视觉 */
+    return chip;
+}
+
+void ui_stage_set_battery(bool valid, int percent)
+{
+    if (s_bat_chip == NULL) {
+        return;
+    }
+    if (!valid) {
+        lv_obj_add_flag(s_bat_chip, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    if (percent < 0) {
+        percent = 0;
+    } else if (percent > 100) {
+        percent = 100;
+    }
+    lv_obj_remove_flag(s_bat_chip, LV_OBJ_FLAG_HIDDEN);
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%d%%", percent);
+    lv_label_set_text(s_bat_label, buf);
+    const int w = (BAT_FILL_MAX * percent + 50) / 100;
+    lv_obj_set_width(s_bat_fill, w > 0 ? w : 1);
+    uint32_t color = 0x7FCB9A; /* 电量充足：绿 */
+    if (percent <= 10) {
+        color = UI_COLOR_DANGER;
+    } else if (percent <= 30) {
+        color = UI_COLOR_ACCENT_WARM;
+    }
+    lv_obj_set_style_bg_color(s_bat_fill, lv_color_hex(color), 0);
+}
+
 /*────────────────────────────────────────────────────────────────────────────
  * M5 确认闸：底部三个大按钮（派活 / 对话 / 算了）
  *──────────────────────────────────────────────────────────────────────────*/
@@ -722,6 +821,7 @@ void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *use
     /* 声音胶囊放在命中层之后 → z 序最高，戳它不会被宠物抢走事件。 */
     s_snd_chip = create_snd_chip(s_stage);
     snd_chip_refresh();
+    s_bat_chip = create_bat_chip(s_stage);
     /* 确认条最后建：确认时它必须在最上层（连宠物都不该抢走"派活"的点击）。 */
     create_confirm_bar(s_stage);
 

@@ -7,13 +7,13 @@
  * 典型 ±10% —— 本项目的目标是"能看出快没电了"，不是精确库仑计。
  *
  * 【硬件事实】（详见 docs/hardware.md §2）
- *   - BAT+ 经 R14/R15(200K)、R11(100K) 分压到 GPIO9（ADC1_CH8），**分压比未实测**；
+ *   - BAT+ 经 R14(200K)/R15(200K) 分压到 GPIO9（ADC1_CH8），**实测 2:1**（2026-12-14
+ *     装电池后校准：BAT+≈4.16 V ↔ ADC≈2080 mV；R11 100K 是 CHRG 上拉，不参与分压）；
  *   - 充电是 TP4054 线性充电，CHRG 开漏**没有**接到 GPIO —— 固件不知道"在不在充电"；
  *   - 出厂**不配电池**。未装电池时 BAT+ 浮空（或被充电器顶到 4.2 V），读数无意义。
  *
- * 【标定】分压比必须用万用表实测一次，完整步骤见 bsp_battery.c 文件头；一句话：
- *   用开机日志里的 ADC 原始 mV 去除万用表量到的 BAT+ mV 得到比值，
- *   改 bsp_battery.c 顶部的 BSP_BAT_DIVIDER_DEN 后重烧。
+ * 【标定】本板已按 2:1 标定（BSP_BAT_DIVIDER_DEN=2000），设置页仍可 ±0.10 微调；
+ *   换板/换电阻时再用万用表量 BAT+ 对照 ADC mV 重算比值（步骤见 bsp_battery.c 文件头）。
  *
  * 【无电池/异常】模块内部有阈值与抖动检测：电压过低、一次采样内抖动过大、
  * 换算结果超出单节电池范围，都返回 false。此时调用方按"没有电量可显示"处理即可
@@ -91,6 +91,14 @@ int bsp_battery_get_divider(void);
  * @return true = 至少采过一次（adc_mv 有意义）；false = 还没采样/未初始化。
  */
 bool bsp_battery_read_raw(int *adc_mv, int *bat_mv);
+
+/**
+ * @brief 最近一次采样的 **ADC 原始码平均值**（0..4095）。
+ *
+ * 只给诊断/标定用：原始码与 ADC mV 应线性对应，两者同时看能区分
+ * 「分压比算错了」和「ADC 引脚本身就没电压」。还没采过返回 -1。
+ */
+int bsp_battery_read_counts(void);
 
 #ifdef __cplusplus
 }

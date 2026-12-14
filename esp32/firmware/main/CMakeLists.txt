@@ -28,6 +28,7 @@ set(dsh_srcs
     "voice/wake_word.c"
     "storage/sd_card.c"
     "power/power_mgr.c"
+    "power/deep_sleep.c"
     "settings/app_settings.c"
     "settings/net_config.c"
     "audio/audio_out.c"

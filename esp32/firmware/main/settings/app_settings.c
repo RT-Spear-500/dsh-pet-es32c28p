@@ -22,17 +22,19 @@ static const char *TAG = "cfg";
 #define CFG_KEY_WIPS "wips"
 #define CFG_KEY_BDIV "bdiv"
 #define CFG_KEY_IDLEAN "idlean" /* 待机小动作开关（第 18 批） */
+#define CFG_KEY_SLEEP "slp_s"   /* 息屏后自动深睡的秒数（0 = 关，第 32 批） */
 #define CFG_KEY_VALID "ok"
 
-/** 默认值：与第 14 批的硬编码行为一致（100% / 45 s 暗 / 90 s 灭 / 灯中档 / 省电关 / 5:1）。 */
+/** 默认值：100% / 45 s 暗 / 90 s 灭 / 灯中档 / 省电关 / 分压比 2:1（实测）/ 深睡 15 min。 */
 static const app_settings_t kDefaults = {
     .awake_pct = 100,
     .dim_after_s = 45,
     .off_after_s = 90,
     .led_level = 2,
     .wifi_ps = 0,
-    .batt_div = 5000,
+    .batt_div = 2000,
     .idle_anim = 1,
+    .sleep_after_s = 900,
 };
 
 static const char *const kLedLevelNames[] = {"关", "低", "中", "高"};
@@ -88,6 +90,7 @@ static void normalize(void)
     s_cfg.wifi_ps = (s_cfg.wifi_ps != 0) ? 1 : 0;
     s_cfg.batt_div = clamp_u16(s_cfg.batt_div, 1000, 20000);
     s_cfg.idle_anim = (s_cfg.idle_anim != 0) ? 1 : 0;
+    s_cfg.sleep_after_s = clamp_u16(s_cfg.sleep_after_s, 0, 7200);
 }
 
 const app_settings_t *app_settings_load(void)
@@ -98,6 +101,7 @@ const app_settings_t *app_settings_load(void)
     s_cfg = kDefaults;
     s_loaded = true;
 
+    bool need_save = false;
     nvs_handle_t h;
     if (nvs_open(CFG_NS, NVS_READONLY, &h) != ESP_OK) {
         ESP_LOGI(TAG, "没有已保存的设置，使用默认值（亮度 %u%%，息屏 %u/%u s，分压比 %u/1000）",
@@ -123,13 +127,26 @@ const app_settings_t *app_settings_load(void)
         if (nvs_get_u8(h, CFG_KEY_WIPS, &u8v) == ESP_OK) s_cfg.wifi_ps = u8v;
         if (nvs_get_u16(h, CFG_KEY_BDIV, &u16v) == ESP_OK) s_cfg.batt_div = u16v;
         if (nvs_get_u8(h, CFG_KEY_IDLEAN, &u8v) == ESP_OK) s_cfg.idle_anim = u8v;
+        if (nvs_get_u16(h, CFG_KEY_SLEEP, &u16v) == ESP_OK) s_cfg.sleep_after_s = u16v;
     }
     nvs_close(h);
+    /* 一次性迁移：旧固件按原理图"估"的 5:1 让 4.16 V 读成 10.4 V（越界 → 显示无电池）。
+     * 实装电池后实测是 2:1；把 4.5~6.0 区间的旧分压比改回 2000，省得用户手动改设置
+     * （用户之前可能还在设置页把它微调到 5300，同样落在该区间）。 */
+    if (s_cfg.batt_div >= 4500 && s_cfg.batt_div <= 6000) {
+        ESP_LOGW(TAG, "电池分压比 %u/1000 是旧的 5:1 估算 → 实测为 2:1，自动改为 2000/1000",
+                 (unsigned)s_cfg.batt_div);
+        s_cfg.batt_div = 2000;
+        need_save = true;
+    }
     normalize();
-    ESP_LOGI(TAG, "设置已载入（%s）：亮度 %u%%，息屏 %u/%u s，灯 %s，WiFi 省电 %s，分压比 %u/1000，待机小动作 %s",
+    ESP_LOGI(TAG, "设置已载入（%s）：亮度 %u%%，息屏 %u/%u s，灯 %s，WiFi 省电 %s，分压比 %u/1000，待机小动作 %s，深睡 %u s",
              have_valid ? "已保存" : "默认", (unsigned)s_cfg.awake_pct, (unsigned)s_cfg.dim_after_s,
              (unsigned)s_cfg.off_after_s, kLedLevelNames[s_cfg.led_level], s_cfg.wifi_ps ? "开" : "关",
-             (unsigned)s_cfg.batt_div, s_cfg.idle_anim ? "开" : "关");
+             (unsigned)s_cfg.batt_div, s_cfg.idle_anim ? "开" : "关", (unsigned)s_cfg.sleep_after_s);
+    if (need_save) {
+        app_settings_save();
+    }
     return &s_cfg;
 }
 
@@ -151,6 +168,7 @@ void app_settings_save(void)
     nvs_set_u8(h, CFG_KEY_WIPS, s_cfg.wifi_ps);
     nvs_set_u16(h, CFG_KEY_BDIV, s_cfg.batt_div);
     nvs_set_u8(h, CFG_KEY_IDLEAN, s_cfg.idle_anim);
+    nvs_set_u16(h, CFG_KEY_SLEEP, s_cfg.sleep_after_s);
     const esp_err_t err = nvs_commit(h);
     nvs_close(h);
     if (err != ESP_OK) {
@@ -239,6 +257,32 @@ bool app_settings_set_idle_anim(bool on)
     }
     s_cfg.idle_anim = v;
     return true;
+}
+
+bool app_settings_set_sleep_after(int seconds)
+{
+    const uint16_t v = clamp_u16(seconds, 0, 7200);
+    if (v == s_cfg.sleep_after_s) {
+        return false;
+    }
+    s_cfg.sleep_after_s = v;
+    return true;
+}
+
+/** 深睡档位：关 / 5 / 15 / 30 / 60 min（设置页单按钮轮换）。 */
+int app_settings_sleep_step_count(void) { return 5; }
+
+int app_settings_sleep_step(int index)
+{
+    static const int kSeconds[] = {0, 300, 900, 1800, 3600};
+    const int n = (int)(sizeof(kSeconds) / sizeof(kSeconds[0]));
+    if (index < 0) {
+        index = 0;
+    }
+    if (index >= n) {
+        index = n - 1;
+    }
+    return kSeconds[index];
 }
 
 int app_settings_dim_step_count(void) { return APP_DIM_STEPS; }
