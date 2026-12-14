@@ -3154,3 +3154,44 @@ VAD 能正常断句。
   `提交录音：dur=… utt=N` 与 `asr_text：…` 之间没有跳号；若出现
   `迟到的识别结果` 说明确实挡住了一次串台。
 - 仍待查：确认条偶尔自动确认（第 29 批记录）、WS 重连数百次后连不上（重启设备恢复）。
+
+## 第 31 批 · 碎碎念 / 聊天配图 401 修复（2026-12-14）
+
+用户反馈：**碎碎念的传图报错**。日志里链路其实走完了，卡在最后一步：
+
+```
+[bridge/ws] 碎碎念完成 {replyChars:21, hasImage:true}
+[bridge/ws] 配图失败：取表情包 PNG 返回非 2xx {status:401,
+            url:"http://127.0.0.1:55436/dsh-pet-7340/pic/memes/大烧货.png"}
+```
+
+### 31.1 根因
+
+第 29 批给 bridge 加了 DSH 新版本机鉴权支持，但只改了 `discover.mjs` 和
+`dsh-pet.mjs` 两条路径。`image.mjs` 取表情包 PNG 用的是**裸 `fetch(url)`**，
+没带 `x-dsh-bridge` 头 → `/pic/memes/*.png` 同样被 401 挡掉 → `sendPicture()`
+拿不到 PNG，设备只能收到 `配图不可用：<名字>` 的 toast。
+聊天回复带图、菜单「图片」、碎碎念配图走的是同一个函数，所以三处一起坏。
+
+### 31.2 改动
+
+- `bridge/image.mjs`：`fetch(url)` 带上 `x-dsh-bridge: process.env.DSH_BRIDGE_AUTH`
+  （与 discover/请求同一把共享密钥）。没有环境变量时保持原行为（本机未启鉴权的部署不受影响）。
+- 固件无改动，无需重新烧录；bridge 重启即生效。
+
+### 31.3 验证（**没有放声音**，也没触发 TTS）
+
+| 验证 | 方法 | 结果 |
+|---|---|---|
+| 表情包直取 | 单独调 `getMemeJpeg()`（带 `DSH_BRIDGE_AUTH`） | 「大烧货」127,882 B PNG → **14,027 B JPEG**；「誓死践行开源精神」161,668 B → **17,658 B**，均 200 成功 |
+| 碎碎念整链 | 直接调 `dsh.whisper()` → 再用返回的 `image` 走 `getMemeJpeg()` | 文本「压力好大。」+ 配图「压力一只大肥鱼」197,054 B PNG → **20,070 B JPEG**（349 ms） |
+| 设备端到端 | 串口 `{"cmd":"picture"}`（菜单「图片」，同一条 `sendPicture` 路径） | bridge `下发配图 {jpegBytes:14,633}`；设备日志「静帧图片：收到 16,061 B JPEG，展示 7000 ms（kind=0x04）」 |
+| bridge 回归 | `npm test` | 6/6 通过 |
+
+### 31.4 注意
+
+- 配图缓存（`bridge/.cache/images/`）按名字存**已经转好的 JPEG**；这次修复前失败的图
+  没有落缓存，修复后会重新取。旧缓存仍可直接命中，不冲突。
+- 如果 bridge 启动时既没有环境变量 `DSH_BRIDGE_AUTH`、也没有 `bridge-auth.secret`，
+  那么不只是配图，`/state`、`/voice/hear` 都会 401；`start-bridge.ps1` 已经会读
+  `bridge-auth.secret` 并打印提示（见 §29.4）。

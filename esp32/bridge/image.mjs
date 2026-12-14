@@ -158,7 +158,13 @@ export async function getMemeJpeg(name, { baseUrl, ffmpeg, log } = {}) {
   const tmpJpg = path.join(tmpDir, `${stamp}.jpg`);
   await fs.mkdir(tmpDir, { recursive: true });
   try {
-    const res = await fetch(url, { redirect: 'error' });
+    /* DSH 新版给本机 webserver 也加了鉴权（`/pic/memes/*` 同样 401）：
+     * bridge 拿不到浏览器的登录 cookie，这里必须和 discover/请求一样带共享密钥，
+     * 否则碎碎念/聊天的配图必然 `配图失败：取表情包 PNG 返回非 2xx`。 */
+    const headers = process.env.DSH_BRIDGE_AUTH
+      ? { 'x-dsh-bridge': process.env.DSH_BRIDGE_AUTH }
+      : {};
+    const res = await fetch(url, { headers, redirect: 'error' });
     if (!res.ok) {
       log?.warn?.('配图失败：取表情包 PNG 返回非 2xx', { name, status: res.status, url });
       return null;
