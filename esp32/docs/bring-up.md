@@ -3481,11 +3481,13 @@ PC 模拟器新增 `--fps`，并可用 `--bubble ""` 看无气泡时的状态栏
 
 **设备端唤醒自动录音**
 
-- 新增 PSRAM 预录缓冲（20×320 采样 = 400 ms）：自动模式在确认人声之前**不往 bridge 推任何音频**，
-  只滚动保留最近 400 ms；`heard` 第一次为真时把预录按顺序补发，之后边录边推。这样：
+- 新增 PSRAM 预录缓冲（10×320 采样 = 200 ms）：自动模式在确认人声之前**不往 bridge 推任何音频**，
+  只滚动保留最近 200 ms；`heard` 第一次为真时把预录按顺序补发，之后边录边推。这样：
   - 被放弃的录音（没人声/太短）不会在 bridge 留下任何 PCM；
   - 第一句话的开头不会因为"要等 200 ms 连续阈值"被截掉；
   - 提示音/环境噪声不再占用上行链路。
+  - 预录长度受 `net_link` 8 KB 上行环（256 ms）限制：补发 200 ms（6.4 KB）可一次放进环，
+    不会像最初的 400 ms 方案那样因为一次补发 12.8 KB 而溢出、反而丢掉语音开头。
 - `heard` 之后正常提交 `asr_commit`；放弃路径（自动录音太短 / `!heard` / 音频启动失败）统一调
   `net_link_audio_abort()`。
 - VAD 阈值 `VOICE_AUTO_SPEECH_PEAK` 30 → **20**（实测正常说话 30~150、底噪 4~8，给小声留余量）；
@@ -3511,8 +3513,11 @@ PC 模拟器新增 `--fps`，并可用 `--bubble ""` 看无气泡时的状态栏
 | bridge 会话隔离 | 新增 `bridge/test/voice-session.mjs`（假 DSH HTTP + 假设备 WS）：① 旧句只发 8000 B PCM 不 commit → 新 `asr_begin` 后提交 3200 B，新 WAV 恰为 44+3200 B；② 旧句结果延迟 300 ms，新句先提交，旧 `asr_text` 不下发；③ `asr_cancel` 后新句 WAV 只含新采样 | 3/3 PASS（旧代码在①会得到 44+11200 B） |
 | bridge 回归 | `npm test`（含新增 voice-session） | 全部通过（security 13/13、fake-device 6/6、voice-session 3/3，其余脚本均 PASS） |
 | 模拟器滑块命中 | `--settings --tap x,y`：y=33 不响应；y=34/49/64 与整条轨道（x=64..230）都按 x 定值；`--drag 70,49,225,49` 正常到 100 | PASS |
-| 固件构建 | `idf.py -DDSH_WEB_PROVISION=OFF build` | 0 error / 0 warning，`0x29f4b0` |
-| 上板 | 设备在收尾时未接 USB（COM3 不在） | **待插回后烧录复测** |
+| 固件构建 | `idf.py -DDSH_WEB_PROVISION=OFF build` | 0 error / 0 warning，`0x29f480`（预录改 200 ms 后；初版 400 ms 为 `0x29f4b0`） |
+| 上板 | COM3 烧录，应用版本 `648794616`（`app_init` 日志），设备 WiFi 重连 bridge，`wake` 就绪 | PASS |
+| 放弃路径 | 串口 `{"cmd":"wake","sim":1}` 后不说话：`开始录音会话：utt=1` → `上行 asr_begin：utt=1` → 6 s 后 `取消录音会话：utt=1`／`上行 asr_cancel：utt=1`；bridge 只记 `开始录音会话`→`取消录音会话`，无 PCM、无 asr_commit | PASS |
+| 真实说话 | 用户实际说一句唤醒语音：bridge 收到 `asr_begin utt=4` → `asr_commit`（60800 B，1900 ms）→ `识别完成 {utt:4, chars:8}`；设备侧无跨会话残留 | PASS |
+| VAD/提交链路 | 录音中注入 880 Hz/800 ms 测试音（`{"cmd":"tone",...}`）：`静音 800 ms，自动收尾` → `提交录音：utt=6` → `asr_commit` → bridge 回 `asr_failed/没听清`（纯音非语音），确认 heard→commit→错误回传链路通；注意测试音不要与真实唤醒重叠（会占用该次录音） | PASS |
 
 ### 35.4 使用提醒
 

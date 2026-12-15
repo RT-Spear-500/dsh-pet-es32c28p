@@ -105,9 +105,11 @@ static bool boot_key_held(void) {
 #define VOICE_AUTO_NO_SPEECH_MS 6000 /**< 唤醒后最多等这么久开口（用户可停顿 2~3 s） */
 #define VOICE_AUTO_SPEECH_PEAK 20 /**< 峰值阈值（实测正常说话 30~150，环境底噪 4~8；留足小声余量） */
 #define VOICE_AUTO_MIN_MS 600      /**< 短于这个就当成噪声，不送 ASR */
-/** 唤醒自动录音的预录：听到人声前先留最近 400 ms，确认人声后连同预录一起上送。
- *  这样既不会把提示音/环境噪声推给 bridge，也不会丢掉第一个字。 */
-#define VOICE_PREROLL_CHUNKS 20
+/** 唤醒自动录音的预录：听到人声前先留最近 200 ms，确认人声后连同预录一起上送。
+ *  这样既不会把提示音/环境噪声推给 bridge，也不会丢掉第一个字。
+ *  不能超过 200 ms（10 块 = 6.4 KB）：net_link 的上行环只有 8 KB（256 ms），
+ *  一次补发 400 ms 会溢出并丢掉刚听到的语音开头/本帧。 */
+#define VOICE_PREROLL_CHUNKS 10
 
 static volatile bool s_rec_active; /**< 录音进行中（LVGL 任务读，用来画进度） */
 static volatile bool s_rec_auto;
@@ -851,7 +853,7 @@ static void voice_upload_pcm(const int16_t *pcm, size_t count)
 static void voice_task(void *arg) {
     (void)arg;
     static int16_t chunk[VOICE_CHUNK_SAMPLES];
-    /* 预录缓冲放 PSRAM（20×320 采样 = 12.8 KB）：内部 RAM 太紧，不能占 .bss。 */
+    /* 预录缓冲放 PSRAM（10×320 采样 = 6.4 KB）：内部 RAM 太紧，不能占 .bss。 */
     int16_t *pre_roll = heap_caps_malloc(VOICE_PREROLL_CHUNKS * VOICE_CHUNK_SAMPLES * sizeof(int16_t),
                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (pre_roll == NULL) {
