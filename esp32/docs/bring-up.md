@@ -3488,6 +3488,7 @@ PC 模拟器新增 `--fps`，并可用 `--bubble ""` 看无气泡时的状态栏
   - 提示音/环境噪声不再占用上行链路。
   - 预录长度受 `net_link` 8 KB 上行环（256 ms）限制：补发 200 ms（6.4 KB）可一次放进环，
     不会像最初的 400 ms 方案那样因为一次补发 12.8 KB 而溢出、反而丢掉语音开头。
+    （第 36 批已把上行环改到 PSRAM 128 KB，不再有这个 8 KB 限制。）
 - `heard` 之后正常提交 `asr_commit`；放弃路径（自动录音太短 / `!heard` / 音频启动失败）统一调
   `net_link_audio_abort()`。
 - VAD 阈值 `VOICE_AUTO_SPEECH_PEAK` 30 → **20**（实测正常说话 30~150、底噪 4~8，给小声留余量）；
@@ -3526,3 +3527,69 @@ PC 模拟器新增 `--fps`，并可用 `--bubble ""` 看无气泡时的状态栏
 - 烧录固件后正常复测三次"你好鲸鲸 + 一句话"：串口应依次看到
   `开始录音会话：utt=N` → `提交录音：… utt=N`（或 `取消录音会话：utt=N`），中间不再有跨会话的
   `上行 asr_commit`；bridge 日志应有 `开始录音会话` / `开始识别` 配对。
+
+## 第 36 批 · 唤醒后录音上行丢采样（2026-12-15）
+
+### 36.1 现象与实测
+
+用户反馈"唤醒之后像静默等 3 秒多才开始录音"。
+
+- 抓真实唤醒串口（19:05:26 / 19:05:45 两次）：`wake: 唤醒命中` → `app: [wake] 唤醒命中` 30 ms
+  → `net: 开始录音会话` 44 ms → `app: [voice] 开始录音` 54 ms → `上行 asr_begin` 133 ms；
+  提示音 `release` 在同一拍入队，`音效收尾` 约 174 ms 后。**固件本身没有等 3 秒才开录。**
+- 异常在 net 上行（同一批真实唤醒的 bridge 数据）：
+  - 3.08 s 录音：19:05:28.514 串口出现 `[voice] 上行环满，采样被丢弃（网络跟不上）`；
+    bridge 只收到 **1152 ms**（36864 B），ASR 返回 2 字（"谁？"）。
+  - 4.20 s 录音：bridge 只收到 **1148 ms**（36736 B），ASR 返回 5 字（"造的大吗？"）；
+    串口另有 `注意：本次录音有采样被丢弃（上行跟不上，识别质量会下降）`。
+  - 环满时 `net_link_audio_push` 丢**最旧**采样 → 丢的正是句首；bridge 的 WAV 只剩尾音，
+    听感/结果就像"后半段才开始录"，识别内容也不对。
+  - 同时 `asr_begin` 从设备写完日志到 bridge 收到有 0.26~0.54 s 的延迟（WiFi 省电下的抖动）。
+- 根因两条叠加：
+  1. 上行环只有 8 KB（256 ms）：一次 200 ms 预录补发 6.4 KB，叠加 net 任务在环空时用
+     `WS_READ_TIMEOUT_MS=250 ms` 读等待（没有通知唤醒，只能等超时）就会溢出；
+  2. 用户设置里 WiFi 省电为开（启动日志 `WiFi 省电请求：开`、`省电=最小调制`）：
+     `MIN_MODEM` 让 TCP RTT 到 180~250 ms，32 KB/s 的 PCM 上行跟不上；`net_link` 早先的注释
+     也记录过省电模式会让 ack 往返到 ~180 ms。两者叠加时 4 s 录音只剩 1.1 s 到 bridge。
+
+### 36.2 改动（commit `6ef2cbc95`，固件 `0x29f7c0`）
+
+**`net_link.c`**
+
+- `AUDIO_TX_RING_BYTES` 8 KB → **128 KB（4.096 s）**，改放 PSRAM：
+  `net_link_start()` 里 `heap_caps_malloc(AUDIO_TX_RING_BYTES, MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)`
+  分配一次；`s_tx_ring` 改为指针，所有取模改用 `AUDIO_TX_RING_SAMPLES`；
+  `s_tx_drop_samples` 统计本句丢弃采样数（原 `s_tx_dropped` 布尔）。
+- 新增 `s_tx_active`：`net_link_audio_begin()` 置真，commit 真正发出 / `net_link_audio_abort()` /
+  WS 断开清假。`ws_session_once()` 的读超时条件加入 `tx_active`，录音会话从 begin 到 commit
+  结束始终用 20 ms（不会因为环暂时排空就回到 250 ms）；`AUDIO_TX_CHUNKS_PER_FLUSH` 4 → 8。
+- net 循环最前面按 `tx_busy = s_tx_active || s_tx_commit_pending || s_tx_count > 0`
+  临时 `esp_wifi_set_ps(WIFI_PS_NONE)`，发完/取消后恢复 `s_want_wifi_ps` 对应的模式，并打日志：
+  `WiFi 省电 → 关（…录音上行期间临时关闭）` / `WiFi 省电 → 最小调制（…恢复用户设置）`。
+  不改用户的 WiFi 省电设置，只在一次录音上行期间覆盖。
+- `flush_pending_commit()` 检查并打印实际丢弃采样数；WS 断开时清理未发完的录音会话状态
+  （避免重连后把旧句数据发给 bridge）。
+
+**`main.c`**
+
+- 新增日志 `[voice] 听到人声：第 %u ms，开始上行（预录 %u 块）`，便于区分"用户晚开口"和
+  "VAD/上行丢数据"。
+- 更新预录注释：200 ms 预录正好覆盖 VAD 200 ms 判定窗，128 KB 环下不再有 8 KB 限制。
+
+### 36.3 验证
+
+| 项目 | 方法 | 结果 |
+|---|---|---|
+| 固件构建 | `idf.py -DDSH_WEB_PROVISION=OFF build` | 0 error / 0 warning，`0x29f7c0` |
+| 上板 | COM3 烧录，设备重连 bridge（`WiFi 省电请求：开` 的用户设置保持） | PASS |
+| heard 上行链路（修复后） | `wake sim=1` 后 1.5 s 注入 880 Hz / 1000 ms / amp 1500 测试音 | 串口：`开始录音会话`/`开始录音`（wake 后 ~30 ms）→ `WiFi 省电 → 关（录音上行期间临时关闭）` → `听到人声：第 1700 ms，开始上行（预录 10 块）` → `录音结束：3220 ms，峰值 43` → `提交录音 utt=1`；**无 `上行环满`、无 `采样被丢弃`** → `WiFi 省电 → 最小调制（恢复用户设置）`。bridge：`开始识别 {bytes:54400, durationMs:1700, durMsFromDevice:3220}`；1700 ms = 预录 200 ms + 听到后到收尾 1500 ms，与 3220 ms 录音中前 ~1.5 s 静默等待 + 200 ms 预录吻合。纯音 ASR 返回空 → 设备 `识别失败：没听清`（预期） |
+| 诊断日志 | 同一次测试 | `[voice] 听到人声：…`、`WiFi 省电 → …`、`开始录音` 时间戳均可读；后续可据 `durMsFromDevice` 与 bridge `durationMs` 差值判断是否仍有丢采样 |
+| 真实语音复测 | 修前已抓 19:05 两次真实唤醒（仅 1.1 s 到 bridge）；修后自动化链路已验证字节/时长不再丢 | **待用户上板说一句确认** |
+
+### 36.4 使用提醒
+
+- 本次只改固件，bridge 不需要重启；设备上 **设置页的 WiFi 省电可以继续开着**，录音上行期间会临时关闭、
+  发完自动恢复（串口有 `WiFi 省电 → …` 日志）。
+- 复测时看串口：`听到人声：第 N ms` 的 N = 用户开口前等待 + ~200 ms 判定；如果 bridge
+  `durationMs` 与 `durMsFromDevice` 的差距约等于 `(N - 200) ms`，说明所有语音都完整上传了，
+  没有再丢采样。
