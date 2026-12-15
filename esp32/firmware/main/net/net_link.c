@@ -354,16 +354,23 @@ bool net_link_debug_asr_text(const char *text) {
     return true;
 }
 
-/* 上行录音环：16 kHz / mono / int16 = 32 KB/s。8 KB ≈ 256 ms 缓冲，
- * 足够吸收一次 WiFi 抖动，又不至于让"松开后还要等一秒才发完"。 */
-#define AUDIO_TX_RING_BYTES (8 * 1024)
-static int16_t s_tx_ring[AUDIO_TX_RING_BYTES / sizeof(int16_t)];
+/* 上行录音环：16 kHz / mono / int16 = 32 KB/s。
+ *
+ * 原来 8 KB（256 ms）放内部 RAM：一次 200 ms 预录补发加上 net 任务最长 250 ms 的
+ * 读等待就超过容量；环满时丢最旧采样 = 把一句话的开头丢掉（实测真实唤醒 3~4 s
+ * 的录音只有 ~1.1 s 到 bridge，ASR 只拿到句尾，或者看起来像"等几秒才开始录音"）。
+ * 现在改放 PSRAM 的 128 KB（4.096 s），能吸收 WiFi/TCP 的秒级抖动；net_link_start()
+ * 分配一次。读写仍走 s_tx_lock（和 wake_word 的 PSRAM 共享环用法一致）。 */
+#define AUDIO_TX_RING_BYTES (128 * 1024)
+#define AUDIO_TX_RING_SAMPLES (AUDIO_TX_RING_BYTES / sizeof(int16_t))
+static int16_t *s_tx_ring; /**< PSRAM，net_link_start() 分配 */
 static portMUX_TYPE s_tx_lock = portMUX_INITIALIZER_UNLOCKED;
 static size_t s_tx_head;   /**< 读位置（采样） */
 static size_t s_tx_count;  /**< 已有采样数 */
 static bool s_tx_commit_pending;
 static uint32_t s_tx_dur_ms;
-static volatile bool s_tx_dropped; /**< 曾经丢过采样（诊断用） */
+static bool s_tx_active;          /**< 本句还在录/还没发出 commit：net 任务用短读超时及时排水 */
+static uint32_t s_tx_drop_samples; /**< 本句环满丢弃的采样数（诊断用） */
 /** 录音序号：每次开始录音 +1；asr_text/asr_failed 带着它回来，丢掉迟到的旧结果。 */
 static uint32_t s_tx_utt_next;
 /** 当前期待结果的序号（0 = 不期待任何结果；新一句开始或已收到结果后清 0）。 */
@@ -379,18 +386,21 @@ bool net_link_audio_push(const int16_t *samples, size_t count) {
     if (samples == NULL || count == 0) {
         return false;
     }
-    const size_t cap = AUDIO_TX_RING_BYTES / sizeof(int16_t);
     bool ok = true;
     taskENTER_CRITICAL(&s_tx_lock);
+    if (s_tx_ring == NULL) {
+        taskEXIT_CRITICAL(&s_tx_lock);
+        return false;
+    }
     for (size_t i = 0; i < count; i++) {
-        if (s_tx_count == cap) {
+        if (s_tx_count == AUDIO_TX_RING_SAMPLES) {
             /* 环满：丢最旧的采样（保证"最新的声音"能进去，ASR 更关心近处）。 */
-            s_tx_head = (s_tx_head + 1) % cap;
+            s_tx_head = (s_tx_head + 1) % AUDIO_TX_RING_SAMPLES;
             s_tx_count--;
-            s_tx_dropped = true;
+            s_tx_drop_samples++;
             ok = false;
         }
-        s_tx_ring[(s_tx_head + s_tx_count) % cap] = samples[i];
+        s_tx_ring[(s_tx_head + s_tx_count) % AUDIO_TX_RING_SAMPLES] = samples[i];
         s_tx_count++;
     }
     taskEXIT_CRITICAL(&s_tx_lock);
@@ -434,7 +444,8 @@ void net_link_audio_begin(void) {
     s_tx_dur_ms = 0;
     s_tx_head = 0;
     s_tx_count = 0;
-    s_tx_dropped = false;
+    s_tx_drop_samples = 0;
+    s_tx_active = true;
     utt = ++s_tx_utt_next;
     s_tx_session_utt = utt;
     s_tx_utt = utt; /* 从这一拍起只接受新句子的结果，旧 utt 全部丢弃 */
@@ -457,7 +468,8 @@ void net_link_audio_abort(void) {
     s_tx_dur_ms = 0;
     s_tx_head = 0;
     s_tx_count = 0;
-    s_tx_dropped = false;
+    s_tx_drop_samples = 0;
+    s_tx_active = false;
     s_tx_session_utt = 0;
     s_tx_utt = 0;
     if (utt != 0) {
@@ -1125,7 +1137,7 @@ static void reset_pcm_playback(void)
 #define AUDIO_TX_CHUNK_SAMPLES 512
 
 /** 每次 flush 最多发几片：实现要跟上 32 KB/s，同时别把一次循环卡太久（心跳会等）。 */
-#define AUDIO_TX_CHUNKS_PER_FLUSH 4
+#define AUDIO_TX_CHUNKS_PER_FLUSH 8
 
 /** 把环里的录音发出去（含 kind=0x03 首字节），返回本次发了几片。 */
 static int flush_pending_audio(void) {
@@ -1137,15 +1149,18 @@ static int flush_pending_audio(void) {
     while (sent_chunks < AUDIO_TX_CHUNKS_PER_FLUSH) {
         size_t take;
         taskENTER_CRITICAL(&s_tx_lock);
+        if (s_tx_ring == NULL) {
+            taskEXIT_CRITICAL(&s_tx_lock);
+            break;
+        }
         take = s_tx_count < AUDIO_TX_CHUNK_SAMPLES ? s_tx_count : AUDIO_TX_CHUNK_SAMPLES;
         if (take > 0) {
-            const size_t cap = AUDIO_TX_RING_BYTES / sizeof(int16_t);
             for (size_t i = 0; i < take; i++) {
-                const int16_t s = s_tx_ring[(s_tx_head + i) % cap];
+                const int16_t s = s_tx_ring[(s_tx_head + i) % AUDIO_TX_RING_SAMPLES];
                 frame[1 + i * 2] = (uint8_t)(s & 0xFF);
                 frame[2 + i * 2] = (uint8_t)((s >> 8) & 0xFF);
             }
-            s_tx_head = (s_tx_head + take) % cap;
+            s_tx_head = (s_tx_head + take) % AUDIO_TX_RING_SAMPLES;
             s_tx_count -= take;
         }
         taskEXIT_CRITICAL(&s_tx_lock);
@@ -1156,13 +1171,12 @@ static int flush_pending_audio(void) {
         if (!ws_send_binary(frame, (int)(1 + take * 2))) {
             /* 发失败：把这段塞回环头（不丢数据），下轮再试。 */
             taskENTER_CRITICAL(&s_tx_lock);
-            const size_t cap = AUDIO_TX_RING_BYTES / sizeof(int16_t);
-            const size_t free_cnt = cap - s_tx_count;
+            const size_t free_cnt = AUDIO_TX_RING_SAMPLES - s_tx_count;
             const size_t back = take < free_cnt ? take : free_cnt;
             if (back > 0) {
-                s_tx_head = (s_tx_head + cap - back) % cap;
+                s_tx_head = (s_tx_head + AUDIO_TX_RING_SAMPLES - back) % AUDIO_TX_RING_SAMPLES;
                 for (size_t i = 0; i < back; i++) {
-                    const size_t idx = (s_tx_head + i) % cap;
+                    const size_t idx = (s_tx_head + i) % AUDIO_TX_RING_SAMPLES;
                     s_tx_ring[idx] = (int16_t)((uint16_t)frame[1 + i * 2] | ((uint16_t)frame[2 + i * 2] << 8));
                 }
                 s_tx_count += back;
@@ -1225,17 +1239,18 @@ static void flush_pending_commit(void) {
     bool pending;
     uint32_t dur_ms;
     uint32_t utt;
-    bool dropped;
+    uint32_t dropped_samples;
     taskENTER_CRITICAL(&s_tx_lock);
     pending = s_tx_commit_pending && s_tx_count == 0;
     dur_ms = s_tx_dur_ms;
     utt = s_tx_session_utt;
     if (pending) {
         s_tx_commit_pending = false;
-        dropped = s_tx_dropped;
-        s_tx_dropped = false;
+        dropped_samples = s_tx_drop_samples;
+        s_tx_drop_samples = 0;
+        s_tx_active = false;
     } else {
-        dropped = false;
+        dropped_samples = 0;
     }
     taskEXIT_CRITICAL(&s_tx_lock);
     if (!pending) {
@@ -1253,8 +1268,9 @@ static void flush_pending_commit(void) {
     ESP_LOGI(TAG, "上行 asr_commit：dur=%" PRIu32 " ms，utt=%" PRIu32, dur_ms, utt);
     ws_send_json(root);
     cJSON_Delete(root);
-    if (dropped) {
-        ESP_LOGW(TAG, "注意：本次录音有采样被丢弃（上行跟不上，识别质量会下降）");
+    if (dropped_samples > 0) {
+        ESP_LOGW(TAG, "注意：本次录音有 %u 采样被丢弃（上行跟不上，识别质量会下降）",
+                 (unsigned)dropped_samples);
     }
 }
 
@@ -1656,6 +1672,28 @@ static void ws_session_once(void) {
     for (;;) {
         const int64_t now_us = esp_timer_get_time();
 
+        /* 录音上行期间临时关闭 WiFi 省电：MIN_MODEM 下 TCP RTT 实测可到 180~250 ms，
+         * 32 KB/s 的 PCM 上行会把发送缓冲塞满（环满丢最旧 = 丢掉一句话的开头）。
+         * 会话还在录/还没发完 commit 时用 WIFI_PS_NONE；发完/取消后恢复用户设置。
+         * 放在最前面，保证本轮的 flush 已经用上低延迟模式。 */
+        {
+            bool tx_busy;
+            taskENTER_CRITICAL(&s_tx_lock);
+            tx_busy = s_tx_active || s_tx_commit_pending || s_tx_count > 0;
+            taskEXIT_CRITICAL(&s_tx_lock);
+            const wifi_ps_type_t want_ps =
+                tx_busy ? WIFI_PS_NONE : (s_want_wifi_ps ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+            if ((int8_t)want_ps != s_status.ps_mode) {
+                const esp_err_t ps_err = esp_wifi_set_ps(want_ps);
+                wifi_ps_type_t got_ps = WIFI_PS_NONE;
+                esp_wifi_get_ps(&got_ps);
+                s_status.ps_mode = (int8_t)got_ps;
+                ESP_LOGI(TAG, "WiFi 省电 → %s（set_ps=%s，回读 ps=%d）%s",
+                         want_ps == WIFI_PS_NONE ? "关" : "最小调制", esp_err_to_name(ps_err),
+                         (int)got_ps, tx_busy ? "（录音上行期间临时关闭）" : "（恢复用户设置）");
+            }
+        }
+
         /* 心跳 */
         if (now_us - last_ping_us > WS_PING_INTERVAL_MS * 1000) {
             send_ping();
@@ -1680,18 +1718,21 @@ static void ws_session_once(void) {
             break;
         }
 
-        /* 有录音要上行时用短超时：上行是 32 KB/s 的连续流，250 ms 一轮根本发不完
-         * （实测 2.8 s 的话就塞满 8 KB 环并丢采样）。短超时只在录音/待提交时生效，
-         * 空闲时仍是 250 ms，不额外费 CPU。TTS 播放同理：有未 ack 的分片就短超时，
-         * 让"播完立刻 ack"的延迟压到 20 ms 级（窗口只有 3 片，晚 250 ms 会断音）。 */
+        /* 录音会话期间用短超时：上行是 32 KB/s 的连续流，空闲的 250 ms 读等待会让
+         * 预录补发 + 后续采样很快填满缓冲（旧 8 KB 环实测 3~4 s 的话只剩 1.1 s 到
+         * bridge；现在环已放大到 PSRAM 128 KB，但短超时仍让排水更及时）。短超时从
+         * begin 持续到 commit 发完，空闲时仍是 250 ms，不额外费 CPU。TTS 播放同理：
+         * 有未 ack 的分片就短超时，让"播完立刻 ack"的延迟压到 20 ms 级。 */
         size_t tx_pending;
         bool tx_commit;
+        bool tx_active;
         taskENTER_CRITICAL(&s_tx_lock);
         tx_pending = s_tx_count;
         tx_commit = s_tx_commit_pending;
+        tx_active = s_tx_active;
         taskEXIT_CRITICAL(&s_tx_lock);
         const int read_timeout_ms =
-            (tx_pending > 0 || tx_commit || s_pcm_inflight > 0) ? 20 : WS_READ_TIMEOUT_MS;
+            (tx_active || tx_pending > 0 || tx_commit || s_pcm_inflight > 0) ? 20 : WS_READ_TIMEOUT_MS;
         const int n = esp_transport_read(s_ws, buf, sizeof(buf), read_timeout_ms);
         if (n < 0) {
             ESP_LOGW(TAG, "读取失败：%s", esp_err_to_name(esp_transport_get_errno(s_ws)));
@@ -1756,6 +1797,28 @@ static void ws_session_once(void) {
     s_status.ws_connected = false;
     s_status.state = NET_LINK_WS;
     s_status.reconnects++;
+    /* 断线：本句的录音上行数据/会话状态作废，重连后不能把旧句发给 bridge。 */
+    {
+        size_t dropped;
+        bool had_session;
+        taskENTER_CRITICAL(&s_tx_lock);
+        dropped = s_tx_count;
+        had_session = s_tx_active || s_tx_commit_pending || s_tx_begin_pending || s_tx_cancel_pending;
+        s_tx_active = false;
+        s_tx_commit_pending = false;
+        s_tx_dur_ms = 0;
+        s_tx_head = 0;
+        s_tx_count = 0;
+        s_tx_drop_samples = 0;
+        s_tx_begin_pending = false;
+        s_tx_cancel_pending = false;
+        s_tx_session_utt = 0;
+        s_tx_utt = 0;
+        taskEXIT_CRITICAL(&s_tx_lock);
+        if (had_session) {
+            ESP_LOGW(TAG, "ws 断开：丢弃未发完的录音会话（%u 采样未发）", (unsigned)dropped);
+        }
+    }
     /* 断线：环里没播完的 TTS 音频作废。下次 welcome 会再清一次，双保险 ——
      * 用户听到的最多是断开前那 100 ms，而不是重连后补放一截旧话。 */
     reset_pcm_playback();
@@ -1939,6 +2002,15 @@ esp_err_t net_link_start(void) {
     memset(&s_status, 0, sizeof(s_status));
     s_status.state = NET_LINK_WIFI;
     snprintf(s_status.bridge, sizeof(s_status.bridge), "%s:%u", nc->host, (unsigned)nc->port);
+
+    /* 录音上行环放 PSRAM（128 KB ≈ 4 s）：够吸收 WiFi/TCP 的秒级抖动，避免句首被丢。 */
+    if (s_tx_ring == NULL) {
+        s_tx_ring = heap_caps_malloc(AUDIO_TX_RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_tx_ring == NULL) {
+            ESP_LOGE(TAG, "录音上行环分配失败（%d KB PSRAM）", AUDIO_TX_RING_BYTES / 1024);
+            return ESP_ERR_NO_MEM;
+        }
+    }
 
     /* 帧负载缓冲：断了可以重连，但缓冲只分配一次 */
     if (s_bin_buf == NULL) {

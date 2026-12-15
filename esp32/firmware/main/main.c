@@ -106,9 +106,9 @@ static bool boot_key_held(void) {
 #define VOICE_AUTO_SPEECH_PEAK 20 /**< 峰值阈值（实测正常说话 30~150，环境底噪 4~8；留足小声余量） */
 #define VOICE_AUTO_MIN_MS 600      /**< 短于这个就当成噪声，不送 ASR */
 /** 唤醒自动录音的预录：听到人声前先留最近 200 ms，确认人声后连同预录一起上送。
- *  这样既不会把提示音/环境噪声推给 bridge，也不会丢掉第一个字。
- *  不能超过 200 ms（10 块 = 6.4 KB）：net_link 的上行环只有 8 KB（256 ms），
- *  一次补发 400 ms 会溢出并丢掉刚听到的语音开头/本帧。 */
+ *  这样既不会把提示音/环境噪声推给 bridge，也不会丢掉第一个字；200 ms 正好覆盖
+ *  VAD 的 200 ms 判定窗（语音起始的每一帧都在预录里）。上行环已改放 PSRAM 128 KB，
+ *  一次补发 6.4 KB 留有很大余量。 */
 #define VOICE_PREROLL_CHUNKS 10
 
 static volatile bool s_rec_active; /**< 录音进行中（LVGL 任务读，用来画进度） */
@@ -970,6 +970,10 @@ static void voice_task(void *arg) {
              * - 按住说话：一直传；
              * - 自动模式：听到人声那一拍把预录（含本帧）按顺序补发，之后一直传。 */
             const bool just_heard = auto_mode && !was_heard && heard;
+            if (just_heard) {
+                ESP_LOGI(TAG, "[voice] 听到人声：第 %u ms，开始上行（预录 %u 块）",
+                         (unsigned)s_rec_ms, (unsigned)pre_count);
+            }
             if (!auto_mode || pre_roll == NULL || was_heard) {
                 voice_upload_pcm(chunk, (size_t)got);
             } else if (just_heard) {
