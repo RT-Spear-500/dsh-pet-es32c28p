@@ -45,6 +45,9 @@ bool local_play_start(const char *name, uint8_t fps, bool loop);
  */
 void local_play_set_hold(bool hold);
 
+/** 暂停/恢复本地动画；暂停时保留当前画面，恢复后从当前帧继续。 */
+void local_play_set_paused(bool paused);
+
 /**
  * 环境动画（PC 桌宠的点击回应等）：当前若有一次**一次性动作**在播，只排队不打断，
  * 等它播完再接上（只留最新一条）。语义状态动画用 `local_play_start()`（可立刻切）。

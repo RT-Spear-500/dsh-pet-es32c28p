@@ -11,6 +11,7 @@
 #include "ui/ui_app.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "hal/hal.h"
@@ -18,8 +19,8 @@
 #include "ui/ui_bar.h"
 #include "ui/ui_bubble.h"
 #include "ui/ui_dock.h"
-#include "ui/ui_settings.h"
 #include "ui/ui_layout.h"
+#include "ui/ui_settings.h"
 #include "ui/ui_stage.h"
 #include "ui/ui_theme.h"
 
@@ -55,6 +56,11 @@ static lv_indev_t *s_indev;
 static lv_obj_t *s_screen;
 static ui_app_cbs_t s_cbs;
 static bool s_inited;
+static lv_obj_t *s_fps_label;
+static bool s_fps_enabled;
+static uint32_t s_fps_window_start_ms;
+static uint32_t s_fps_refresh_count;
+static uint32_t s_fps_displayed = UINT32_MAX;
 
 /* 手势状态 */
 static bool s_pointer_prev;
@@ -107,6 +113,10 @@ static void display_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t 
 
     /* RGB565：LVGL 的 px_map 就是本机字节序的 uint16_t 数组，行距 = w。 */
     dsh_hal_display_flush(&rect, (const uint16_t *)px_map);
+
+    if (s_fps_enabled && lv_display_flush_is_last(disp)) {
+        s_fps_refresh_count++;
+    }
 
     /* 同步 flush：HAL 返回即数据已提交，LVGL 可以继续用这块缓冲。 */
     lv_display_flush_ready(disp);
@@ -326,6 +336,18 @@ int ui_app_init(void)
     ui_bubble_create(s_screen);
     ui_stage_create(s_screen, stage_on_pet_tap, NULL);
     ui_stage_set_notice_cb(stage_on_notice, NULL);
+    s_fps_label = lv_label_create(s_screen);
+    lv_obj_remove_style_all(s_fps_label);
+    lv_obj_set_pos(s_fps_label, 80, UI_STAGE_Y + 5);
+    lv_obj_set_style_text_font(s_fps_label, ui_fonts.tiny, 0);
+    lv_obj_set_style_text_color(s_fps_label, lv_color_hex(UI_COLOR_INK_FAINT), 0);
+    lv_obj_set_style_bg_opa(s_fps_label, LV_OPA_TRANSP, 0);
+    lv_obj_clear_flag(s_fps_label, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_label_set_text(s_fps_label, "FPS --");
+    if (!s_fps_enabled) {
+        lv_obj_add_flag(s_fps_label, LV_OBJ_FLAG_HIDDEN);
+    }
+    s_fps_window_start_ms = dsh_hal_ticks_ms();
     {
         ui_bar_cbs_t bar_cbs = {
             .on_ptt_press = bar_on_ptt_press,
@@ -373,6 +395,39 @@ void ui_app_tick(void)
         ui_dock_hide();
     }
     (void)lv_timer_handler();
+
+    if (s_fps_enabled && s_fps_label != NULL) {
+        const uint32_t now = dsh_hal_ticks_ms();
+        const uint32_t elapsed = now - s_fps_window_start_ms;
+        if (elapsed >= 1000U) {
+            const uint32_t fps = (s_fps_refresh_count * 1000U + elapsed / 2U) / elapsed;
+            s_fps_refresh_count = 0;
+            s_fps_window_start_ms = now;
+            if (fps != s_fps_displayed) {
+                s_fps_displayed = fps;
+                lv_label_set_text_fmt(s_fps_label, "FPS %lu", (unsigned long)fps);
+            }
+        }
+    }
+}
+
+void ui_app_set_fps_enabled(bool enabled)
+{
+    if (s_fps_enabled == enabled && s_fps_label != NULL) {
+        return;
+    }
+    s_fps_enabled = enabled;
+    s_fps_refresh_count = 0;
+    s_fps_window_start_ms = dsh_hal_ticks_ms();
+    s_fps_displayed = UINT32_MAX;
+    if (s_fps_label != NULL) {
+        if (enabled) {
+            lv_label_set_text(s_fps_label, "FPS --");
+            lv_obj_remove_flag(s_fps_label, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_fps_label, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
 }
 
 void ui_app_render_now(void)

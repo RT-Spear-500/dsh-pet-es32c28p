@@ -285,6 +285,7 @@ static void settings_fill_state(ui_settings_state_t *st)
     st->batt_percent = valid ? pct : 0;
     st->idle_anim = cfg->idle_anim != 0;
     st->sleep_after_s = (int)cfg->sleep_after_s;
+    st->show_fps = cfg->show_fps != 0;
     const net_config_t *nc = net_config_get();
     snprintf(st->ssid, sizeof(st->ssid), "%s", nc->ssid);
 
@@ -312,6 +313,7 @@ static void settings_apply(void)
     bsp_battery_set_divider((int)cfg->batt_div);
     net_link_set_wifi_ps(cfg->wifi_ps != 0);
     idle_anim_set_enabled(cfg->idle_anim != 0); /* 闲时随机彩蛋动画开关 */
+    ui_app_set_fps_enabled(cfg->show_fps != 0);
     ui_stage_refresh_audio(); /* 音量可能刚从 NVS 恢复：同步右上角声音胶囊 */
 }
 
@@ -409,7 +411,7 @@ static void on_settings_action(ui_set_action_t action, int delta, void *user)
             }
             break;
         case UI_SET_SLEEP: {
-            /* 轮换档位：关 → 5 → 15 → 30 → 60 min → 关。 */
+            /* 轮换当前息屏档位允许的深睡时间（候选始终不短于息屏时间）。 */
             const int n = app_settings_sleep_step_count();
             int idx = 0;
             for (int i = 0; i < n; i++) {
@@ -427,12 +429,18 @@ static void on_settings_action(ui_set_action_t action, int delta, void *user)
                 } else if (next < 3600) {
                     snprintf(note, sizeof(note), "深度睡眠：息屏 %d 分钟后", next / 60);
                 } else {
-                    snprintf(note, sizeof(note), "深度睡眠：息屏 1 小时后");
+                    snprintf(note, sizeof(note), "深度睡眠：息屏 %d 小时后", next / 3600);
                 }
                 bubble_show(note, BUBBLE_SRC_LOCAL);
             }
             break;
         }
+        case UI_SET_SHOW_FPS:
+            if (app_settings_set_show_fps(!cfg->show_fps)) {
+                changed = true;
+                ui_app_set_fps_enabled(cfg->show_fps != 0);
+            }
+            break;
         case UI_SET_PROVISION:
             /* 重启进配网模式：不在运行期热切 WiFi（STA 断开风暴 + net_task 重入不值得）。
              * 配网方式：USB 串口（provision.ps1）/ TF 卡 wifi.conf /（可选）SoftAP 网页。 */
@@ -466,11 +474,12 @@ static void on_settings_action(ui_set_action_t action, int delta, void *user)
     }
     static const char *const kLedNames[] = {"关", "低", "中", "高"};
     ESP_LOGI(TAG, "[settings] 动作=%d delta=%d → 音量 %d%%（%s），息屏 %u/%u s，亮度 %u%%，灯 %s，"
-                  "WiFi 省电 %s，分压比 %u/1000，待机小动作 %s%s",
+                  "WiFi 省电 %s，分压比 %u/1000，待机小动作 %s，FPS %s%s",
              (int)action, delta, audio_out_get_volume(), audio_out_is_muted() ? "静音" : "有声",
              (unsigned)cfg->dim_after_s, (unsigned)cfg->off_after_s, (unsigned)cfg->awake_pct,
              kLedNames[cfg->led_level], cfg->wifi_ps ? "开" : "关", (unsigned)cfg->batt_div,
-             cfg->idle_anim ? "开" : "关", changed ? "，已保存" : "");
+             cfg->idle_anim ? "开" : "关", cfg->show_fps ? "开" : "关",
+             changed ? "，已保存" : "");
 }
 
 /** MENU 按钮 / 底部上滑：弹出「互动菜单」（Dock）。返回 false = 让 UI 自己滑出 Dock。 */
@@ -705,24 +714,58 @@ static void menu_random(pet_menu_item_t item) {
     ESP_LOGI(TAG, "[menu] %s 分类命中 %s", pet_menu_name(item), anim != NULL ? anim->name : "(空)");
 }
 
-/** 解码并全屏展示一张 JPEG（LVGL 任务）。@return true 已上屏。 */
-static bool picture_show(const uint8_t *jpeg, size_t len, uint32_t show_ms) {
-    const uint32_t hold_ms = show_ms == 0 ? 6000u : show_ms;
-    /* 旧图可能正指着同一个解码缓冲：解码前先收起，避免"半张旧图半张新图" */
+static bool s_picture_pending;
+static bool s_picture_network_owned;
+static uint32_t s_picture_hold_ms;
+
+/** 提交静帧图片后台解码，并保留其输入缓冲直到结果取回。 */
+static bool picture_show(const uint8_t *jpeg, size_t len, uint32_t show_ms, bool network_owned) {
+    if (s_picture_pending) {
+        if (network_owned) {
+            net_link_image_release();
+        }
+        return false;
+    }
+    /* 旧图仍指向同一个常驻缓冲，必须先收起再允许后台任务写入。 */
     ui_stage_hide_picture();
+    if (!frame_decode_image(jpeg, len)) {
+        if (network_owned) {
+            net_link_image_release();
+        }
+        bubble_show("图片解不开", BUBBLE_SRC_LOCAL);
+        ESP_LOGW(TAG, "[pic] 图片未能提交解码（%u 字节）", (unsigned)len);
+        return false;
+    }
+    s_picture_pending = true;
+    s_picture_network_owned = network_owned;
+    s_picture_hold_ms = show_ms == 0 ? 6000u : show_ms;
+    return true;
+}
+
+/** 在 LVGL 任务中取回后台解码结果并更新图片浮层。 */
+static void picture_take_result(void) {
+    bool success = false;
     const lv_image_dsc_t *dsc = NULL;
     uint16_t w = 0;
     uint16_t h = 0;
-    if (!frame_decode_image(jpeg, len, &dsc, &w, &h)) {
-        bubble_show("图片解不开", BUBBLE_SRC_LOCAL);
-        ESP_LOGW(TAG, "[pic] 解码失败（%u 字节）", (unsigned)len);
-        return false;
+    if (!frame_decode_image_take(&success, &dsc, &w, &h)) {
+        return;
     }
-    ui_stage_show_picture(dsc, hold_ms);
+    const bool network_owned = s_picture_network_owned;
+    s_picture_pending = false;
+    s_picture_network_owned = false;
+    if (network_owned) {
+        net_link_image_release();
+    }
+    if (!success) {
+        bubble_show("图片解不开", BUBBLE_SRC_LOCAL);
+        ESP_LOGW(TAG, "[pic] 后台解码失败");
+        return;
+    }
+    ui_stage_show_picture(dsc, s_picture_hold_ms);
     power_mgr_note_activity();
     ESP_LOGI(TAG, "[pic] 展示图片 %ux%u，%u ms 后自动收起（点一下立刻收起）", (unsigned)w, (unsigned)h,
-             (unsigned)hold_ms);
-    return true;
+             (unsigned)s_picture_hold_ms);
 }
 
 static void on_dock_item(int index, void *user) {
@@ -765,7 +808,7 @@ static void on_dock_item(int index, void *user) {
         }
         /* 双保险：内置演示图立刻上屏（离线也能看），同时向 bridge 要一张桌面配图；
          * 配图到达后（kind=0x04）会覆盖演示图 —— 这就是"回复附带宠物显示的图片"。 */
-        picture_show(demo_picture_jpeg, demo_picture_jpeg_len, 8000);
+        picture_show(demo_picture_jpeg, demo_picture_jpeg_len, 8000, false);
         if (net_link_send_cmd_image(NULL)) {
             bubble_show("给你看张图（桌面配图稍后到）", BUBBLE_SRC_LOCAL);
             ESP_LOGI(TAG, "[menu] 图片：内置演示图 + 请求 bridge 随机配图");
@@ -1565,6 +1608,7 @@ static void lvgl_task(void *arg) {
         /* 背光省电分级：无触摸 → 降亮度 → 关背光；触摸/语音自动唤醒（见 power_mgr）。
          * 放在状态灯之前：息屏那一拍状态灯就能跟着熄，不用等下一拍。 */
         power_mgr_tick();
+        local_play_set_paused(power_mgr_screen_off());
 
         /* 板载指示灯：把"当前在干嘛"投影成颜色。屏亮时是环境反馈；
          * 屏幕全灭时一起熄（见 led_status_input_t.screen_off）。内部 25 Hz 节流。 */
@@ -1704,16 +1748,14 @@ static void lvgl_task(void *arg) {
             }
         }
 
-        /* bridge 下发的静帧图片（kind=0x04，聊天/碎碎念配图）：解码 + 全屏浮层。
-         * 与动画帧分开：图片是常驻缓冲，不会被下一帧动画顶掉；解码在 LVGL 任务里
-         * 做（30~80 ms，一次性动作可接受）。 */
+        /* 静帧图片在后台解码；LVGL 任务取回结果后上屏并释放网络图片槽。 */
+        picture_take_result();
         {
             const uint8_t *jpeg = NULL;
             size_t jpeg_len = 0;
             uint32_t show_ms = 0;
-            if (net_link_take_image(&jpeg, &jpeg_len, &show_ms)) {
-                picture_show(jpeg, jpeg_len, show_ms);
-                net_link_image_release();
+            if (!s_picture_pending && net_link_take_image(&jpeg, &jpeg_len, &show_ms)) {
+                picture_show(jpeg, jpeg_len, show_ms, true);
             }
         }
 
@@ -1886,6 +1928,18 @@ static void lvgl_task(void *arg) {
 void app_main(void) {
     ESP_LOGI(TAG, "DSH PET 启动（ESP32-S3 / %dx%d 横屏）",
              HAL_DISPLAY_WIDTH, HAL_DISPLAY_HEIGHT);
+
+    /* 深睡前对触摸 RST/功放 EN 做了 gpio_hold_en；RTC 域的 hold 在唤醒后仍会保留，
+     * 不释放的话功放永远停在"高=关断"，表现就是"唤醒后完全没声"。
+     * 先按"功放关断、触摸不复位"的安全电平把脚配成输出，再释放 hold，
+     * 避免释放瞬间浮空导致功放"啪"一声。 */
+    gpio_set_direction(BSP_AUDIO_EN, GPIO_MODE_OUTPUT);
+    gpio_set_level(BSP_AUDIO_EN, 1); /* 高 = 功放关断 */
+    (void)gpio_hold_dis(BSP_AUDIO_EN);
+    gpio_set_direction(BSP_TP_RST, GPIO_MODE_OUTPUT);
+    gpio_set_level(BSP_TP_RST, 1);
+    (void)gpio_hold_dis(BSP_TP_RST);
+    gpio_deep_sleep_hold_dis();
 
     /* **崩过之后第一件要知道的事**：这次是为什么重启的。
      * 用户报"长时间运行崩过一次"，只有这一行能把"崩溃重启"和"上电/USB 复位"

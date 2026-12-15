@@ -74,6 +74,7 @@ static bool s_ready;
 static play_cmd_t s_cmd;           /**< 待处理命令（s_lock 保护） */
 static bool s_pending;
 static bool s_active;
+static bool s_paused;
 /** 说话表情等"舞台持有者"：置位时外部换动画请求一律忽略（见 local_play_set_hold） */
 static volatile bool s_hold;
 
@@ -190,28 +191,41 @@ static void play_task(void *arg)
 
             int64_t next_us = esp_timer_get_time();
             const int64_t run_start_us = next_us;
+            int64_t paused_total_us = 0;
+            int64_t pause_started_us = 0;
             uint32_t decoded = 0;
             uint32_t read_fail_streak = 0; /**< 连续读帧失败次数（熔断用） */
             bool interrupted = false;
             bool stalled = false; /**< 熔断停播（区别于"被新命令打断"） */
 
-            /* 预读第 0 帧到缓冲 0，之后每帧都"先渲染当前、再预读下一帧"。
-             * 这样 SD 读延迟永远落在等下一帧的空间里，不占渲染关键路径。 */
+            /* 每帧都先读当前帧，再预读下一帧；暂停时不再读卡或解码。 */
             int cur = 0;
             bool have[2] = {false, false};
             size_t col_len[2] = {0, 0};
             size_t mask_len[2] = {0, 0};
-            have[0] = (local_assets_read_frame(anim, 0, s_col_buf[0], LOCAL_PLAY_FRAME_BYTES, &col_len[0],
-                                            s_mask_buf[0], LOCAL_PLAY_FRAME_BYTES, &mask_len[0]) == ESP_OK);
 
             for (;;) {
-                /* 有新命令（切动画/停止）就立刻让位，别把旧动画播完 */
+                /* 息屏时等唤醒或新命令；不保留过期帧时钟，避免唤醒后追帧。 */
                 xSemaphoreTake(s_lock, portMAX_DELAY);
                 const bool has_new = s_pending;
+                const bool paused = s_paused;
                 xSemaphoreGive(s_lock);
                 if (has_new) {
                     interrupted = true;
                     break;
+                }
+                if (paused) {
+                    if (pause_started_us == 0) {
+                        pause_started_us = esp_timer_get_time();
+                    }
+                    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+                    continue;
+                }
+                if (pause_started_us != 0) {
+                    const int64_t resumed_us = esp_timer_get_time();
+                    paused_total_us += resumed_us - pause_started_us;
+                    pause_started_us = 0;
+                    next_us = resumed_us;
                 }
 
                 const int frame = (int)(decoded % anim->frames);
@@ -303,7 +317,7 @@ static void play_task(void *arg)
                  * 单帧耗时只说明解码够快，真实帧率还要看节奏/调度有没有被打断
                  * （例如网络任务抢核、flash 读缓存抖动）。 */
                 if (decoded > 0 && decoded % 120 == 0) {
-                    const int64_t span_us = esp_timer_get_time() - run_start_us;
+                    const int64_t span_us = esp_timer_get_time() - run_start_us - paused_total_us;
                     const double fps_real = span_us > 0 ? (double)decoded * 1000000.0 / (double)span_us : 0.0;
                     /* 分项：读卡 vs 解码（含遮罩重采样）。预算 = 1000/fps ms。
                      * 窗口内帧数单独计数：解码失败不增 decoded，用 decoded 做分母会偏大。 */
@@ -514,6 +528,7 @@ static bool start_ex(const char *name, uint8_t fps, bool loop, bool force, bool 
     s_has_next = false; /* 新命令优先：旧的链式下一段作废 */
     xSemaphoreGive(s_lock);
     xSemaphoreGive(s_signal);
+    xTaskNotifyGive(s_task);
     return true;
 }
 
@@ -530,6 +545,7 @@ void local_play_stop(void)
     s_has_next = false;
     xSemaphoreGive(s_lock);
     xSemaphoreGive(s_signal);
+    xTaskNotifyGive(s_task);
 }
 
 /** 语义状态动画（工作/睡觉/待机等）：可以立刻切，不等一次性动作播完。 */
@@ -562,6 +578,20 @@ void local_play_set_hold(bool hold)
     if (hold) {
         s_deferred = false; /* 说话表情接管舞台，排队的环境动画作废 */
         s_has_next = false; /* 链式下一段同理 */
+    }
+}
+
+void local_play_set_paused(bool paused)
+{
+    if (!s_ready) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const bool changed = s_paused != paused;
+    s_paused = paused;
+    xSemaphoreGive(s_lock);
+    if (changed) {
+        xTaskNotifyGive(s_task);
     }
 }
 

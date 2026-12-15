@@ -23,6 +23,7 @@ static const char *TAG = "cfg";
 #define CFG_KEY_BDIV "bdiv"
 #define CFG_KEY_IDLEAN "idlean" /* 待机小动作开关（第 18 批） */
 #define CFG_KEY_SLEEP "slp_s"   /* 息屏后自动深睡的秒数（0 = 关，第 32 批） */
+#define CFG_KEY_FPS "fps"       /* 舞台 FPS 显示开关 */
 #define CFG_KEY_VALID "ok"
 
 /** 默认值：100% / 45 s 暗 / 90 s 灭 / 灯中档 / 省电关 / 分压比 2:1（实测）/ 深睡 15 min。 */
@@ -35,6 +36,7 @@ static const app_settings_t kDefaults = {
     .batt_div = 2000,
     .idle_anim = 1,
     .sleep_after_s = 900,
+    .show_fps = 0,
 };
 
 static const char *const kLedLevelNames[] = {"关", "低", "中", "高"};
@@ -91,6 +93,11 @@ static void normalize(void)
     s_cfg.batt_div = clamp_u16(s_cfg.batt_div, 1000, 20000);
     s_cfg.idle_anim = (s_cfg.idle_anim != 0) ? 1 : 0;
     s_cfg.sleep_after_s = clamp_u16(s_cfg.sleep_after_s, 0, 7200);
+    s_cfg.show_fps = (s_cfg.show_fps != 0) ? 1 : 0;
+    if (s_cfg.sleep_after_s != 0 && s_cfg.off_after_s != 0 &&
+        s_cfg.sleep_after_s < s_cfg.off_after_s) {
+        s_cfg.sleep_after_s = s_cfg.off_after_s;
+    }
 }
 
 const app_settings_t *app_settings_load(void)
@@ -128,6 +135,7 @@ const app_settings_t *app_settings_load(void)
         if (nvs_get_u16(h, CFG_KEY_BDIV, &u16v) == ESP_OK) s_cfg.batt_div = u16v;
         if (nvs_get_u8(h, CFG_KEY_IDLEAN, &u8v) == ESP_OK) s_cfg.idle_anim = u8v;
         if (nvs_get_u16(h, CFG_KEY_SLEEP, &u16v) == ESP_OK) s_cfg.sleep_after_s = u16v;
+        if (nvs_get_u8(h, CFG_KEY_FPS, &u8v) == ESP_OK) s_cfg.show_fps = u8v;
     }
     nvs_close(h);
     /* 一次性迁移：旧固件按原理图"估"的 5:1 让 4.16 V 读成 10.4 V（越界 → 显示无电池）。
@@ -139,7 +147,14 @@ const app_settings_t *app_settings_load(void)
         s_cfg.batt_div = 2000;
         need_save = true;
     }
+    const uint16_t loaded_off_s = s_cfg.off_after_s;
+    const uint16_t loaded_sleep_s = s_cfg.sleep_after_s;
+    const uint8_t loaded_show_fps = s_cfg.show_fps;
     normalize();
+    if (loaded_off_s != s_cfg.off_after_s || loaded_sleep_s != s_cfg.sleep_after_s ||
+        loaded_show_fps != s_cfg.show_fps) {
+        need_save = true;
+    }
     ESP_LOGI(TAG, "设置已载入（%s）：亮度 %u%%，息屏 %u/%u s，灯 %s，WiFi 省电 %s，分压比 %u/1000，待机小动作 %s，深睡 %u s",
              have_valid ? "已保存" : "默认", (unsigned)s_cfg.awake_pct, (unsigned)s_cfg.dim_after_s,
              (unsigned)s_cfg.off_after_s, kLedLevelNames[s_cfg.led_level], s_cfg.wifi_ps ? "开" : "关",
@@ -169,6 +184,7 @@ void app_settings_save(void)
     nvs_set_u16(h, CFG_KEY_BDIV, s_cfg.batt_div);
     nvs_set_u8(h, CFG_KEY_IDLEAN, s_cfg.idle_anim);
     nvs_set_u16(h, CFG_KEY_SLEEP, s_cfg.sleep_after_s);
+    nvs_set_u8(h, CFG_KEY_FPS, s_cfg.show_fps);
     const esp_err_t err = nvs_commit(h);
     nvs_close(h);
     if (err != ESP_OK) {
@@ -261,7 +277,10 @@ bool app_settings_set_idle_anim(bool on)
 
 bool app_settings_set_sleep_after(int seconds)
 {
-    const uint16_t v = clamp_u16(seconds, 0, 7200);
+    uint16_t v = clamp_u16(seconds, 0, 7200);
+    if (v != 0 && s_cfg.off_after_s != 0 && v < s_cfg.off_after_s) {
+        v = s_cfg.off_after_s;
+    }
     if (v == s_cfg.sleep_after_s) {
         return false;
     }
@@ -269,20 +288,51 @@ bool app_settings_set_sleep_after(int seconds)
     return true;
 }
 
-/** 深睡档位：关 / 5 / 15 / 30 / 60 min（设置页单按钮轮换）。 */
-int app_settings_sleep_step_count(void) { return 5; }
+bool app_settings_set_show_fps(bool on)
+{
+    const uint8_t v = on ? 1 : 0;
+    if (v == s_cfg.show_fps) {
+        return false;
+    }
+    s_cfg.show_fps = v;
+    return true;
+}
+
+/** 深睡档位：关 / 5 / 15 / 30 / 60 / 120 min，隐藏短于息屏档位的选项。 */
+int app_settings_sleep_step_count(void)
+{
+    static const int kSeconds[] = {0, 300, 900, 1800, 3600, 7200};
+    int count = 1;
+    for (size_t i = 1; i < sizeof(kSeconds) / sizeof(kSeconds[0]); i++) {
+        if (s_cfg.off_after_s == 0 || kSeconds[i] >= s_cfg.off_after_s) {
+            count++;
+        }
+    }
+    return count;
+}
 
 int app_settings_sleep_step(int index)
 {
-    static const int kSeconds[] = {0, 300, 900, 1800, 3600};
-    const int n = (int)(sizeof(kSeconds) / sizeof(kSeconds[0]));
     if (index < 0) {
         index = 0;
     }
-    if (index >= n) {
-        index = n - 1;
+    if (index == 0) {
+        return 0;
     }
-    return kSeconds[index];
+
+    static const int kSeconds[] = {300, 900, 1800, 3600, 7200};
+    int visible_index = 0;
+    int last = 0;
+    for (size_t i = 0; i < sizeof(kSeconds) / sizeof(kSeconds[0]); i++) {
+        if (s_cfg.off_after_s != 0 && kSeconds[i] < s_cfg.off_after_s) {
+            continue;
+        }
+        last = kSeconds[i];
+        if (++visible_index == index) {
+            return last;
+        }
+    }
+    return last;
 }
 
 int app_settings_dim_step_count(void) { return APP_DIM_STEPS; }

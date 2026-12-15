@@ -576,6 +576,39 @@ static bool handle_line(char *line)
             reply(line);
             return false;
         }
+        if (strcmp(cmd->valuestring, "audio") == 0) {
+            /* 功放/编解码诊断：PA 脚实际电平 + 音量/静音状态。
+             * AUDIO_EN 低=功放工作；若播放后仍是高，优先怀疑 GPIO hold 没释放。 */
+            char line[160];
+            snprintf(line, sizeof(line),
+                     "PROV:AUDIO {\"ready\":%d,\"muted\":%d,\"volume\":%d,\"paLevel\":%d}",
+                     audio_out_ready() ? 1 : 0, audio_out_is_muted() ? 1 : 0,
+                     audio_out_get_volume(), gpio_get_level(BSP_AUDIO_EN));
+            cJSON_Delete(root);
+            reply(line);
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "tone") == 0) {
+            /* 极轻的测试音（默认 880 Hz / 200 ms / amp 300），排查喇叭链路用；
+             * 串口任务里直接写 I2S 只用于诊断，正常播放仍走 audio_out 任务。 */
+            const cJSON *hv = cJSON_GetObjectItemCaseSensitive(root, "hz");
+            const cJSON *mv = cJSON_GetObjectItemCaseSensitive(root, "ms");
+            const cJSON *av = cJSON_GetObjectItemCaseSensitive(root, "amp");
+            int hz = cJSON_IsNumber(hv) ? (int)hv->valuedouble : 880;
+            int ms = cJSON_IsNumber(mv) ? (int)mv->valuedouble : 200;
+            int amp = cJSON_IsNumber(av) ? (int)av->valuedouble : 300;
+            cJSON_Delete(root);
+            if (hz < 100 || hz > 4000 || ms < 20 || ms > 2000 || amp < 1 || amp > 8000) {
+                reply("PROV:ERR bad_tone");
+            } else {
+                audio_out_play_tone(hz, ms, amp);
+                char line[96];
+                snprintf(line, sizeof(line), "PROV:TONE {\"hz\":%d,\"ms\":%d,\"paLevel\":%d}", hz,
+                         ms, gpio_get_level(BSP_AUDIO_EN));
+                reply(line);
+            }
+            return false;
+        }
         if (strcmp(cmd->valuestring, "asr") == 0) {
             /* 调试/自动化：注入一条"识别完成"事件（走真实语音事件队列）→ 设备
              * 像真识别一样把文本上屏并弹出「派活/对话/算了」确认条。 */

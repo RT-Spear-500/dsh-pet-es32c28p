@@ -3295,3 +3295,75 @@ KEY1 是硬复位，KEY2=BOOT(GPIO0)：按住 GPIO0 上电会进 **下载模式*
 - 唤醒后约 2 s 才恢复，WiFi 重连可能再花几秒；bridge 看到 disconnect/reconnect 属预期；
 - 低电安全关机（`power_off_graceful()`）仍是独立路径，**没有唤醒源**（按 KEY1 复位），
   避免低电时触摸唤醒反复启动把电耗干。
+
+---
+
+## 第 33 批 · 刷新率/深睡优化后「扬声器无声」排查（2026-12-15）
+
+### 33.1 现象与结论
+
+刷新率/深睡优化后用户反馈**扬声器完全没声**，手里没有备用喇叭，无法直接替换判断。
+
+结论：**喇叭本体和接线正常，是软件把功放使能脚 hold 在「关断」电平了**。
+
+### 33.2 根因链
+
+1. 第 32 批 `deep_sleep_enter()` 在睡前把 `BSP_AUDIO_EN`(GPIO1) 拉高（高 = 功放关断），
+   并调用 `gpio_hold_en(BSP_AUDIO_EN)`，防止深睡时功放漏电；
+2. GPIO1 是 RTC IO，`gpio_hold_en()` 的锁存**跨深睡唤醒仍然有效**（IDF 文档：
+   hold 只有掉电或 `gpio_hold_dis()` 才解除）；
+3. `app_main` 醒来后从未调用 `gpio_hold_dis()`，于是 ES8311 驱动之后怎么写 PA 脚都无效，
+   功放一直关断 → 短音效/TTS 全都没声；
+4. 普通上电（拔电）会清 hold，所以"有时重启又好"容易误判成喇叭接触不良。
+
+### 33.3 修复
+
+`app_main()` 最前面先按安全电平配置、再释放 hold：
+
+```c
+gpio_set_direction(BSP_AUDIO_EN, GPIO_MODE_OUTPUT);
+gpio_set_level(BSP_AUDIO_EN, 1);      /* 先保持功放关断，避免释放瞬间"啪"一声 */
+gpio_hold_dis(BSP_AUDIO_EN);
+gpio_set_direction(BSP_TP_RST, GPIO_MODE_OUTPUT);
+gpio_set_level(BSP_TP_RST, 1);
+gpio_hold_dis(BSP_TP_RST);
+gpio_deep_sleep_hold_dis();           /* 同时清掉 gpio_deep_sleep_hold_en 的全局 hold */
+```
+
+新增串口诊断（不必拆机、不必放 TTS）：
+
+| 命令 | 返回 | 用途 |
+|---|---|---|
+| `{"cmd":"audio"}` | `ready/muted/volume/paLevel` | `paLevel=0` 才是功放工作；`ready=0` 说明 I2S/ES8311 初始化失败 |
+| `{"cmd":"tone","hz":1000,"ms":600,"amp":3000}` | `PROV:TONE {...}` | 极轻的测试音，直接走 I2S + codec，不依赖 TF 卡音效/TTS |
+
+### 33.4 验证（用户听音确认）
+
+| 验证 | 结果 |
+|---|---|
+| 正常启动后 `audio` | `ready=1 muted=0 volume=95 paLevel=0` |
+| 1000 Hz / 600 ms 测试音 + 触摸 press 音效 | **用户确认听得很清楚** |
+| 串口 `sleep`（timer=10）深睡 → 自动唤醒 | 启动日志 `音频就绪：16000 Hz ... ES8311 @0x18`；`audio` 仍 `ready=1 paLevel=0` |
+| 唤醒后再放测试音 | **用户确认能听到**（修复前正是这一步无声） |
+| 构建 | `idf.py -DDSH_WEB_PROVISION=OFF build` 0 error / 0 warning，固件 `0x29eaa0` |
+
+### 33.5 同批工作树里的刷新率/深睡优化
+
+（这些是另一个 agent 的改动，本批一起验证/提交，不是无声问题的原因）
+
+- 舞台 **FPS 显示**开关（设置页 + NVS `fps`）；
+- 静帧图片改为**后台解码**，LVGL 任务只取结果，避免 220×220 JPEG 解码卡住刷屏；
+- SD 读卡预留 **DMA 缓冲**（`host.dma_aligned_buffer`），减少 Wi-Fi/语音初始化后
+  PSRAM 非对齐读失败；
+- `bsp_display_flush()` 在 `tx_color` 后补一次空 `tx_param`，等 SPI DMA 真正读完再让 LVGL 复用缓冲；
+- 息屏时 `local_play_set_paused(true)`，本地动画不再读卡/解码；
+- 唤醒词任务从 Core0 挪到 **Core1**（与 LVGL 同核），给 CPU0 的 JPEG 解码留连续时间；
+- 深睡档位自动**不短于息屏档位**（息屏 45 s 时不再出现 5 min 以下的无效深睡选项）。
+
+### 33.6 注意
+
+- **以后任何 `gpio_hold_en()` 都必须在启动时配对 `gpio_hold_dis()`**；软复位/深睡唤醒
+  不会自动清 RTC hold，只有掉电会。
+- 判断"喇叭坏没坏"先看 `{"cmd":"audio"}` 的 `paLevel`：播放时仍为 1 就是软件/PA 问题，
+  为 0 且 `ready=1` 才去怀疑喇叭线/喇叭本体。
+- `tone` 走串口任务直接写 I2S，只用于诊断；正常播放仍走 `audio_out` 任务。

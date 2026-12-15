@@ -54,6 +54,7 @@ typedef enum {
     F_BATT_INFO,
     F_IDLE_ANIM,
     F_SLEEP,
+    F_SHOW_FPS,
     F_SSID,
     F_ABOUT,
     F_COUNT
@@ -294,12 +295,19 @@ static void refresh_labels(void)
     if (s_val[F_SLEEP] != NULL) {
         if (s_state.sleep_after_s <= 0) {
             lv_label_set_text(s_val[F_SLEEP], "关");
-        } else if (s_state.sleep_after_s < 3600) {
+        } else if (s_state.sleep_after_s % 3600 == 0) {
+            snprintf(line, sizeof(line), "%d 小时", s_state.sleep_after_s / 3600);
+            lv_label_set_text(s_val[F_SLEEP], line);
+        } else if (s_state.sleep_after_s >= 60) {
             snprintf(line, sizeof(line), "%d 分", s_state.sleep_after_s / 60);
             lv_label_set_text(s_val[F_SLEEP], line);
         } else {
-            lv_label_set_text(s_val[F_SLEEP], "1 小时");
+            snprintf(line, sizeof(line), "%d 秒", s_state.sleep_after_s);
+            lv_label_set_text(s_val[F_SLEEP], line);
         }
+    }
+    if (s_val[F_SHOW_FPS] != NULL) {
+        lv_label_set_text(s_val[F_SHOW_FPS], s_state.show_fps ? "开" : "关");
     }
     if (s_val[F_SSID] != NULL) {
         lv_label_set_text(s_val[F_SSID], s_state.ssid[0] ? s_state.ssid : "未配置");
@@ -462,12 +470,18 @@ void ui_settings_create(lv_obj_t *parent)
         s_val[F_IDLE_ANIM] = lv_obj_get_child(s_val[F_IDLE_ANIM], 0);
     }
     {
-        /* 深度睡眠：单按钮轮换 关/5/15/30/60 min（默认 15 min）。
+        /* 深度睡眠：轮换候选由固件按当前息屏时间筛选，0 表示关闭。
          * 只改"息屏后多久自动深睡"，真正进深睡还要电池读数有效 + 没有录音/TTS。 */
         lv_obj_t *row = make_row("深度睡眠");
         make_button(row, SET_TOGGLE_X, SET_TOGGLE_W, "关", UI_SET_SLEEP, 0);
         s_val[F_SLEEP] = lv_obj_get_child(row, lv_obj_get_child_count(row) - 1);
         s_val[F_SLEEP] = lv_obj_get_child(s_val[F_SLEEP], 0);
+    }
+    {
+        lv_obj_t *row = make_row("显示 FPS");
+        make_button(row, SET_TOGGLE_X, SET_TOGGLE_W, "关", UI_SET_SHOW_FPS, 0);
+        s_val[F_SHOW_FPS] = lv_obj_get_child(row, lv_obj_get_child_count(row) - 1);
+        s_val[F_SHOW_FPS] = lv_obj_get_child(s_val[F_SHOW_FPS], 0);
     }
     {
         /* 网络配置入口：点一下重启进 SoftAP 配网页（填 WiFi/bridge/token）。 */

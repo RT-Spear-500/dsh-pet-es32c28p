@@ -206,5 +206,11 @@ esp_err_t bsp_display_flush(int x1, int y1, int x2, int y2, const void *pixels)
     if (err != ESP_OK) return err;
 
     size_t len = (size_t)(x2 - x1 + 1) * (size_t)(y2 - y1 + 1) * 2;
-    return esp_lcd_panel_io_tx_color(s_io, 0x2C, pixels, len);
+    err = esp_lcd_panel_io_tx_color(s_io, 0x2C, pixels, len);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    /* HAL flush 是同步接口：等 SPI DMA 读完缓冲后，LVGL 才能复用它。 */
+    return esp_lcd_panel_io_tx_param(s_io, -1, NULL, 0);
 }

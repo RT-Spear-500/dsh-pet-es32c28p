@@ -437,9 +437,44 @@ static ui_settings_state_t s_demo_settings = {
     .batt_mv = 3855,
     .batt_percent = 51,
     .idle_anim = true,
+    .sleep_after_s = 900,
+    .show_fps = false,
     .ssid = "RMi-1600",
     .info = "固件 M7 | ready | IP 10.217.235.164 | RSSI -17 dBm | ps=0",
 };
+static int s_demo_off_s = 90;
+
+static int demo_sleep_step_count(void)
+{
+    static const int steps[] = {0, 300, 900, 1800, 3600, 7200};
+    int count = 1;
+    for (size_t i = 1; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        if (s_demo_off_s == 0 || steps[i] >= s_demo_off_s) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static int demo_sleep_step(int index)
+{
+    if (index <= 0) {
+        return 0;
+    }
+    static const int steps[] = {300, 900, 1800, 3600, 7200};
+    int visible_index = 0;
+    int last = 0;
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        if (s_demo_off_s != 0 && steps[i] < s_demo_off_s) {
+            continue;
+        }
+        last = steps[i];
+        if (++visible_index == index) {
+            return last;
+        }
+    }
+    return last;
+}
 
 /** 设置条目回调的演示实现：验证 按钮→回调→状态回填 整条链路。 */
 static void demo_on_settings_action(ui_set_action_t action, int delta, void *user)
@@ -465,6 +500,11 @@ static void demo_on_settings_action(ui_set_action_t action, int delta, void *use
             if (idx < 0) idx = 0;
             if (idx > 5) idx = 5;
             s_demo_settings.dim_s = dim_steps[idx][0];
+            s_demo_off_s = dim_steps[idx][1];
+            if (s_demo_settings.sleep_after_s != 0 && s_demo_off_s != 0 &&
+                s_demo_settings.sleep_after_s < s_demo_off_s) {
+                s_demo_settings.sleep_after_s = s_demo_off_s;
+            }
             break;
         }
         case UI_SET_BRIGHT:
@@ -477,6 +517,22 @@ static void demo_on_settings_action(ui_set_action_t action, int delta, void *use
             break;
         case UI_SET_WIFI_PS: s_demo_settings.wifi_ps = !s_demo_settings.wifi_ps; break;
         case UI_SET_IDLE_ANIM: s_demo_settings.idle_anim = !s_demo_settings.idle_anim; break;
+        case UI_SET_SHOW_FPS:
+            s_demo_settings.show_fps = !s_demo_settings.show_fps;
+            ui_app_set_fps_enabled(s_demo_settings.show_fps);
+            break;
+        case UI_SET_SLEEP: {
+            const int count = demo_sleep_step_count();
+            int index = 0;
+            for (int i = 0; i < count; i++) {
+                if (s_demo_settings.sleep_after_s == demo_sleep_step(i)) {
+                    index = i;
+                    break;
+                }
+            }
+            s_demo_settings.sleep_after_s = demo_sleep_step((index + 1) % count);
+            break;
+        }
         case UI_SET_PROVISION:
             /* 真机在这里重启进 SoftAP；模拟器只验证"按钮→回调"链路。 */
             dsh_hal_log(DSH_HAL_LOG_INFO, "sim.settings", "请求配网（真机会重启进 SoftAP）");
@@ -491,8 +547,9 @@ static void demo_on_settings_action(ui_set_action_t action, int delta, void *use
             s_demo_settings = (ui_settings_state_t){ .volume = s_demo_settings.volume,
                 .dim_s = 45, .bright = 100, .led_level = 2, .batt_div = 5000,
                 .batt_valid = true, .batt_adc_mv = 771, .batt_mv = 3855, .batt_percent = 51,
-                .idle_anim = true, .ssid = "RMi-1600",
+                .idle_anim = true, .sleep_after_s = 900, .show_fps = false, .ssid = "RMi-1600",
                 .info = "固件 M7 | ready | IP 10.217.235.164 | RSSI -17 dBm | ps=0" };
+            s_demo_off_s = 90;
             break;
         default:
             break;

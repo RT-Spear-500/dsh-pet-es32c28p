@@ -64,6 +64,18 @@ static const char *TAG = "frame";
 #define FRAME_TASK_STACK 6144
 #define FRAME_TASK_PRIO 5
 #define FRAME_TASK_CORE 0
+#define FRAME_IMAGE_TASK_STACK 4096
+#define FRAME_IMAGE_TASK_PRIO 3
+
+#define FRAME_IMAGE_MAX_W 300
+#define FRAME_IMAGE_MAX_H 220
+
+typedef enum {
+    FRAME_IMAGE_IDLE,
+    FRAME_IMAGE_QUEUED,
+    FRAME_IMAGE_RUNNING,
+    FRAME_IMAGE_DONE,
+} frame_image_state_t;
 
 /*────────────────────────────────────────────────────────────────────────────
  * 状态
@@ -88,6 +100,8 @@ static int s_decoding = -1; /**< 正在解码的负载槽，-1 = 空闲 */
 
 static SemaphoreHandle_t s_lock;
 static SemaphoreHandle_t s_signal;
+static SemaphoreHandle_t s_image_lock;
+static SemaphoreHandle_t s_image_signal;
 /** 生产者互斥：网络推流（decode_task）与本地播放（local_play_task）是**两个任务**，
  * 都会调 render_pair 往两个槽里写。不串行化就会出现"刚发布的 ready 槽被另一个
  * 生产者当空闲槽覆盖""两人同时写 s_mask_tmp"——表现就是点击瞬间一帧撕裂/错位。 */
@@ -95,6 +109,17 @@ static SemaphoreHandle_t s_prod;
 static int s_writing_seq = -1;  /**< 正在写的槽（UI 不能取它）；-1 = 空闲。用 s_lock 保护 */
 static bool s_yield_logged;     /**< "推流让位/恢复"只各打一条日志，用于验证点击不再打架 */
 static bool s_ready;
+
+static uint8_t *s_img_buf;
+static lv_image_dsc_t s_img_dsc;
+static const uint8_t *s_image_jpeg;
+static size_t s_image_len;
+static frame_image_state_t s_image_state;
+static bool s_image_success;
+static uint16_t s_image_w;
+static uint16_t s_image_h;
+
+static void frame_image_task(void *arg);
 
 static uint8_t s_jd_pool[FRAME_JD_POOL] __attribute__((aligned(4)));
 static frame_decode_stats_t s_stats;
@@ -521,7 +546,10 @@ esp_err_t frame_decode_init(void)
     s_lock = xSemaphoreCreateMutex();
     s_signal = xSemaphoreCreateBinary();
     s_prod = xSemaphoreCreateMutex();
-    if (s_lock == NULL || s_signal == NULL || s_prod == NULL) {
+    s_image_lock = xSemaphoreCreateMutex();
+    s_image_signal = xSemaphoreCreateBinary();
+    if (s_lock == NULL || s_signal == NULL || s_prod == NULL || s_image_lock == NULL ||
+        s_image_signal == NULL) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -545,6 +573,13 @@ esp_err_t frame_decode_init(void)
     if (xTaskCreatePinnedToCore(decode_task, "frame_dec", FRAME_TASK_STACK, NULL, FRAME_TASK_PRIO, NULL,
                                 FRAME_TASK_CORE) != pdPASS) {
         ESP_LOGE(TAG, "解码任务创建失败");
+        return ESP_ERR_NO_MEM;
+    }
+    /* 静帧解码低频且计算密集，把栈放 PSRAM，给 SDMMC 保留内部 DMA 堆空间。 */
+    if (xTaskCreatePinnedToCoreWithCaps(frame_image_task, "image_dec", FRAME_IMAGE_TASK_STACK, NULL,
+                                        FRAME_IMAGE_TASK_PRIO, NULL, FRAME_TASK_CORE,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGE(TAG, "静帧图片解码任务创建失败");
         return ESP_ERR_NO_MEM;
     }
 
@@ -656,19 +691,12 @@ void frame_decode_get_stats(frame_decode_stats_t *out)
  *     按宽度等比烘焙（bridge 侧 ffmpeg 缩放），设备不做缩放（缩放会让 LVGL 每帧
  *     重新采样，真机掉帧）。
  *
- * 线程模型：只允许 LVGL 任务调用（解码 ~30-80 ms 会阻塞渲染，图片是低频动作，
- * 一次卡顿可接受；放解码任务里反而要再做一套跨任务缓冲所有权）。
+ * 线程模型：静帧图片由低优先级后台任务解码；调用方保留 JPEG 缓冲直到取回完成结果。
  *──────────────────────────────────────────────────────────────────────────*/
 
-#define FRAME_IMAGE_MAX_W 300
-#define FRAME_IMAGE_MAX_H 220
-static uint8_t *s_img_buf;          /**< PSRAM：RGB565(w*h*2) + A8(w*h) */
-static lv_image_dsc_t s_img_dsc;    /**< 常驻描述符（LVGL 长期持有指针） */
-
-bool frame_decode_image(const uint8_t *jpeg, size_t len, const lv_image_dsc_t **dsc_out, uint16_t *w_out,
-                        uint16_t *h_out)
+static bool frame_decode_image_run(const uint8_t *jpeg, size_t len, uint16_t *w_out, uint16_t *h_out)
 {
-    if (!s_ready || jpeg == NULL || len < 4) {
+    if (jpeg == NULL || len < 4) {
         return false;
     }
     if (s_img_buf == NULL) {
@@ -700,7 +728,9 @@ bool frame_decode_image(const uint8_t *jpeg, size_t len, const lv_image_dsc_t **
             decode_one(jpeg, len, (uint16_t *)s_img_buf, NULL, &w, &h, FRAME_IMAGE_MAX_W, FRAME_IMAGE_MAX_H);
     xSemaphoreGive(s_prod);
     if (!decoded) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
         s_stats.errors++;
+        xSemaphoreGive(s_lock);
         ESP_LOGW(TAG, "静帧图片解码失败（%u 字节）", (unsigned)len);
         return false;
     }
@@ -722,14 +752,88 @@ bool frame_decode_image(const uint8_t *jpeg, size_t len, const lv_image_dsc_t **
     const uint32_t ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
     ESP_LOGI(TAG, "静帧图片解码：%ux%u，%u 字节 → %u ms（不透明 RGB565A8）", (unsigned)w, (unsigned)h,
              (unsigned)len, (unsigned)ms);
-    if (dsc_out != NULL) {
-        *dsc_out = &s_img_dsc;
-    }
     if (w_out != NULL) {
         *w_out = w;
     }
     if (h_out != NULL) {
         *h_out = h;
     }
+    return true;
+}
+
+static void frame_image_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        xSemaphoreTake(s_image_signal, portMAX_DELAY);
+        xSemaphoreTake(s_image_lock, portMAX_DELAY);
+        if (s_image_state != FRAME_IMAGE_QUEUED) {
+            xSemaphoreGive(s_image_lock);
+            continue;
+        }
+        const uint8_t *jpeg = s_image_jpeg;
+        const size_t len = s_image_len;
+        s_image_state = FRAME_IMAGE_RUNNING;
+        xSemaphoreGive(s_image_lock);
+
+        uint16_t w = 0;
+        uint16_t h = 0;
+        const bool success = frame_decode_image_run(jpeg, len, &w, &h);
+
+        xSemaphoreTake(s_image_lock, portMAX_DELAY);
+        s_image_success = success;
+        s_image_w = w;
+        s_image_h = h;
+        s_image_state = FRAME_IMAGE_DONE;
+        xSemaphoreGive(s_image_lock);
+    }
+}
+
+bool frame_decode_image(const uint8_t *jpeg, size_t len)
+{
+    if (!s_ready || jpeg == NULL || len < 4) {
+        return false;
+    }
+    xSemaphoreTake(s_image_lock, portMAX_DELAY);
+    if (s_image_state != FRAME_IMAGE_IDLE) {
+        xSemaphoreGive(s_image_lock);
+        return false;
+    }
+    s_image_jpeg = jpeg;
+    s_image_len = len;
+    s_image_state = FRAME_IMAGE_QUEUED;
+    xSemaphoreGive(s_image_lock);
+    xSemaphoreGive(s_image_signal);
+    return true;
+}
+
+bool frame_decode_image_take(bool *success_out, const lv_image_dsc_t **dsc_out, uint16_t *w_out,
+                             uint16_t *h_out)
+{
+    if (!s_ready) {
+        return false;
+    }
+    xSemaphoreTake(s_image_lock, portMAX_DELAY);
+    if (s_image_state != FRAME_IMAGE_DONE) {
+        xSemaphoreGive(s_image_lock);
+        return false;
+    }
+    const bool success = s_image_success;
+    if (success_out != NULL) {
+        *success_out = success;
+    }
+    if (dsc_out != NULL) {
+        *dsc_out = success ? &s_img_dsc : NULL;
+    }
+    if (w_out != NULL) {
+        *w_out = s_image_w;
+    }
+    if (h_out != NULL) {
+        *h_out = s_image_h;
+    }
+    s_image_jpeg = NULL;
+    s_image_len = 0;
+    s_image_state = FRAME_IMAGE_IDLE;
+    xSemaphoreGive(s_image_lock);
     return true;
 }

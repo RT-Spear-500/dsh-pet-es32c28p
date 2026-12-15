@@ -43,6 +43,7 @@ typedef enum ui_set_action {
     UI_SET_PROVISION,  /**< delta 无意义（重启进入 SoftAP 配网模式，填 WiFi/bridge） */
     UI_SET_REBOOT,     /**< delta 无意义（立即重启） */
     UI_SET_RESET,      /**< delta 无意义（恢复默认设置） */
+    UI_SET_SHOW_FPS,   /**< delta 无意义（切换舞台上的刷新帧率显示） */
     UI_SET_COUNT
 } ui_set_action_t;
 
@@ -61,6 +62,7 @@ typedef struct ui_settings_state {
     int batt_percent;    /**< 估算电量 */
     bool idle_anim;      /**< 待机小动作开关（闲时随机彩蛋动画） */
     int sleep_after_s;   /**< 息屏后自动深睡的秒数（0 = 关） */
+    bool show_fps;       /**< 是否显示舞台刷新帧率 */
     char ssid[33];       /**< 当前 WiFi 名称（"WiFi 配网"行的值；空 = 未配置） */
     char info[80];       /**< "关于"行：版本 / IP / RSSI 等，应用层拼好 */
 } ui_settings_state_t;

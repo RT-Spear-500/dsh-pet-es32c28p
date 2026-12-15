@@ -41,7 +41,7 @@ static const char *TAG = "wake";
 #define WAKE_CMD_ID 1
 #define WAKE_TASK_STACK 10240
 #define WAKE_TASK_PRIO 6
-#define WAKE_TASK_CORE 0
+#define WAKE_TASK_CORE 1 /**< LVGL 同核运行，给 CPU0 的 JPEG 解码留出连续时间。 */
 /** MultiNet 单次识别超时（ms）：超时后重新 clean 再等下一句。 */
 #define WAKE_MN_TIMEOUT_MS 6000
 /** 录音共享环：1 s @16 kHz。唤醒任务唯一持有 I2S，录音时从这里取，避免开关 RX 导致电平异常。 */

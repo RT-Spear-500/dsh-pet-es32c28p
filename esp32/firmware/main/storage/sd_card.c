@@ -42,6 +42,9 @@ static const char *TAG = "sd";
 #endif
 
 #define SD_MOUNT_POINT "/sdcard"
+/** 读取未对齐的 PSRAM 数据时复用的片内 DMA 暂存区。 */
+#define SD_DMA_BUFFER_MAX_BYTES (8 * 512)
+#define SD_DMA_BUFFER_MIN_BYTES 512
 
 /* ── 热插拔轮询参数 ────────────────────────────────────────────────────────
  * 板子的 TF 座没有 CD 引脚（见 docs/hardware.md），所以"卡在不在"只能靠软件探。
@@ -66,11 +69,43 @@ static bool s_mounted;
 static bool s_probe_ok = true;
 static char s_info[64];
 static sdmmc_card_t *s_card;
+static void *s_dma_buffer;
 
 static int64_t s_last_poll_us;   /**< 上次轮询时刻（0 = 还没轮询过） */
 static uint8_t s_probe_fails;    /**< 连续探测失败次数（饱和在 SD_PROBE_FAIL_LIMIT） */
 static uint16_t s_blocked_count; /**< 连续"卡读不到但不能/没能卸载"次数（只用于日志节流） */
 static uint16_t s_mount_tries;   /**< 未挂载期间尝试挂载的次数（日志节流用） */
+
+/**
+ * SDMMC 不能直接 DMA 到本板的 PSRAM 帧缓冲。驱动若临时申请 DMA 缓冲，Wi-Fi/语音
+ * 初始化后片内 DMA heap 可能已不足一个扇区，导致每帧读卡失败。启动挂载时先保留
+ * 4 KiB 并交给 SDMMC host 复用；内存紧张时逐次减半，至少保留一个 512 B 扇区。
+ */
+static esp_err_t ensure_dma_buffer(void)
+{
+    if (s_dma_buffer != NULL) {
+        return ESP_OK;
+    }
+
+    size_t bytes = SD_DMA_BUFFER_MAX_BYTES;
+    while (bytes >= SD_DMA_BUFFER_MIN_BYTES) {
+        s_dma_buffer = heap_caps_malloc(bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (s_dma_buffer != NULL) {
+            ESP_LOGI(TAG, "SDMMC 复用 DMA 缓冲：%u B", (unsigned)heap_caps_get_allocated_size(s_dma_buffer));
+            return ESP_OK;
+        }
+        bytes /= 2;
+    }
+
+    ESP_LOGE(TAG, "无法预留 SDMMC DMA 缓冲（最少 %u B）", SD_DMA_BUFFER_MIN_BYTES);
+    return ESP_ERR_NO_MEM;
+}
+
+static void release_dma_buffer(void)
+{
+    free(s_dma_buffer);
+    s_dma_buffer = NULL;
+}
 
 /* 第 27 批：读盘错误诊断 + 快速重探。
  * 计数只需近似（诊断用），用 volatile 32 位整数即可；唯一需要原子性的是
@@ -99,8 +134,16 @@ static esp_err_t mount_internal(bool quiet)
         .allocation_unit_size = 16 * 1024,
     };
 
+    const esp_err_t dma_err = ensure_dma_buffer();
+    if (dma_err != ESP_OK) {
+        return dma_err;
+    }
+
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.max_freq_khz = 20000; /* GPIO matrix 走线，20 MHz 稳（40 MHz 才需要 IO_MUX 直连） */
+    /* 8 个扇区（4 KiB）适配当前 JPEG 帧，并由上面预留的缓冲稳定复用。 */
+    host.unaligned_multi_block_rw_max_chunk_size = SD_DMA_BUFFER_MAX_BYTES / 512;
+    host.dma_aligned_buffer = s_dma_buffer;
 
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
     slot.width = 4;
@@ -116,6 +159,7 @@ static esp_err_t mount_internal(bool quiet)
 
     const esp_err_t err = esp_vfs_fat_sdmmc_mount(SD_MOUNT_POINT, &host, &slot, &mount_cfg, &s_card);
     if (err != ESP_OK) {
+        release_dma_buffer();
         /* 没插卡是**正常状态**（板子可以只靠 flash），所以正常路径打 INFO 就够了；
          * 轮询路径（quiet）连 INFO 都不打，避免没插卡时每 5 s 一行。 */
         if (quiet) {
@@ -325,6 +369,8 @@ void sd_card_poll_hotplug(void)
      * —— 那种情况需要重启，日志里说清楚。 */
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "卸载 FATFS 失败（%s）：按已拔出处理，重挂可能失败，必要时重启设备", esp_err_to_name(err));
+    } else {
+        release_dma_buffer();
     }
     s_mounted = false;
     s_probe_ok = false;
@@ -356,6 +402,9 @@ esp_err_t sd_card_unmount(void)
         return ESP_OK;
     }
     const esp_err_t err = esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, s_card);
+    if (err == ESP_OK) {
+        release_dma_buffer();
+    }
     s_mounted = false;
     s_probe_ok = false;
     s_card = NULL;
