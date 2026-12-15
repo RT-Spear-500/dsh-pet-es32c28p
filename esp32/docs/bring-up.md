@@ -3514,7 +3514,7 @@ PC 模拟器新增 `--fps`，并可用 `--bubble ""` 看无气泡时的状态栏
 | bridge 回归 | `npm test`（含新增 voice-session） | 全部通过（security 13/13、fake-device 6/6、voice-session 3/3，其余脚本均 PASS） |
 | 模拟器滑块命中 | `--settings --tap x,y`：y=33 不响应；y=34/49/64 与整条轨道（x=64..230）都按 x 定值；`--drag 70,49,225,49` 正常到 100 | PASS |
 | 固件构建 | `idf.py -DDSH_WEB_PROVISION=OFF build` | 0 error / 0 warning，`0x29f480`（预录改 200 ms 后；初版 400 ms 为 `0x29f4b0`） |
-| 上板 | COM3 烧录，应用版本 `648794616`（`app_init` 日志），设备 WiFi 重连 bridge，`wake` 就绪 | PASS |
+| 上板 | COM3 烧录，应用版本 `de5d8c845`（`app_init` 日志；初版为 `648794616`），设备 WiFi 重连 bridge，`wake` 就绪 | PASS |
 | 放弃路径 | 串口 `{"cmd":"wake","sim":1}` 后不说话：`开始录音会话：utt=1` → `上行 asr_begin：utt=1` → 6 s 后 `取消录音会话：utt=1`／`上行 asr_cancel：utt=1`；bridge 只记 `开始录音会话`→`取消录音会话`，无 PCM、无 asr_commit | PASS |
 | 真实说话 | 用户实际说一句唤醒语音：bridge 收到 `asr_begin utt=4` → `asr_commit`（60800 B，1900 ms）→ `识别完成 {utt:4, chars:8}`；设备侧无跨会话残留 | PASS |
 | VAD/提交链路 | 录音中注入 880 Hz/800 ms 测试音（`{"cmd":"tone",...}`）：`静音 800 ms，自动收尾` → `提交录音：utt=6` → `asr_commit` → bridge 回 `asr_failed/没听清`（纯音非语音），确认 heard→commit→错误回传链路通；注意测试音不要与真实唤醒重叠（会占用该次录音） | PASS |
