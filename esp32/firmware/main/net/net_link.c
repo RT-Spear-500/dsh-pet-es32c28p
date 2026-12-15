@@ -364,10 +364,16 @@ static size_t s_tx_count;  /**< 已有采样数 */
 static bool s_tx_commit_pending;
 static uint32_t s_tx_dur_ms;
 static volatile bool s_tx_dropped; /**< 曾经丢过采样（诊断用） */
-/** 录音序号：每提交一次 +1；asr_text/asr_failed 带着它回来，用来丢掉迟到的旧结果。 */
+/** 录音序号：每次开始录音 +1；asr_text/asr_failed 带着它回来，丢掉迟到的旧结果。 */
 static uint32_t s_tx_utt_next;
 /** 当前期待结果的序号（0 = 不期待任何结果；新一句开始或已收到结果后清 0）。 */
 static uint32_t s_tx_utt;
+/** 当前录音会话的序号（0 = 没有进行中的会话）；commit/cancel 都带它。 */
+static uint32_t s_tx_session_utt;
+/** 待发给 bridge 的会话控制消息：先 cancel 再 begin，保证顺序。 */
+static bool s_tx_begin_pending;
+static bool s_tx_cancel_pending;
+static uint32_t s_tx_cancel_utt;
 
 bool net_link_audio_push(const int16_t *samples, size_t count) {
     if (samples == NULL || count == 0) {
@@ -403,7 +409,12 @@ bool net_link_audio_commit(uint32_t dur_ms) {
     taskENTER_CRITICAL(&s_tx_lock);
     s_tx_commit_pending = true;
     s_tx_dur_ms = dur_ms;
-    utt = ++s_tx_utt_next;
+    utt = s_tx_session_utt;
+    if (utt == 0) {
+        /* 兜底：正常路径 begin 已经分配过序号，这里兼容没调 begin 的旧调用。 */
+        utt = ++s_tx_utt_next;
+        s_tx_session_utt = utt;
+    }
     s_tx_utt = utt;
     taskEXIT_CRITICAL(&s_tx_lock);
     ESP_LOGI(TAG, "提交录音：dur=%" PRIu32 " ms，utt=%" PRIu32, dur_ms, utt);
@@ -411,23 +422,55 @@ bool net_link_audio_commit(uint32_t dur_ms) {
 }
 
 void net_link_audio_begin(void) {
-    bool dropped = false;
+    bool dropped_commit;
+    size_t dropped_samples;
+    uint32_t utt;
     taskENTER_CRITICAL(&s_tx_lock);
-    /* 新一句开始：上一句的结果到此为止，再回来的 asr_text 一律按过期丢弃。 */
+    dropped_commit = s_tx_commit_pending;
+    dropped_samples = s_tx_count;
+    /* 新一句开始：本地没发完的旧采样/commit 一律清掉；不管旧句是没提交、提交了
+     * 没发完还是被放弃，新序号都会让 bridge 重置它的录音器（asr_begin）。 */
+    s_tx_commit_pending = false;
+    s_tx_dur_ms = 0;
+    s_tx_head = 0;
+    s_tx_count = 0;
+    s_tx_dropped = false;
+    utt = ++s_tx_utt_next;
+    s_tx_session_utt = utt;
+    s_tx_utt = utt; /* 从这一拍起只接受新句子的结果，旧 utt 全部丢弃 */
+    s_tx_begin_pending = true;
+    taskEXIT_CRITICAL(&s_tx_lock);
+    if (dropped_commit || dropped_samples > 0) {
+        ESP_LOGW(TAG, "上一句录音未发完（%u 采样%s）已被新会话取代",
+                 (unsigned)dropped_samples, dropped_commit ? "，commit 未发" : "");
+    }
+    ESP_LOGI(TAG, "开始录音会话：utt=%" PRIu32, utt);
+}
+
+void net_link_audio_abort(void) {
+    uint32_t utt;
+    size_t dropped_samples;
+    taskENTER_CRITICAL(&s_tx_lock);
+    utt = s_tx_session_utt;
+    dropped_samples = s_tx_count;
+    s_tx_commit_pending = false;
+    s_tx_dur_ms = 0;
+    s_tx_head = 0;
+    s_tx_count = 0;
+    s_tx_dropped = false;
+    s_tx_session_utt = 0;
     s_tx_utt = 0;
-    if (s_tx_commit_pending) {
-        /* 上一句连 commit 都没发出去（网络慢/刚断线）：它的音频已经没有意义，
-         * 直接清掉，免得和新一句的采样混在同一段 WAV 里。 */
-        s_tx_commit_pending = false;
-        s_tx_dur_ms = 0;
-        s_tx_head = 0;
-        s_tx_count = 0;
-        s_tx_dropped = false;
-        dropped = true;
+    if (utt != 0) {
+        /* begin 可能还在路上：直接换成 cancel 也行——bridge 收到它同样会清掉录音器。
+         * 如果 begin 已经发出，cancel 负责作废 bridge 手里那一句和在途结果。 */
+        s_tx_begin_pending = false;
+        s_tx_cancel_pending = true;
+        s_tx_cancel_utt = utt;
     }
     taskEXIT_CRITICAL(&s_tx_lock);
-    if (dropped) {
-        ESP_LOGW(TAG, "上一句录音还没发完就被新一句取代，丢弃未发送部分");
+    if (utt != 0) {
+        ESP_LOGI(TAG, "取消录音会话：utt=%" PRIu32 "（丢弃未发送 %u 采样）", utt,
+                 (unsigned)dropped_samples);
     }
 }
 
@@ -1132,17 +1175,67 @@ static int flush_pending_audio(void) {
     return sent_chunks;
 }
 
+/**
+ * 发录音会话控制消息：先 `asr_cancel`（作废旧会话）再 `asr_begin`（新会话）。
+ * 必须在 `flush_pending_audio()` 之前调用：保证新一句的 PCM 分片到 bridge 时，
+ * 它已经按新 `utt` 重置过录音器，不会把上一句残留的采样拼进来。
+ */
+static void flush_pending_asr_control(void) {
+    bool cancel;
+    bool begin;
+    uint32_t cancel_utt;
+    uint32_t begin_utt;
+    taskENTER_CRITICAL(&s_tx_lock);
+    cancel = s_tx_cancel_pending;
+    cancel_utt = s_tx_cancel_utt;
+    s_tx_cancel_pending = false;
+    s_tx_cancel_utt = 0;
+    begin = s_tx_begin_pending;
+    begin_utt = s_tx_session_utt;
+    s_tx_begin_pending = false;
+    taskEXIT_CRITICAL(&s_tx_lock);
+    if (cancel) {
+        cJSON *root = cJSON_CreateObject();
+        if (root != NULL) {
+            cJSON_AddStringToObject(root, "t", "asr_cancel");
+            if (cancel_utt != 0) {
+                cJSON_AddNumberToObject(root, "utt", (double)cancel_utt);
+            }
+            ESP_LOGI(TAG, "上行 asr_cancel：utt=%" PRIu32, cancel_utt);
+            ws_send_json(root);
+            cJSON_Delete(root);
+        }
+    }
+    if (begin) {
+        cJSON *root = cJSON_CreateObject();
+        if (root != NULL) {
+            cJSON_AddStringToObject(root, "t", "asr_begin");
+            if (begin_utt != 0) {
+                cJSON_AddNumberToObject(root, "utt", (double)begin_utt);
+            }
+            ESP_LOGI(TAG, "上行 asr_begin：utt=%" PRIu32, begin_utt);
+            ws_send_json(root);
+            cJSON_Delete(root);
+        }
+    }
+}
+
 /** 录音发完后发 asr_commit（bridge 拼 WAV → /voice/hear → asr_text）。 */
 static void flush_pending_commit(void) {
     bool pending;
     uint32_t dur_ms;
     uint32_t utt;
+    bool dropped;
     taskENTER_CRITICAL(&s_tx_lock);
     pending = s_tx_commit_pending && s_tx_count == 0;
     dur_ms = s_tx_dur_ms;
-    utt = s_tx_utt;
+    utt = s_tx_session_utt;
     if (pending) {
         s_tx_commit_pending = false;
+        dropped = s_tx_dropped;
+        s_tx_dropped = false;
+    } else {
+        dropped = false;
     }
     taskEXIT_CRITICAL(&s_tx_lock);
     if (!pending) {
@@ -1160,8 +1253,7 @@ static void flush_pending_commit(void) {
     ESP_LOGI(TAG, "上行 asr_commit：dur=%" PRIu32 " ms，utt=%" PRIu32, dur_ms, utt);
     ws_send_json(root);
     cJSON_Delete(root);
-    if (s_tx_dropped) {
-        s_tx_dropped = false;
+    if (dropped) {
         ESP_LOGW(TAG, "注意：本次录音有采样被丢弃（上行跟不上，识别质量会下降）");
     }
 }
@@ -1575,6 +1667,7 @@ static void ws_session_once(void) {
         flush_pending_chat();
         /* M5 上行：录音分片 → （环空后）asr_commit → dispatch。
          * 每轮最多发几片，保证下行（帧/心跳）始终有机会被读到。 */
+        flush_pending_asr_control();
         flush_pending_audio();
         flush_pending_commit();
         flush_pending_dispatch();

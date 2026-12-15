@@ -66,6 +66,7 @@ static volatile bool s_ready;    /**< 模型加载完成、可开始监听 */
 static volatile bool s_pause_req; /**< 请求让出麦克风 */
 static volatile bool s_parked;    /**< 已让出：RX 关着、不在 read */
 static volatile bool s_rx_open;   /**< 本模块当前持有 RX */
+static volatile bool s_clean_req; /**< 录音结束：请求 wake 任务 clean 模型（串行访问 MultiNet） */
 static volatile uint32_t s_hits;
 /** 待交给 LVGL 任务的命中事件（-1 = 没有）。 */
 static volatile int32_t s_evt_cmd = -1;
@@ -110,14 +111,15 @@ void wake_word_capture_begin(void)
     taskEXIT_CRITICAL(&s_ring_mux);
     s_capture = true;
     s_pause_req = false; /* 命中后暂停等主任务处理；一开始录音就恢复读 RX */
+    s_clean_req = false;
 }
 
 void wake_word_capture_end(void)
 {
     s_capture = false;
-    if (s_model != NULL && s_iface != NULL && s_iface->clean != NULL) {
-        s_iface->clean(s_model);
-    }
+    /* 不在这里碰 MultiNet：detect/clean 必须都在 wake 任务里串行执行。
+     * wake 任务看到 s_clean_req 后会自己 clean，再继续监听。 */
+    s_clean_req = true;
     s_pause_req = false;
 }
 
@@ -276,6 +278,13 @@ static void wake_task(void *arg)
         if (got > 0 && s_capture) {
             ring_push(s_pcm, got);
             continue;
+        }
+        if (s_clean_req) {
+            /* 录音刚结束：由本任务（唯一碰 MultiNet 的上下文）clean 一次，丢弃
+             * 录音期间残留的识别状态。放在 voice_task 里 clean 会和这里的
+             * detect 并发写同一个模型，轻则漏唤醒，重则识别状态错乱。 */
+            s_clean_req = false;
+            s_iface->clean(s_model);
         }
         if (s_pause_req) {
             /* 让出期间继续读、直接丢掉：RX 常开才能保持录音电平正常，

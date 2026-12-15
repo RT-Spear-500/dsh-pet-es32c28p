@@ -97,14 +97,17 @@ static bool boot_key_held(void) {
 #define VOICE_MAX_MS 10000      /**< 一句话最长 10 s，防止误按占满录音缓冲 */
 
 /* 唤醒后自动录音（第 29 批）：不用按按钮，靠能量断句。
- * - 听到人声后，静音 700 ms 视为说完；
- * - 一直没听到人声（2.5 s）就放弃，别白占一次 ASR；
- * - 硬上限 8 s（比按住说话的 10 s 短一点，避免误唤醒后录太长）。 */
+ * - 听到人声后，静音 800 ms 视为说完；
+ * - 一直没听到人声（6 s）就放弃，别白占一次 ASR；
+ * - 硬上限 12 s（比按住说话的 10 s 长一点，给"想一下再说"留余量）。 */
 #define VOICE_AUTO_MAX_MS 12000
 #define VOICE_AUTO_SILENCE_MS 800  /**< 说完后静音这么久收尾 */
 #define VOICE_AUTO_NO_SPEECH_MS 6000 /**< 唤醒后最多等这么久开口（用户可停顿 2~3 s） */
-#define VOICE_AUTO_SPEECH_PEAK 30 /**< 峰值阈值（≈1% 满量程；实测正常说话 30~150，环境底噪 4~8） */
+#define VOICE_AUTO_SPEECH_PEAK 20 /**< 峰值阈值（实测正常说话 30~150，环境底噪 4~8；留足小声余量） */
 #define VOICE_AUTO_MIN_MS 600      /**< 短于这个就当成噪声，不送 ASR */
+/** 唤醒自动录音的预录：听到人声前先留最近 400 ms，确认人声后连同预录一起上送。
+ *  这样既不会把提示音/环境噪声推给 bridge，也不会丢掉第一个字。 */
+#define VOICE_PREROLL_CHUNKS 20
 
 static volatile bool s_rec_active; /**< 录音进行中（LVGL 任务读，用来画进度） */
 static volatile bool s_rec_auto;
@@ -832,10 +835,29 @@ static void on_dock_item(int index, void *user) {
  *      （M7.16 从 Dock 菜单移到这里：识别完再决定"这句是活儿还是一句话"）。
  *──────────────────────────────────────────────────────────────────────────*/
 
+/** 把一块 PCM 塞进上行环（满了只提示一次，不阻塞录音）。 */
+static void voice_upload_pcm(const int16_t *pcm, size_t count)
+{
+    if (!net_link_audio_push(pcm, count)) {
+        static bool warned;
+        if (!warned) {
+            warned = true;
+            ESP_LOGW(TAG, "[voice] 上行环满，采样被丢弃（网络跟不上）");
+        }
+    }
+}
+
 /** 录音任务：等通知 → 开 RX → 读 20 ms 一块 → 松手收尾 → asr_commit。 */
 static void voice_task(void *arg) {
     (void)arg;
     static int16_t chunk[VOICE_CHUNK_SAMPLES];
+    /* 预录缓冲放 PSRAM（20×320 采样 = 12.8 KB）：内部 RAM 太紧，不能占 .bss。 */
+    int16_t *pre_roll = heap_caps_malloc(VOICE_PREROLL_CHUNKS * VOICE_CHUNK_SAMPLES * sizeof(int16_t),
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (pre_roll == NULL) {
+        ESP_LOGW(TAG, "[voice] 预录缓冲分配失败，退回边录边传");
+    }
+    uint16_t pre_len[VOICE_PREROLL_CHUNKS];
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         const bool auto_mode = s_rec_auto;
@@ -850,6 +872,7 @@ static void voice_task(void *arg) {
         }
         if (!use_wake && !audio_in_start()) {
             ESP_LOGE(TAG, "[voice] 启动录音失败");
+            net_link_audio_abort();
             s_rec_active = false;
             s_rec_auto = false;
             wake_word_resume();
@@ -863,6 +886,8 @@ static void voice_task(void *arg) {
         uint32_t speech_ms = 0;  /* 自动模式：连续超过阈值的语音累计（防提示音误触发） */
         bool heard = false;      /* 自动模式：是否听到过人声 */
         int peak_max = 0;        /* 本次录音最大电平（诊断用） */
+        size_t pre_head = 0;
+        size_t pre_count = 0;
         const uint32_t max_ms = auto_mode ? VOICE_AUTO_MAX_MS : VOICE_MAX_MS;
         while (!s_rec_stop && s_rec_ms < max_ms) {
             const int got = use_wake ? wake_word_capture_read(chunk, VOICE_CHUNK_SAMPLES, 200)
@@ -890,17 +915,21 @@ static void voice_task(void *arg) {
             if (s_rec_level > peak_max) {
                 peak_max = s_rec_level;
             }
-            /* 上行环满时返回 false：不阻塞录音，只记日志（net_task 会追上）。 */
-            if (!net_link_audio_push(chunk, (size_t)got)) {
-                static bool warned;
-                if (!warned) {
-                    warned = true;
-                    ESP_LOGW(TAG, "[voice] 上行环满，采样被丢弃（网络跟不上）");
+            const bool was_heard = heard;
+            /* 自动模式还没听到人声：先放进本地预录环，不往 bridge 送。 */
+            if (auto_mode && !was_heard && pre_roll != NULL) {
+                if (pre_count == VOICE_PREROLL_CHUNKS) {
+                    pre_head = (pre_head + 1) % VOICE_PREROLL_CHUNKS;
+                    pre_count--;
                 }
+                const size_t slot = (pre_head + pre_count) % VOICE_PREROLL_CHUNKS;
+                memcpy(pre_roll + slot * VOICE_CHUNK_SAMPLES, chunk, (size_t)got * sizeof(int16_t));
+                pre_len[slot] = (uint16_t)got;
+                pre_count++;
             }
             const uint32_t frame_ms = (uint32_t)((got * 1000) / 16000);
             s_rec_ms += frame_ms;
-            /* 唤醒自动录音：听不到人声就早点放弃；听到后静音 700 ms 收尾。 */
+            /* 唤醒自动录音：听不到人声就早点放弃；听到后静音 800 ms 收尾。 */
             if (auto_mode) {
                 if (s_rec_level >= VOICE_AUTO_SPEECH_PEAK) {
                     if (!heard) {
@@ -920,6 +949,10 @@ static void voice_task(void *arg) {
                         ESP_LOGI(TAG, "[voice] 静音 %u ms，自动收尾", (unsigned)silence_ms);
                         break;
                     }
+                } else {
+                    /* 没超过阈值时按同等时长衰减：提示音（150 ms）不会独自凑满 200 ms，
+                     * 稀疏噪声也不会越积越多；说话中间的正常换气不会被当成"没人说"。 */
+                    speech_ms = (speech_ms > frame_ms) ? (speech_ms - frame_ms) : 0;
                 }
                 if (s_rec_ms >= VOICE_AUTO_MAX_MS) {
                     ESP_LOGI(TAG, "[voice] 到达自动录音上限 %d ms，收尾", VOICE_AUTO_MAX_MS);
@@ -930,6 +963,20 @@ static void voice_task(void *arg) {
                              VOICE_AUTO_NO_SPEECH_MS / 1000);
                     break;
                 }
+            }
+            /* 什么时候把这 20 ms 交给 bridge：
+             * - 按住说话：一直传；
+             * - 自动模式：听到人声那一拍把预录（含本帧）按顺序补发，之后一直传。 */
+            const bool just_heard = auto_mode && !was_heard && heard;
+            if (!auto_mode || pre_roll == NULL || was_heard) {
+                voice_upload_pcm(chunk, (size_t)got);
+            } else if (just_heard) {
+                for (size_t i = 0; i < pre_count; i++) {
+                    const size_t slot = (pre_head + i) % VOICE_PREROLL_CHUNKS;
+                    voice_upload_pcm(pre_roll + slot * VOICE_CHUNK_SAMPLES, pre_len[slot]);
+                }
+                pre_count = 0;
+                pre_head = 0;
             }
         }
         if (use_wake) {
@@ -944,10 +991,12 @@ static void voice_task(void *arg) {
                  (double)(rec_ms * 32) / 1000.0, peak_max, use_wake ? "共享环" : "自开 RX");
         if (auto_mode && rec_ms < VOICE_AUTO_MIN_MS) {
             ESP_LOGW(TAG, "[voice] 自动录音太短（%u ms），不送 ASR", (unsigned)rec_ms);
+            net_link_audio_abort();
         } else if (auto_mode && !heard) {
             /* 一直没听到人声：别把 6 s 静音送给 ASR（实测会认出上一次的话）。 */
             ESP_LOGW(TAG, "[voice] 唤醒后没听到人声，不送 ASR（避免静音被瞎猜）");
             s_voice_no_speech = 1;
+            net_link_audio_abort();
         } else {
             net_link_audio_commit(rec_ms);
         }

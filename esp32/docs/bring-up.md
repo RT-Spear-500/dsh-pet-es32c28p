@@ -3442,3 +3442,82 @@ PC 模拟器新增 `--fps`，并可用 `--bubble ""` 看无气泡时的状态栏
 - `--bubble "" --tap 270,30`：点状态栏静音键 → 弹「已静音」气泡，胶囊变静音图标并移到舞台右上角。
 
 构建 `idf.py -DDSH_WEB_PROVISION=OFF build` 0 error / 0 warning；固件 `0x29ee30`。
+
+---
+
+## 第 35 批 · 唤醒识别串句/延迟修复 + 音量滑块命中区（2026-12-15）
+
+用户反馈两件事：① 唤醒词触发后识别推迟或出错，实测**第三次才把这三次识别的内容一起显示**；
+② 设置页音量滑块的触控范围实测偏上方。
+
+### 35.1 识别为什么会"攒到第三次一起出"
+
+两条链路叠在一起：
+
+| # | 位置 | 问题 | 后果 |
+|---|---|---|---|
+| 1 | bridge `handleAudioChunk` / `asr_commit` | 录音器只在收到 `asr_commit` 时重置；设备侧在"没听到人声 / 太短 / 新一句开始"时可能清掉本地采样或 commit 不发了，但**没有告诉 bridge** | 被放弃那一句的 PCM 分片仍留在 bridge 录音器里，下一句（甚至再下一句）的采样接在后面；直到某一句话正常提交，ASR 把前几次一起识别出来 |
+| 2 | 设备 `voice_task` 自动录音 | 旧逻辑从录音第一帧就往 bridge 推（包括提示音/环境声），即使最后因为 `!heard` 不提交；每次唤醒只开一个会话，前两次没听到人声（阈值 30 偏高）就白等 6 s 并留下音频 | 前两次的内容被攒进第三个 WAV，屏幕看起来就是"第三次才把三次一起显示出来"；前两次还各拖 6 s，体感就是"识别推迟" |
+| 3 | `wake_word_capture_end()` | 在 `voice_task`（Core0）里调 `s_iface->clean()`，而 `wake` 任务（Core1）可能同时在 `detect()` | 同一个 MultiNet 模型被并发访问，偶发漏唤醒/识别状态错乱 |
+| 4 | `voice_task` VAD | `speech_ms` 在低于阈值时不衰减，稀疏噪声可以累计成"听到人声" | 噪声误开录 / 提示音误判 |
+
+### 35.2 改动
+
+**协议新增录音会话控制（设备 → bridge）**
+
+- `{"t":"asr_begin","utt":N}`：设备**每次开始录音**先发。`utt` 改为在开始时分配（不再等
+  `asr_commit` 才 +1）；设备侧 `s_tx_utt = N`，从这一拍起只接受本句结果。
+- `{"t":"asr_cancel","utt":N}`：设备放弃这一句（唤醒后没听到人声、太短、录音启动失败）时发。
+- 运行顺序由 `net_link` 的 `flush_pending_asr_control()` 保证：**先发 cancel / begin，再发 PCM 分片**，
+  所以新一句的音频到达 bridge 时录音器已经按新 `utt` 重置。
+- 设备 `net_link_audio_begin()` 现在无条件清掉本地 TX 环/未发 commit（旧代码只在
+  `s_tx_commit_pending` 为真时清），避免上一句残留采样混入新一句；`net_link_audio_abort()` 负责显式作废。
+- bridge：
+  - `asr_begin` → 丢弃当前录音器，新建空录音器，`asrLatest = utt`（在途旧结果回来直接丢）；
+  - `asr_cancel` → 丢弃当前录音器，`asrLatest = 0`（在途旧结果回来也丢）；
+  - `asr_commit` 带旧 `utt`（小于 `asrLatest`）直接丢弃，不会误清当前录音器；
+  - 旧设备不发 `asr_begin` 时，bridge 仍在首片/`asr_commit` 处兼容创建录音器。
+- 协议文档 [`protocol.md`](protocol.md) §4/§5 已同步。
+
+**设备端唤醒自动录音**
+
+- 新增 PSRAM 预录缓冲（20×320 采样 = 400 ms）：自动模式在确认人声之前**不往 bridge 推任何音频**，
+  只滚动保留最近 400 ms；`heard` 第一次为真时把预录按顺序补发，之后边录边推。这样：
+  - 被放弃的录音（没人声/太短）不会在 bridge 留下任何 PCM；
+  - 第一句话的开头不会因为"要等 200 ms 连续阈值"被截掉；
+  - 提示音/环境噪声不再占用上行链路。
+- `heard` 之后正常提交 `asr_commit`；放弃路径（自动录音太短 / `!heard` / 音频启动失败）统一调
+  `net_link_audio_abort()`。
+- VAD 阈值 `VOICE_AUTO_SPEECH_PEAK` 30 → **20**（实测正常说话 30~150、底噪 4~8，给小声留余量）；
+  低于阈值时 `speech_ms` 按帧长衰减而不是归零/累加：提示音 150 ms 凑不满 200 ms，说话换气也不会被清零。
+- `wake_word_capture_end()` 不再直接碰 MultiNet；改为置 `s_clean_req`，由 `wake` 任务在监听循环里
+  串行 `clean()`（只有 wake 任务碰模型，消除并发）。
+
+**设置页音量滑块（`shared/ui/ui_settings.c`）**
+
+- 根因：LVGL 滑块默认只把"控件矩形 + `ext_click_area`"当命中区；旧代码 `ext_click_area(+10)` 让
+  18 px 高的滑块变成 38 px 高命中带——比 30 px 的行还高、上下各溢 4 px，而且响应的是外扩后的矩形，
+  不是视觉上的轨道，实测手感偏上/偏出。
+- 现在打开 `LV_OBJ_FLAG_ADV_HITTEST` + 自定义 `LV_EVENT_HIT_TEST`（`vol_slider_hit_cb`）：
+  - 横向 = 整条滑块（轨道 + 两端各 4 px），点轨道任意位置都能直接定值/拖动；
+  - 纵向 = 与所在行严格对齐（`row.y1..row.y2`，不再越到标题/下一行）。
+- `ext_click_area` 改为 8，仅作为 LVGL 把整行范围内的点送进 HIT_TEST 的前置条件。
+- `lv_obj_event_private.h` 的命中结构体通过 `#include "lvgl_private.h"` 引入（随 LVGL 源码树提供）。
+
+### 35.3 验证
+
+| 项目 | 方法 | 结果 |
+|---|---|---|
+| bridge 会话隔离 | 新增 `bridge/test/voice-session.mjs`（假 DSH HTTP + 假设备 WS）：① 旧句只发 8000 B PCM 不 commit → 新 `asr_begin` 后提交 3200 B，新 WAV 恰为 44+3200 B；② 旧句结果延迟 300 ms，新句先提交，旧 `asr_text` 不下发；③ `asr_cancel` 后新句 WAV 只含新采样 | 3/3 PASS（旧代码在①会得到 44+11200 B） |
+| bridge 回归 | `npm test`（含新增 voice-session） | 全部通过（security 13/13、fake-device 6/6、voice-session 3/3，其余脚本均 PASS） |
+| 模拟器滑块命中 | `--settings --tap x,y`：y=33 不响应；y=34/49/64 与整条轨道（x=64..230）都按 x 定值；`--drag 70,49,225,49` 正常到 100 | PASS |
+| 固件构建 | `idf.py -DDSH_WEB_PROVISION=OFF build` | 0 error / 0 warning，`0x29f4b0` |
+| 上板 | 设备在收尾时未接 USB（COM3 不在） | **待插回后烧录复测** |
+
+### 35.4 使用提醒
+
+- **bridge 需要重启**才会理解 `asr_begin` / `asr_cancel`；只烧固件不重启 bridge 时旧代码仍会按旧行为
+  把未提交的音频接在下一句后面。
+- 烧录固件后正常复测三次"你好鲸鲸 + 一句话"：串口应依次看到
+  `开始录音会话：utt=N` → `提交录音：… utt=N`（或 `取消录音会话：utt=N`），中间不再有跨会话的
+  `上行 asr_commit`；bridge 日志应有 `开始录音会话` / `开始识别` 配对。

@@ -69,10 +69,12 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
 | `cmd` | `op`, `args` | 调 dsh-pet 的菜单动作。`op` ∈ `pet`/`anim`/`sleep`/`wake`/`work-status`/`whisper`/`balance`/`weather`/`todo`/`display`/`home`/`image`（`args.name` 可选，缺省随机） |
 | `frame_ack` | `seq`, `decode_ms` | 帧解码完成回报，bridge 用它做自适应降档 |
 | `audio_ack` | `seq` | PCM 分片播完 |
-| `asr_commit` | `dur_ms`, `utt` | 录音结束，bridge 把累计的 PCM 合并成 WAV 送 `/voice/hear`。`utt` 是设备给每次录音编的递增序号（从 1 开始），bridge 必须原样带回 `asr_text`/`error` |
+| `asr_begin` | `utt` | **开始一次新录音**（设备每次开录先发）。`utt` 是设备给每次录音编的递增序号（从 1 开始）；bridge 必须丢弃上一句未提交的录音器/音频，并把 `asrLatest` 设为该序号（旧 `utt` 的在途识别结果一律丢弃） |
+| `asr_cancel` | `utt` | **放弃当前录音**（没听到人声 / 太短 / 新一句开始前清理）：bridge 丢弃当前录音器与在途结果，不发 `asr_text` |
+| `asr_commit` | `dur_ms`, `utt` | 录音结束，bridge 把**本次 `asr_begin` 之后**累计的 PCM 合并成 WAV 送 `/voice/hear`。`utt` 与最近一次 `asr_begin` 相同，bridge 必须原样带回 `asr_text`/`error` |
 | `log` | `level`, `msg` | 设备异常上报，bridge 落盘 |
 
-设备 → bridge 的**二进制**消息：`kind = 0x03`，内容是**裸 PCM16 分片**（16kHz 单声道，小端），用于录音上行。分片大小由设备决定，bridge 按序拼接直到 `asr_commit`。
+设备 → bridge 的**二进制**消息：`kind = 0x03`，内容是**裸 PCM16 分片**（16kHz 单声道，小端），用于录音上行。分片大小由设备决定，bridge 只把分片拼到当前 `asr_begin` 对应的录音器里，直到 `asr_commit` 或 `asr_cancel`。
 
 ---
 
@@ -91,10 +93,13 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
 | `error` | `code`, `msg`, `utt` | 协议级错误，设备应显示并记录；`code` 以 `asr_` 开头时同样带 `utt` |
 
 > **识别是异步的**：上一句的 `asr_text` 完全可能在用户已经开始说下一句时才回来。
-> 设备每次开始录音就把"期待序号"清零、提交时 +1；bridge 侧也记录本次连接最新的
-> `utt`，发现结果回来时已有更新的 `asr_commit`（或有新录音分片）就直接丢弃、不下发。
-> 两层一起保证屏幕上永远不会出现"上一次的识别内容"。旧 bridge 不带 `utt` 时设备
-> 按"无序号"放行（前向兼容），但那时没有这层保护。
+> 设备每次开始录音就分配新 `utt`、只期待新序号的结果；bridge 在收到 `asr_begin`
+> 时重置录音器并更新 `asrLatest`，旧结果回来时直接丢弃、不下发。设备作废的录音
+> 必须发 `asr_cancel`（或由下一次 `asr_begin` 覆盖），否则它的分片会被拼进下一句。
+> 两层一起保证屏幕上永远不会出现"上一次的识别内容"或"多次说话拼成一段"。
+> 旧 bridge 不识别 `asr_begin`/`asr_cancel`、不带 `utt` 时设备按"无序号"放行
+> （前向兼容），但那时没有这层保护；旧设备不发 `asr_begin` 时 bridge 在首个分片
+> 或 `asr_commit` 处仍兼容创建录音器。
 
 bridge → 设备的**二进制**消息：
 - `kind = 0x01` 帧（布局见 `docs/frame-format.md` §4）

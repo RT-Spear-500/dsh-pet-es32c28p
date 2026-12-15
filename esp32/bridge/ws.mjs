@@ -378,14 +378,48 @@ export function createBridgeWsServer(opts) {
     }
   }
 
+  /**
+   * 处理 asr_begin：设备开始一次新录音。
+   *
+   * 每次录音都显式重置录音器。只靠 `asr_commit` 重置不够：设备可能在旧录音
+   * 没发完/被放弃时直接开始下一句，残留采样就会被拼进下一句的 WAV，识别出
+   * "前两次 + 这一次"的一整段。
+   */
+  function handleAsrBegin(session, msg) {
+    const utt = Number.isSafeInteger(msg.utt) && msg.utt > 0 ? msg.utt : null;
+    if (utt !== null && utt < session.asrLatest) {
+      log.warn('过期的 asr_begin，忽略', { session: session.id, utt, latest: session.asrLatest });
+      return;
+    }
+    session.asrLatest = utt ?? 0;
+    session.recorder = audio.createRecorder();
+    log.info('开始录音会话', { session: session.id, utt: utt ?? '—' });
+  }
+
+  /** 处理 asr_cancel：设备放弃了这一句（没听到人声/太短/清理旧会话）。 */
+  function handleAsrCancel(session, msg) {
+    const utt = Number.isSafeInteger(msg.utt) && msg.utt > 0 ? msg.utt : null;
+    if (utt !== null && utt < session.asrLatest) {
+      log.warn('过期的 asr_cancel，忽略', { session: session.id, utt, latest: session.asrLatest });
+      return;
+    }
+    session.recorder = null;
+    session.asrLatest = 0;
+    log.info('取消录音会话', { session: session.id, utt: utt ?? '—' });
+  }
+
   /** 处理 asr_commit：拼 WAV → /voice/hear → asr_text。 */
   async function handleAsrCommit(session, msg) {
-    const recorder = session.recorder;
-    session.recorder = null;
     /* 设备给每次录音编了递增序号 `utt`：识别是异步的，上一句的结果可能在用户
      * 已经开始说下一句时才回来。带上它回传，设备据此丢掉迟到的旧结果；bridge
      * 这边也按它判断"结果回来时是不是已经有更新的一次 commit"，有就干脆不发。 */
     const utt = Number.isSafeInteger(msg.utt) && msg.utt > 0 ? msg.utt : null;
+    if (utt !== null && utt < session.asrLatest) {
+      log.warn('过期录音的 asr_commit，丢弃', { session: session.id, utt, latest: session.asrLatest });
+      return;
+    }
+    const recorder = session.recorder;
+    session.recorder = null;
     if (utt !== null) session.asrLatest = utt;
     if (!recorder || recorder.bytes === 0) {
       session.sendJson({
@@ -897,6 +931,12 @@ export function createBridgeWsServer(opts) {
         break;
       case 'asr_commit':
         void handleAsrCommit(session, msg);
+        break;
+      case 'asr_begin':
+        handleAsrBegin(session, msg);
+        break;
+      case 'asr_cancel':
+        handleAsrCancel(session, msg);
         break;
       case 'log':
         handleDeviceLog(session, msg);

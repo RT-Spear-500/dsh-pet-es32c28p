@@ -10,6 +10,7 @@
 
 #include "hal/hal.h"
 #include "ui/ui_theme.h"
+#include "lvgl_private.h" /* LV_EVENT_HIT_TEST 的 lv_hit_test_info_t / lv_area_is_point_on */
 
 /*────────────────────────────────────────────────────────────────────────────
  * 版面常量（320x240 横屏，和 ui_layout.h 的其它区域错开）
@@ -195,6 +196,37 @@ static void vol_label_update(int q)
     if (s_val[F_VOLUME] != NULL) {
         lv_label_set_text(s_val[F_VOLUME], line);
     }
+}
+
+/**
+ * 音量滑块的触摸判定：整条轨道都能点/拖，竖直范围限制在所在行内。
+ *
+ * LVGL 滑块默认命中区 = 控件矩形 + ext_click_area（之前是 +10）：18 px 高的
+ * 滑块变成 38 px 高，比 30 px 的行还高、上下都越出行边界；而且真正响应的是
+ * 滑块矩形外扩一圈，而不是视觉上那条轨道，实测手感偏上/偏出。这里打开
+ * ADV_HITTEST，把命中范围定为：
+ *   - 横向：整条滑块（轨道 + 两端各留 4 px）；
+ *   - 纵向：与其所在行完全对齐（不越出行上/下边界）。
+ */
+static void vol_slider_hit_cb(lv_event_t *e)
+{
+    lv_obj_t *slider = lv_event_get_target(e);
+    lv_hit_test_info_t *info = lv_event_get_hit_test_info(e);
+    if (slider == NULL || info == NULL) {
+        return;
+    }
+    lv_area_t a;
+    lv_obj_get_coords(slider, &a);
+    a.x1 -= 4;
+    a.x2 += 4;
+    lv_obj_t *row = lv_obj_get_parent(slider);
+    if (row != NULL) {
+        lv_area_t r;
+        lv_obj_get_coords(row, &r);
+        a.y1 = r.y1;
+        a.y2 = r.y2;
+    }
+    info->res = lv_area_is_point_on(&a, info->point, 0);
 }
 
 static void vol_slider_changed_cb(lv_event_t *e)
@@ -398,7 +430,11 @@ void ui_settings_create(lv_obj_t *parent)
         lv_obj_set_style_bg_color(s_vol_slider, lv_color_hex(UI_COLOR_INK), LV_PART_KNOB);
         lv_obj_set_style_bg_opa(s_vol_slider, LV_OPA_COVER, LV_PART_KNOB);
         lv_obj_set_style_radius(s_vol_slider, SET_SLIDER_H / 2, LV_PART_KNOB);
-        lv_obj_set_ext_click_area(s_vol_slider, 10); /* 行高只有 30，扩大触摸命中 */
+        /* 命中区由 vol_slider_hit_cb 精确限定到整条轨道 + 所在行高度；
+         * ext_click_area 只负责让 LVGL 把整行范围内的点送进 HIT_TEST。 */
+        lv_obj_add_flag(s_vol_slider, LV_OBJ_FLAG_ADV_HITTEST);
+        lv_obj_set_ext_click_area(s_vol_slider, 8);
+        lv_obj_add_event_cb(s_vol_slider, vol_slider_hit_cb, LV_EVENT_HIT_TEST, NULL);
         lv_obj_add_event_cb(s_vol_slider, vol_slider_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
         lv_obj_add_event_cb(s_vol_slider, vol_slider_released_cb, LV_EVENT_RELEASED, NULL);
         make_value(row, F_VOLUME, SET_VOL_VAL_X, SET_VOL_VAL_W);

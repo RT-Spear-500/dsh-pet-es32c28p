@@ -190,11 +190,21 @@ bool net_link_audio_push(const int16_t *samples, size_t count);
 bool net_link_audio_commit(uint32_t dur_ms);
 
 /**
- * @brief 开始一次新录音：作废上一句还没回来的识别结果。
+ * @brief 放弃当前录音：丢掉本地没发完的采样，并通知 bridge 丢弃这一句的录音。
+ *
+ * 唤醒自动录音在"没听到人声 / 太短"时会整句作废。如果什么都不告诉 bridge，
+ * 它那边的录音器会一直留着这半句，下一句的采样接在后面，最终把两次（甚至
+ * 三次）说的内容拼进同一个 WAV。所以作废必须显式发 `asr_cancel`。
+ */
+void net_link_audio_abort(void);
+
+/**
+ * @brief 开始一次新录音：分配新序号并通知 bridge 重置录音器。
  *
  * 识别是异步的，上一句的 asr_text 可能在用户已经开始说下一句时才回来。
- * 录音开始时调一次，设备会把"旧 utt"的结果（以及上一句没发完的音频）全部丢弃，
- * 从根上避免"显示上一次识别内容"。
+ * 录音开始时调一次：设备立即只期待新序号的结果、清掉上一句没发完的本地采样；
+ * net_task 会先发 `asr_begin{utt}`，bridge 据此重置录音器并作废旧结果。这样
+ * 即使上一句的 commit 还没发出去 / 被作废，两句话的音频也不会拼进同一个 WAV。
  */
 void net_link_audio_begin(void);
 

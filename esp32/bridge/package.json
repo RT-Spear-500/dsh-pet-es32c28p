@@ -10,7 +10,7 @@
   },
   "scripts": {
     "start": "node index.mjs",
-    "test": "node test/dispatch-dry-run.mjs && node test/dispatch-feedback.mjs && node test/tool-label.mjs && node test/frames-selfcheck.mjs && node test/audio-selfcheck.mjs && node test/security-check.mjs && node test/fake-device.mjs",
+    "test": "node test/dispatch-dry-run.mjs && node test/dispatch-feedback.mjs && node test/tool-label.mjs && node test/frames-selfcheck.mjs && node test/audio-selfcheck.mjs && node test/security-check.mjs && node test/fake-device.mjs && node test/voice-session.mjs",
     "test:device": "node test/fake-device.mjs",
     "test:dispatch": "node test/dispatch-dry-run.mjs",
     "test:feedback": "node test/dispatch-feedback.mjs",
