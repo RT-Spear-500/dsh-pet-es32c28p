@@ -58,6 +58,7 @@ bool show_hit;         /**< --show-hit：把宠物可点区画成虚线框（回
     uint32_t page_per_char_ms; /**< --page-per-char：每字毫秒，0 = 不按字数（默认 190 = 实测语速） */
     bool font_check;       /**< --font-check：只做中文字库自检然后退出 */
     bool picture;          /**< --picture：直接弹图片浮层（合成测试图，验证布局/遮挡/点击层） */
+    bool show_fps;         /**< --fps：打开 FPS 显示（状态栏预览） */
 } sim_options_t;
 
 /*────────────────────────────────────────────────────────────────────────────
@@ -118,6 +119,7 @@ static void print_usage(const char *argv0)
            "                       (zh = 40 chars -> two 14px lines; long = 164 chars -> 5 pages)\n"
            "  --mood <name>        idle|happy|thinking|working|sleeping\n"
            "  --ring <0..1000>     status ring permille (default 720)\n"
+           "  --fps                show FPS in the status bar\n"
            "  --font-check         verify CJK font coverage (cmap lookup) and exit\n"
            "\n"
            "Bubble paging timing (both modes; same policy bridge sends in welcome.ui):\n"
@@ -267,6 +269,8 @@ static int parse_args(int argc, char **argv, sim_options_t *opt)
                 return -1;
             }
             opt->ring = (int32_t)v;
+        } else if (strcmp(arg, "--fps") == 0) {
+            opt->show_fps = true;
         } else if (strcmp(arg, "--page-hold") == 0 && i + 1 < argc) {
             const long v = strtol(argv[++i], NULL, 10);
             if (v < 1500 || v > 60000) {
@@ -967,6 +971,9 @@ int main(int argc, char **argv)
     s_demo_mood = opt.mood;
     ui_set_mood(opt.mood);
     ui_set_status_ring(opt.ring);
+    if (opt.show_fps) {
+        ui_app_set_fps_enabled(true);
+    }
     ui_set_bubble_text(opt.bubble);
     if (opt.ptt_pressed) {
         ui_set_ptt_pressed(true);

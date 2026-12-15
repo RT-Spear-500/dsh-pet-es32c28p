@@ -36,28 +36,40 @@
  * 偏移 +17 是让角色脚底落在阴影带上（源画布底边比脚底低约 26px×k）。 */
 #define PET_GROUND_X (HAL_DISPLAY_WIDTH / 2)
 #define PET_GROUND_Y (SHADOW_Y + 17)
-#define MOOD_DOT_X 12
-#define MOOD_DOT_Y 10
-#define MOOD_DOT_SIZE 7
-#define MOOD_LABEL_X 24
-#define MOOD_LABEL_Y 5
 #define RING_ARC_WIDTH 4
 
-/* 右上角"声音"胶囊：点击 = 静音开关，长按 = 音量档位轮换。
- * **静音的唯一入口**就是它：静音是"被吵到时的第一反应"，必须可见；
- * 曾经也做成"长按宠物"的第二入口，但那和点击的按下/松开音效语义打架（详见 bring-up §7.4），
- * 已取消。24px 高在 320x240 上够点，且比 20px 更好按。 */
-#define SND_CHIP_W 62
-#define SND_CHIP_H 24
-#define SND_CHIP_X (HAL_DISPLAY_WIDTH - SND_CHIP_W - 8) /* 250 */
-#define SND_CHIP_Y 6
-
-/* 电量胶囊：舞台左上角、状态环上沿之外（mood 标签右侧到声音胶囊之间）。
- * 只读展示，不可点：电量没有可交互语义，点击热点留给宠物/空白。 */
+/* 状态栏：平时占据气泡带（y=8..54），把原本散在舞台左上/右上/舞台上沿的状态词、
+ * 电量、FPS、静音键收进同一条，空出舞台四周。气泡出现时整条让位（由
+ * ui_stage_set_status_visible 切换），只留静音键去舞台右上角。
+ * 面板 300×38 居中在 46 高的气泡带里，比气泡略矮，切换时不至于视觉跳动。 */
 #define BAT_CHIP_W 62
 #define BAT_CHIP_H 20
-#define BAT_CHIP_X 178
-#define BAT_CHIP_Y 2
+#define SND_CHIP_W 62
+#define SND_CHIP_H 24
+
+#define STATUS_W 300
+#define STATUS_H 38
+#define STATUS_X ((HAL_DISPLAY_WIDTH - STATUS_W) / 2)                    /* 10 */
+#define STATUS_Y (UI_BUBBLE_Y + (UI_BUBBLE_H - STATUS_H) / 2)            /* 12 */
+#define STATUS_MOOD_DOT_X 14
+#define STATUS_MOOD_DOT_Y ((STATUS_H - 7) / 2)                           /* 15 */
+#define STATUS_MOOD_DOT_SIZE 7
+#define STATUS_MOOD_LABEL_X 26
+#define STATUS_MOOD_LABEL_Y ((STATUS_H - 12) / 2)                        /* 13 */
+#define STATUS_BAT_X 102
+#define STATUS_BAT_Y ((STATUS_H - BAT_CHIP_H) / 2)                       /* 9 */
+#define STATUS_FPS_X 172
+#define STATUS_FPS_Y ((STATUS_H - 12) / 2)                               /* 13 */
+#define SND_CHIP_STATUS_X (STATUS_W - SND_CHIP_W - 8)                     /* 230 */
+#define SND_CHIP_STATUS_Y ((STATUS_H - SND_CHIP_H) / 2)                   /* 7 */
+/* 气泡显示时静音键退回舞台右上角（24px 高在 320x240 上够点）。 */
+#define SND_CHIP_STAGE_X (HAL_DISPLAY_WIDTH - SND_CHIP_W - 8)             /* 250 */
+#define SND_CHIP_STAGE_Y 6
+
+/* "声音"胶囊：点击 = 静音开关，长按 = 音量档位轮换。
+ * **静音的唯一入口**就是它：静音是"被吵到时的第一反应"，必须一直可见；
+ * 曾经也做成"长按宠物"的第二入口，但那和点击的按下/松开音效语义打架（详见 bring-up §7.4），
+ * 已取消。 */
 #define BAT_BODY_W 18
 #define BAT_BODY_H 9
 #define BAT_FILL_MAX 12
@@ -83,8 +95,11 @@ static bool s_nudge_busy;   /**< 触摸位移动画进行中（换帧兜底时�
 static ui_mood_t s_mood_current;     /**< 当前情绪：给板载指示灯等外部消费者读 */
 static lv_obj_t *s_mood_dot;
 static lv_obj_t *s_mood_label;
-static lv_obj_t *s_snd_chip;  /**< 右上角声音胶囊（点击静音 / 长按调音量） */
-static lv_obj_t *s_bat_chip;  /**< 左上角电量胶囊（无电池时隐藏） */
+static lv_obj_t *s_status_bar; /**< 气泡带里的状态栏：气泡不显示时展示状态词/电量/FPS/静音键 */
+static bool s_status_visible = true;
+static lv_obj_t *s_fps_label; /**< 状态栏里的 FPS（仅设置开启时显示） */
+static lv_obj_t *s_snd_chip;  /**< 声音胶囊（状态栏内；气泡显示时移到舞台右上角） */
+static lv_obj_t *s_bat_chip;  /**< 状态栏里的电量胶囊（无电池时隐藏） */
 static lv_obj_t *s_bat_fill;  /**< 电量胶囊里的电量条 */
 static lv_obj_t *s_bat_label; /**< 电量百分比文字 */
 static lv_obj_t *s_confirm_bar; /**< M5 确认条（派活/对话/算了），默认隐藏 */
@@ -530,12 +545,12 @@ static lv_obj_t *create_pet(lv_obj_t *parent)
     return pet;
 }
 
-/* 声音胶囊：圆角小药丸 + 一行文字。放在最上层（s_hit 之后创建）才能收到点击。 */
+/* 声音胶囊：圆角小药丸 + 一行文字。作为状态栏子对象创建；气泡显示时被移到舞台。 */
 static lv_obj_t *create_snd_chip(lv_obj_t *parent)
 {
     lv_obj_t *chip = lv_obj_create(parent);
     lv_obj_remove_style_all(chip);
-    lv_obj_set_pos(chip, SND_CHIP_X, SND_CHIP_Y);
+    lv_obj_set_pos(chip, SND_CHIP_STATUS_X, SND_CHIP_STATUS_Y);
     lv_obj_set_size(chip, SND_CHIP_W, SND_CHIP_H);
     lv_obj_set_style_bg_color(chip, lv_color_hex(UI_COLOR_PANEL), 0);
     lv_obj_set_style_bg_opa(chip, LV_OPA_70, 0);
@@ -565,7 +580,7 @@ static lv_obj_t *create_bat_chip(lv_obj_t *parent)
 {
     lv_obj_t *chip = lv_obj_create(parent);
     lv_obj_remove_style_all(chip);
-    lv_obj_set_pos(chip, BAT_CHIP_X, BAT_CHIP_Y);
+    lv_obj_set_pos(chip, STATUS_BAT_X, STATUS_BAT_Y);
     lv_obj_set_size(chip, BAT_CHIP_W, BAT_CHIP_H);
     lv_obj_set_style_bg_color(chip, lv_color_hex(UI_COLOR_PANEL), 0);
     lv_obj_set_style_bg_opa(chip, LV_OPA_70, 0);
@@ -739,6 +754,22 @@ bool ui_stage_confirm_visible(void)
     return s_confirm_bar != NULL && !lv_obj_has_flag(s_confirm_bar, LV_OBJ_FLAG_HIDDEN);
 }
 
+/* 气泡带里的状态栏：圆角半透明底板，和气泡同宽，居中在气泡带中。 */
+static lv_obj_t *create_status_bar(lv_obj_t *parent)
+{
+    lv_obj_t *bar = lv_obj_create(parent);
+    lv_obj_remove_style_all(bar);
+    lv_obj_set_pos(bar, STATUS_X, STATUS_Y);
+    lv_obj_set_size(bar, STATUS_W, STATUS_H);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(UI_COLOR_PANEL), 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_70, 0);
+    lv_obj_set_style_radius(bar, STATUS_H / 2, 0);
+    lv_obj_set_style_border_width(bar, 1, 0);
+    lv_obj_set_style_border_color(bar, lv_color_hex(UI_COLOR_LINE), 0);
+    lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    return bar;
+}
+
 void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *user)
 {
     if (s_stage != NULL || parent == NULL) {
@@ -759,6 +790,9 @@ void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *use
     /* 允许子对象溢出到舞台外：跳跃/高举类动画的精灵会高出舞台顶部，
      * 硬裁会把头顶切掉。溢出只覆盖到气泡下方的空白区，不影响布局。 */
     lv_obj_add_flag(s_stage, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+
+    /* 状态栏挂在根屏幕（与气泡同一层），盖在气泡带上方；气泡显示时整条隐藏。 */
+    s_status_bar = create_status_bar(parent);
 
     s_ring = create_ring(s_stage);
 
@@ -786,16 +820,16 @@ void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *use
     s_pet_hit.y2 = UI_STAGE_Y + PET_Y + PET_H + PET_HIT_PAD;
     hit_debug_refresh();
 
-    s_mood_dot = lv_obj_create(s_stage);
+    s_mood_dot = lv_obj_create(s_status_bar);
     lv_obj_remove_style_all(s_mood_dot);
     lv_obj_add_style(s_mood_dot, ui_style(UI_STYLE_MOOD_DOT), 0);
-    lv_obj_set_pos(s_mood_dot, MOOD_DOT_X, MOOD_DOT_Y);
-    lv_obj_set_size(s_mood_dot, MOOD_DOT_SIZE, MOOD_DOT_SIZE);
+    lv_obj_set_pos(s_mood_dot, STATUS_MOOD_DOT_X, STATUS_MOOD_DOT_Y);
+    lv_obj_set_size(s_mood_dot, STATUS_MOOD_DOT_SIZE, STATUS_MOOD_DOT_SIZE);
     lv_obj_remove_flag(s_mood_dot, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
-    s_mood_label = lv_label_create(s_stage);
+    s_mood_label = lv_label_create(s_status_bar);
     lv_obj_remove_style_all(s_mood_label);
-    lv_obj_set_pos(s_mood_label, MOOD_LABEL_X, MOOD_LABEL_Y);
+    lv_obj_set_pos(s_mood_label, STATUS_MOOD_LABEL_X, STATUS_MOOD_LABEL_Y);
     lv_obj_set_style_text_font(s_mood_label, ui_fonts.tiny, 0);
     lv_obj_set_style_text_color(s_mood_label, lv_color_hex(UI_COLOR_INK_FAINT), 0);
     lv_obj_set_style_text_letter_space(s_mood_label, 2, 0);
@@ -818,10 +852,20 @@ void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *use
     /* 长按不再兼职静音（见 bring-up §7.4）：按住再松手等同于点一下。 */
 
 
-    /* 声音胶囊放在命中层之后 → z 序最高，戳它不会被宠物抢走事件。 */
-    s_snd_chip = create_snd_chip(s_stage);
+    /* 状态栏里的 FPS（默认隐藏，设置页开启后显示），位置在电量与静音键之间。 */
+    s_fps_label = lv_label_create(s_status_bar);
+    lv_obj_remove_style_all(s_fps_label);
+    lv_obj_set_pos(s_fps_label, STATUS_FPS_X, STATUS_FPS_Y);
+    lv_obj_set_style_text_font(s_fps_label, ui_fonts.tiny, 0);
+    lv_obj_set_style_text_color(s_fps_label, lv_color_hex(UI_COLOR_INK_DIM), 0);
+    lv_obj_set_style_text_letter_space(s_fps_label, 1, 0);
+    lv_label_set_text(s_fps_label, "FPS --");
+    lv_obj_add_flag(s_fps_label, LV_OBJ_FLAG_HIDDEN);
+
+    /* 静音胶囊在状态栏里创建；气泡出现时由 ui_stage_set_status_visible 挪到舞台右上角。 */
+    s_snd_chip = create_snd_chip(s_status_bar);
     snd_chip_refresh();
-    s_bat_chip = create_bat_chip(s_stage);
+    s_bat_chip = create_bat_chip(s_status_bar);
     /* 确认条最后建：确认时它必须在最上层（连宠物都不该抢走"派活"的点击）。 */
     create_confirm_bar(s_stage);
 
@@ -832,6 +876,46 @@ void ui_stage_create(lv_obj_t *parent, void (*on_pet_tap)(void *user), void *use
 void ui_stage_refresh_audio(void)
 {
     snd_chip_refresh();
+}
+
+void ui_stage_set_status_visible(bool visible)
+{
+    if (s_status_bar == NULL || visible == s_status_visible) {
+        return;
+    }
+    s_status_visible = visible;
+    if (visible) {
+        lv_obj_remove_flag(s_status_bar, LV_OBJ_FLAG_HIDDEN);
+        if (s_snd_chip != NULL) {
+            lv_obj_set_parent(s_snd_chip, s_status_bar);
+            lv_obj_set_pos(s_snd_chip, SND_CHIP_STATUS_X, SND_CHIP_STATUS_Y);
+        }
+    } else {
+        /* 气泡占位置时状态栏整体让位；静音键是唯一必须常驻的控件，
+         * 退回舞台右上角，TTS 正响时也能一键静音。 */
+        if (s_snd_chip != NULL && s_stage != NULL) {
+            lv_obj_set_parent(s_snd_chip, s_stage);
+            lv_obj_set_pos(s_snd_chip, SND_CHIP_STAGE_X, SND_CHIP_STAGE_Y);
+        }
+        lv_obj_add_flag(s_status_bar, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void ui_stage_set_fps(bool enabled, int fps)
+{
+    if (s_fps_label == NULL) {
+        return;
+    }
+    if (!enabled) {
+        lv_obj_add_flag(s_fps_label, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    lv_obj_remove_flag(s_fps_label, LV_OBJ_FLAG_HIDDEN);
+    if (fps < 0) {
+        lv_label_set_text(s_fps_label, "FPS --");
+    } else {
+        lv_label_set_text_fmt(s_fps_label, "FPS %d", fps > 999 ? 999 : fps);
+    }
 }
 
 void ui_stage_set_mood(ui_mood_t mood)

@@ -62,6 +62,15 @@ void ui_stage_set_battery(bool valid, int percent);
 void ui_stage_refresh_audio(void);
 
 /**
+ * 状态栏显隐：气泡不显示时，状态词/电量/FPS/静音键统一排在气泡带；
+ * 气泡出现时整条状态栏让位，只把静音键移到舞台右上角，保证 TTS 期间仍能一键静音。
+ */
+void ui_stage_set_status_visible(bool visible);
+
+/** FPS 显示：开启时显示在状态栏；fps < 0 表示还没测出（显示 "FPS --"）。 */
+void ui_stage_set_fps(bool enabled, int fps);
+
+/**
  * 调试用：把宠物可点区画成虚线框（默认关）。
  *
  * 只给 PC 模拟器（`--show-hit`）和 bring-up 排查用：320×240 上"哪儿能点、热区有没有

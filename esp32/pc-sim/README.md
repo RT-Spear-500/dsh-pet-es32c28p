@@ -92,9 +92,10 @@ cd esp32\pc-sim
 | `--shot <path>` | 截图并退出；扩展名 `.png`（推荐）或 `.ppm` |
 | `--frames N` | 截图前渲染帧数，默认 90，每帧 16ms |
 | `--dock` | 截图前打开 Dock |
-| `--bubble <text>` | 初始气泡文本（M0 仅 ASCII） |
+| `--bubble <text>` | 初始气泡文本（M0 仅 ASCII）；传空串可看气泡位置的状态栏 |
 | `--mood <name>` | `idle` / `happy` / `thinking` / `working` / `sleeping` |
 | `--ring <0..1000>` | 状态环千分比，默认 720 |
+| `--fps` | 打开 FPS 显示（验证状态栏里的 `FPS nn` 排布） |
 | `--ptt` | 启动即按住 PTT（视觉验证） |
 | `--demo-swipe` | 注入一次「底部上滑」合成事件 |
 | `--picture` | 弹出图片浮层（合成 220×220 测试图；真机图来自 JPEG 解码，模拟器无 tjpgd） |

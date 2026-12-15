@@ -609,6 +609,36 @@ static bool handle_line(char *line)
             }
             return false;
         }
+        if (strcmp(cmd->valuestring, "ui") == 0) {
+            /* 状态栏/状态环验收：ring 是当前环的千分比（录音电平 / FPS / 电量仲裁后的值），
+             * fps=-1 表示 FPS 显示关闭或还没测满 1 s。 */
+            int32_t ring = -1;
+            int fps = -1;
+            int percent = 0;
+            bool valid = false;
+            app_debug_ui_status(&ring, &fps, &percent, &valid);
+            char line[128];
+            snprintf(line, sizeof(line),
+                     "PROV:UI {\"ring\":%ld,\"fps\":%d,\"batValid\":%d,\"batPercent\":%d}",
+                     (long)ring, fps, valid ? 1 : 0, percent);
+            cJSON_Delete(root);
+            reply(line);
+            return false;
+        }
+        if (strcmp(cmd->valuestring, "fps") == 0) {
+            /* 打开/关闭状态栏 FPS 显示（同时落盘 NVS fps）。例：{"cmd":"fps","on":1} */
+            const cJSON *ov = cJSON_GetObjectItemCaseSensitive(root, "on");
+            const bool on = cJSON_IsTrue(ov) ||
+                            (cJSON_IsNumber(ov) && ov->valuedouble != 0);
+            cJSON_Delete(root);
+            app_settings_set_show_fps(on);
+            app_debug_request_settings_save();
+            app_debug_request_fps(on);
+            char line[48];
+            snprintf(line, sizeof(line), "PROV:FPS {\"on\":%d}", on ? 1 : 0);
+            reply(line);
+            return false;
+        }
         if (strcmp(cmd->valuestring, "asr") == 0) {
             /* 调试/自动化：注入一条"识别完成"事件（走真实语音事件队列）→ 设备
              * 像真识别一样把文本上屏并弹出「派活/对话/算了」确认条。 */

@@ -620,3 +620,8 @@ bool ui_bubble_is_typing(void)
     /* 分页台词在"打完一页等翻页"时也还没展示完，所以看 s_done 而不是打字机状态。 */
     return s_len > 0 && !s_done;
 }
+
+bool ui_bubble_visible(void)
+{
+    return s_root != NULL && !lv_obj_has_flag(s_root, LV_OBJ_FLAG_HIDDEN);
+}

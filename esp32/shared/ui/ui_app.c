@@ -56,7 +56,6 @@ static lv_indev_t *s_indev;
 static lv_obj_t *s_screen;
 static ui_app_cbs_t s_cbs;
 static bool s_inited;
-static lv_obj_t *s_fps_label;
 static bool s_fps_enabled;
 static uint32_t s_fps_window_start_ms;
 static uint32_t s_fps_refresh_count;
@@ -336,17 +335,8 @@ int ui_app_init(void)
     ui_bubble_create(s_screen);
     ui_stage_create(s_screen, stage_on_pet_tap, NULL);
     ui_stage_set_notice_cb(stage_on_notice, NULL);
-    s_fps_label = lv_label_create(s_screen);
-    lv_obj_remove_style_all(s_fps_label);
-    lv_obj_set_pos(s_fps_label, 80, UI_STAGE_Y + 5);
-    lv_obj_set_style_text_font(s_fps_label, ui_fonts.tiny, 0);
-    lv_obj_set_style_text_color(s_fps_label, lv_color_hex(UI_COLOR_INK_FAINT), 0);
-    lv_obj_set_style_bg_opa(s_fps_label, LV_OPA_TRANSP, 0);
-    lv_obj_clear_flag(s_fps_label, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_label_set_text(s_fps_label, "FPS --");
-    if (!s_fps_enabled) {
-        lv_obj_add_flag(s_fps_label, LV_OBJ_FLAG_HIDDEN);
-    }
+    /* FPS 文本并在状态栏里（ui_stage 管理）：舞台右上角不再单独挂标签。 */
+    ui_stage_set_fps(s_fps_enabled, -1);
     s_fps_window_start_ms = dsh_hal_ticks_ms();
     {
         ui_bar_cbs_t bar_cbs = {
@@ -396,7 +386,11 @@ void ui_app_tick(void)
     }
     (void)lv_timer_handler();
 
-    if (s_fps_enabled && s_fps_label != NULL) {
+    /* 气泡显示时状态栏整条让位（静音键由 ui_stage 挪到舞台右上角）；
+     * 气泡收起后状态词/电量/FPS 再回来。 */
+    ui_stage_set_status_visible(!ui_bubble_visible());
+
+    if (s_fps_enabled) {
         const uint32_t now = dsh_hal_ticks_ms();
         const uint32_t elapsed = now - s_fps_window_start_ms;
         if (elapsed >= 1000U) {
@@ -405,7 +399,7 @@ void ui_app_tick(void)
             s_fps_window_start_ms = now;
             if (fps != s_fps_displayed) {
                 s_fps_displayed = fps;
-                lv_label_set_text_fmt(s_fps_label, "FPS %lu", (unsigned long)fps);
+                ui_stage_set_fps(true, (int)(fps > 999U ? 999U : fps));
             }
         }
     }
@@ -413,21 +407,22 @@ void ui_app_tick(void)
 
 void ui_app_set_fps_enabled(bool enabled)
 {
-    if (s_fps_enabled == enabled && s_fps_label != NULL) {
+    if (s_fps_enabled == enabled) {
         return;
     }
     s_fps_enabled = enabled;
     s_fps_refresh_count = 0;
     s_fps_window_start_ms = dsh_hal_ticks_ms();
     s_fps_displayed = UINT32_MAX;
-    if (s_fps_label != NULL) {
-        if (enabled) {
-            lv_label_set_text(s_fps_label, "FPS --");
-            lv_obj_remove_flag(s_fps_label, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(s_fps_label, LV_OBJ_FLAG_HIDDEN);
-        }
+    ui_stage_set_fps(enabled, -1);
+}
+
+int ui_app_get_fps(void)
+{
+    if (!s_fps_enabled || s_fps_displayed == UINT32_MAX) {
+        return -1;
     }
+    return (int)s_fps_displayed;
 }
 
 void ui_app_render_now(void)

@@ -42,6 +42,20 @@ void app_debug_inject_confirm(int action);
 void app_debug_request_deep_sleep(int timer_s);
 
 /**
+ * @brief 读当前 UI 状态（串口 `{"cmd":"ui"}` 用）：状态环值、FPS、电量。
+ *
+ * 状态环现在按「录音电平 > FPS > 电量 > 默认 720‰」仲裁，验收时不用猜
+ * 环画的是哪一个来源：ring 值 + fps(-1=未测出) + 电量一起返回。
+ */
+void app_debug_ui_status(int32_t *ring, int *fps, int *bat_percent, bool *bat_valid);
+
+/** 请求在 LVGL 任务里切换 FPS 显示（串口 `{"cmd":"fps","on":1}` 用）。 */
+void app_debug_request_fps(bool on);
+
+/** 取走 FPS 显示切换请求（LVGL 任务每拍调用）。 */
+bool app_debug_take_fps(bool *on);
+
+/**
  * @brief 取走"请求深睡"标志（LVGL 任务每拍调用）。
  *
  * @param[out] out_timer_s 验收用定时唤醒秒数（0 = 只认触摸唤醒）

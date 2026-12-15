@@ -44,6 +44,9 @@ void ui_bubble_clear(void);
 /** 台词是否还在推进（打字机或分页翻页中；全部展示完为 false，测试/演示用）。 */
 bool ui_bubble_is_typing(void);
 
+/** 气泡框当前是否可见（有台词时 true）。状态栏据此在气泡位置与舞台右上角之间切换。 */
+bool ui_bubble_visible(void);
+
 #ifdef __cplusplus
 }
 #endif

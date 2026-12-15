@@ -539,7 +539,6 @@ static void on_ptt_press(void *user) {
     net_link_audio_begin();
     bubble_show("我在听…松开结束", BUBBLE_SRC_LOCAL);
     ui_set_mood(UI_MOOD_THINKING);
-    ui_set_status_ring(0);
     /* 让唤醒监听先停下：两边不能同时读同一个 I2S DMA。voice_task 开录前还会
      * 再 park_wait 确认一次，这里只是尽早发暂停请求、少抢几帧。 */
     wake_word_pause();
@@ -553,7 +552,6 @@ static void on_ptt_release(void *user) {
     }
     s_rec_stop = true;
     bubble_show("识别中…", BUBBLE_SRC_LOCAL);
-    ui_set_status_ring(1000);
 }
 
 /** 唤醒命中后自动开录（不用按住）；失败时把麦克风还给监听。 */
@@ -600,7 +598,6 @@ static void handle_wake_event(int32_t cmd, int32_t prob) {
     dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE);
     bubble_show("我在听…说完停一下", BUBBLE_SRC_LOCAL);
     ui_set_mood(UI_MOOD_THINKING);
-    ui_set_status_ring(0);
     voice_start_auto();
 }
 
@@ -641,7 +638,6 @@ static void menu_play(const local_anim_t *anim, bool loop, const char *hint) {
         return;
     }
     s_sleep_pose = false;
-    ui_set_status_ring(0);
     if (hint != NULL && hint[0] != '\0') {
         bubble_show(hint, BUBBLE_SRC_LOCAL);
     }
@@ -663,7 +659,6 @@ static void menu_sleep(void) {
     s_sleep_pose = true;
     s_sleep_pose_ms = app_now_ms();
     ui_set_mood(UI_MOOD_SLEEPING); /* 状态灯也跟着变成 SLEEPING（全黑，见 led_status） */
-    ui_set_status_ring(0);
     if (start != NULL) {
         /* 先躺下，播完直接接循环 —— 中间不回落待机（否则会先站起来再躺下）。 */
         local_play_start_override(start->name, 0, false);
@@ -986,7 +981,6 @@ static void handle_voice_event(const net_voice_event_t *ev) {
          * 确认与否交给底部三个按钮表达，气泡不需要再加装饰。 */
         bubble_show(s_pending_asr, BUBBLE_SRC_LOCAL);
         ui_set_mood(UI_MOOD_THINKING);
-        ui_set_status_ring(0);
         ui_stage_show_confirm(s_pending_asr);
         ESP_LOGI(TAG, "[voice] 识别结果：%s（等待确认：派活/对话/算了）", s_pending_asr);
     } else if (ev->type == NET_VOICE_ASR_FAIL) {
@@ -1002,7 +996,6 @@ static void handle_voice_event(const net_voice_event_t *ev) {
         s_pending_asr[0] = '\0';
         bubble_show(line, BUBBLE_SRC_LOCAL);
         ui_set_mood(UI_MOOD_IDLE);
-        ui_set_status_ring(720);
         ESP_LOGW(TAG, "[voice] 识别失败：%s", ev->text);
     } else if (ev->type == NET_VOICE_TASK) {
         switch (ev->phase) {
@@ -1017,7 +1010,6 @@ static void handle_voice_event(const net_voice_event_t *ev) {
             case NET_TASK_DONE:
                 ui_set_mood(UI_MOOD_HAPPY);
                 bubble_show(ev->text[0] ? ev->text : "做完了", BUBBLE_SRC_LOCAL);
-                ui_set_status_ring(1000);
                 dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE);
                 break;
             case NET_TASK_NEED_CONFIRM:
@@ -1051,7 +1043,6 @@ static void on_confirm(ui_confirm_action_t action, void *user) {
     } else if (action == UI_CONFIRM_CHAT) {
         /* 只聊天不派活：把识别文本原样发给 DSH /chat（M7.16 从 Dock 菜单移到确认条）。
          * 聊天词错一个字没有代价，所以不需要先行开关，结果出来再选即可。 */
-        ui_set_status_ring(720);
         if (net_link_send_chat(s_pending_asr)) {
             bubble_show("发去聊天了…", BUBBLE_SRC_LOCAL);
             ui_set_mood(UI_MOOD_THINKING);
@@ -1078,6 +1069,7 @@ static void on_confirm(ui_confirm_action_t action, void *user) {
 static volatile int s_debug_confirm;
 static volatile int s_debug_deep_sleep; /* 0 = 无请求；否则为验收定时唤醒秒数（可 0） */
 static volatile bool s_debug_save_settings;
+static volatile int8_t s_debug_fps = -1; /* -1 = 无请求；0/1 = 关闭/打开 FPS 显示 */
 
 bool app_debug_inject_asr(const char *text) { return net_link_debug_asr_text(text); }
 
@@ -1111,6 +1103,20 @@ bool app_debug_take_settings_save(void)
         return false;
     }
     s_debug_save_settings = false;
+    return true;
+}
+
+void app_debug_request_fps(bool on) { s_debug_fps = on ? 1 : 0; }
+
+bool app_debug_take_fps(bool *on)
+{
+    if (s_debug_fps < 0) {
+        return false;
+    }
+    if (on != NULL) {
+        *on = s_debug_fps != 0;
+    }
+    s_debug_fps = -1;
     return true;
 }
 
@@ -1319,6 +1325,8 @@ static uint32_t s_batt_next_ms;
 static uint32_t s_batt_log_next_ms;
 static uint32_t s_batt_warned_ms;
 static uint8_t s_batt_low_streak;
+static bool s_batt_valid;   /**< 最近一次电池读数是否有效（状态环电量显示用） */
+static int s_batt_percent;  /**< 最近一次电量百分比 */
 static bool s_power_off_started;
 
 /**
@@ -1462,7 +1470,9 @@ static void battery_tick(void) {
     int mv = 0;
     int percent = 0;
     const bool batt_valid = bsp_battery_read(&mv, &percent);
-    /* 舞台左上角电量胶囊：无电池（USB 供电）时隐藏，是正常态。 */
+    s_batt_valid = batt_valid;
+    s_batt_percent = percent;
+    /* 状态栏里的电量胶囊：无电池（USB 供电）时隐藏，是正常态。 */
     ui_stage_set_battery(batt_valid, percent);
     if (!batt_valid) {
         s_batt_low_streak = 0;
@@ -1491,6 +1501,56 @@ static void battery_tick(void) {
         snprintf(line, sizeof(line), "电量低（%d%%），该充电了", percent);
         bubble_show(line, BUBBLE_SRC_LOCAL);
         ESP_LOGW(TAG, "[bat] 电量低：%d%%（%d mV）", percent, mv);
+    }
+}
+
+/** 状态环统一仲裁（LVGL 每拍调用，只在数值变化时真正写 LVGL）。
+ *
+ * 优先级：录音电平 > FPS 显示（设置开启时，30 fps 满弧）> 剩余电量 > 默认 2/3 弧。
+ * 录音电平来自 16 bit PCM 峰值；正常说话峰值约 30~150‰，直接画环只会动一小格，
+ * 所以 ×5 映射（正常说话 150~750‰，200‰ 以上满弧），让整圈都参与电平指示。 */
+static int32_t s_ring_value = -1;
+static void status_ring_update(void)
+{
+    int32_t v;
+    if (s_rec_active) {
+        const int32_t level = s_rec_level > 0 ? s_rec_level : 0;
+        v = level * 5;
+        if (v > 1000) {
+            v = 1000;
+        }
+    } else {
+        const int fps = ui_app_get_fps();
+        if (fps >= 0) {
+            v = (int32_t)fps * 1000 / 30;
+            if (v > 1000) {
+                v = 1000;
+            }
+        } else if (s_batt_valid) {
+            v = s_batt_percent * 10;
+        } else {
+            v = 720;
+        }
+    }
+    if (v != s_ring_value) {
+        s_ring_value = v;
+        ui_set_status_ring(v);
+    }
+}
+
+void app_debug_ui_status(int32_t *ring, int *fps, int *bat_percent, bool *bat_valid)
+{
+    if (ring != NULL) {
+        *ring = s_ring_value;
+    }
+    if (fps != NULL) {
+        *fps = ui_app_get_fps();
+    }
+    if (bat_percent != NULL) {
+        *bat_percent = s_batt_percent;
+    }
+    if (bat_valid != NULL) {
+        *bat_valid = s_batt_valid;
     }
 }
 
@@ -1603,6 +1663,10 @@ static void lvgl_task(void *arg) {
     net_link_state_t last_state = NET_LINK_IDLE;
 
     for (;;) {
+        bool fps_on = false;
+        if (app_debug_take_fps(&fps_on)) {
+            ui_app_set_fps_enabled(fps_on); /* 串口切 FPS 显示：只能在 LVGL 任务里动控件 */
+        }
         ui_app_tick();
 
         /* 背光省电分级：无触摸 → 降亮度 → 关背光；触摸/语音自动唤醒（见 power_mgr）。
@@ -1869,9 +1933,8 @@ static void lvgl_task(void *arg) {
             }
         }
 
-        /* 录音中：状态环当电平表用，气泡显示已录时长（每 15 拍≈450 ms 刷一次文字）。 */
+        /* 录音中：气泡显示已录时长（每 15 拍≈450 ms 刷一次文字）。 */
         if (s_rec_active) {
-            ui_set_status_ring(s_rec_level * 1000 / 1000 > 0 ? s_rec_level : 0);
             if ((ticks % 15) == 0) {
                 char line[64];
                 snprintf(line, sizeof(line), "我在听…%u.%us", (unsigned)(s_rec_ms / 1000),
@@ -1879,6 +1942,7 @@ static void lvgl_task(void *arg) {
                 bubble_show(line, BUBBLE_SRC_LOCAL);
             }
         }
+        status_ring_update();
 
         /* 唤醒后没人说话：voice_task 置位，这里在 LVGL 上下文里提示一次。 */
         if (s_voice_no_speech != 0) {
