@@ -108,9 +108,6 @@ static void wifi_maybe_rotate_mac(void);
 
 static volatile bool s_started;
 static volatile bool s_wifi_got_ip;
-/** 时钟待机：请求 net_task 收尾、停 WiFi（退出待机走重启，不需要恢复网络）。 */
-static volatile bool s_suspend_req;
-static volatile bool s_net_parked;
 
 /** 供 UI 取用的一条待显示台词（由 `say` / `state.pet.say` 写入，UI 取走后清空）。 */
 static portMUX_TYPE s_say_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -577,9 +574,6 @@ static uint32_t s_wifi_fail_count;
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
     (void)arg;
-    if (s_suspend_req) {
-        return; /* 时钟待机主动停 WiFi：不再重连/上报状态 */
-    }
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         /* 【必须在 esp_wifi_connect() 之前】把省电模式关掉。
          *
@@ -1658,9 +1652,6 @@ static void handle_text(const char *json, int len) {
 
 /** 连接一次 WS 并跑会话循环，直到断开。返回时 s_ws 已释放。 */
 static void ws_session_once(void) {
-    if (s_suspend_req) {
-        return;
-    }
     esp_transport_handle_t tcp = esp_transport_tcp_init();
     if (tcp == NULL) {
         return;
@@ -1697,9 +1688,6 @@ static void ws_session_once(void) {
 
     char buf[WS_BUF_SIZE];
     for (;;) {
-        if (s_suspend_req) {
-            break;
-        }
         const int64_t now_us = esp_timer_get_time();
 
         /* 录音上行期间临时关闭 WiFi 省电：MIN_MODEM 下 TCP RTT 实测可到 180~250 ms，
@@ -1864,16 +1852,9 @@ static void ws_session_once(void) {
 static void net_task(void *arg) {
     (void)arg;
     for (;;) {
-        if (s_suspend_req) {
-            s_net_parked = true;
-            vTaskDelete(NULL);
-            return;
-        }
         if (!s_wifi_got_ip) {
             s_status.state = NET_LINK_WIFI;
-            for (int i = 0; i < 5 && !s_suspend_req; i++) {
-                vTaskDelay(pdMS_TO_TICKS(100));
-            }
+            vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
 
@@ -1884,10 +1865,7 @@ static void net_task(void *arg) {
         }
 
         ws_session_once();
-        /* 退避，别把 bridge 打爆；拆成 100 ms 片以便时钟待机请求能及时收尾。 */
-        for (int i = 0; i < 20 && !s_suspend_req; i++) {
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
+        vTaskDelay(pdMS_TO_TICKS(2000)); /* 退避，别把 bridge 打爆 */
     }
 }
 
@@ -2091,35 +2069,4 @@ esp_err_t net_link_start(void) {
     ESP_LOGI(TAG, "网络任务已启动（Core%d, prio %d, 栈 %d）", NET_TASK_CORE, NET_TASK_PRIO,
              NET_TASK_STACK);
     return ESP_OK;
-}
-
-/**
- * 停止网络任务与 WiFi 射频（时钟待机用；退出待机走整机重启，不在这里恢复）。
- *
- * 先让 net_task 自己退出（最多等 7.5 s：覆盖它正在 ws connect 的 6 s 超时），
- * 再从 LVGL 任务停 WiFi。之后 AP 断连、软件定时器与射频都关掉，只剩时钟。
- */
-void net_link_suspend(void) {
-    if (!s_started || s_suspend_req) {
-        return;
-    }
-    s_suspend_req = true;
-    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(7500);
-    while (!s_net_parked && xTaskGetTickCount() < deadline) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    if (!s_net_parked) {
-        ESP_LOGW(TAG, "net_task 未在超时内停下，仍继续关闭 WiFi");
-    }
-    const esp_err_t stop_err = esp_wifi_stop();
-    const esp_err_t deinit_err = (stop_err == ESP_OK) ? esp_wifi_deinit() : ESP_FAIL;
-    s_wifi_started = false;
-    s_wifi_got_ip = false;
-    s_status.state = NET_LINK_IDLE;
-    s_status.wifi_connected = false;
-    s_status.ws_connected = false;
-    s_status.ip[0] = '\0';
-    ESP_LOGW(TAG, "网络已关闭（时钟待机）：wifi_stop=%s wifi_deinit=%s%s",
-             esp_err_to_name(stop_err), esp_err_to_name(deinit_err),
-             s_net_parked ? "" : "（net_task 未确认退出）");
 }

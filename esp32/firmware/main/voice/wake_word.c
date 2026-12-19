@@ -66,7 +66,7 @@ static volatile bool s_ready;    /**< 模型加载完成、可开始监听 */
 static volatile bool s_pause_req; /**< 请求让出麦克风 */
 static volatile bool s_parked;    /**< 已让出：RX 关着、不在 read */
 static volatile bool s_rx_open;   /**< 本模块当前持有 RX */
-static volatile bool s_stop_req;  /**< 时钟待机：永久停止监听并释放 RX */
+static volatile bool s_stop_req;  /**< 关机前：永久停止监听并释放 RX */
 static volatile bool s_stopped;   /**< 监听任务已退出 */
 static volatile bool s_clean_req; /**< 录音结束：请求 wake 任务 clean 模型（串行访问 MultiNet） */
 static volatile uint32_t s_hits;
@@ -390,9 +390,9 @@ void wake_word_shutdown(void)
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     if (s_stopped) {
-        ESP_LOGI(TAG, "唤醒监听已停止（时钟待机：麦克风 RX 已关）");
+        ESP_LOGI(TAG, "唤醒监听已停止（关机前：麦克风 RX 已关）");
     } else {
-        ESP_LOGW(TAG, "唤醒监听未在 2 s 内退出（时钟待机继续，下一步会关 I2S）");
+        ESP_LOGW(TAG, "唤醒监听未在 2 s 内退出（关机继续，下一步会关 I2S）");
     }
 }
 

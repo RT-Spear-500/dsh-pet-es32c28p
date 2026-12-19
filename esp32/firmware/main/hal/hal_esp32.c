@@ -39,12 +39,12 @@
 static const char *TAG = "hal";
 
 /**
- * 墙钟基准放 RTC 内存：深度睡眠/时钟待机/软重启后 RTC 慢时钟仍在走，
+ * 墙钟基准放 RTC 内存：深度睡眠（关机）/软重启后 RTC 慢时钟仍在走，
  * 所以醒来不用等 bridge 握手就能先显示正确时间；bridge 连接后用 welcome.time
  * 重新校准（每 5 分钟 bridge 还会推一条 time 兜住慢时钟漂移）。
  */
 /* 用 RTC_NOINIT：RTC_DATA_ATTR 会在每次正常启动（含 esp_restart）被启动代码
- * 重新初始化为 0，只有 deep sleep 唤醒才保留；时钟待机退出走的是软重启。 */
+ * 重新初始化为 0，只有 deep sleep 唤醒才保留；这里要跨关机（真 deep sleep）保持。 */
 #define RTC_TIME_MAGIC 0x4453485F54494D45ULL /* "DSH_TIME" */
 static RTC_NOINIT_ATTR uint64_t s_rtc_time_magic;
 static RTC_NOINIT_ATTR int64_t s_rtc_unix_ms;

@@ -74,13 +74,6 @@ typedef struct net_link_status {
  */
 esp_err_t net_link_start(void);
 
-/**
- * @brief 停止 net_task 与 WiFi 射频（时钟待机用）。
- *
- * 单向操作：退出时钟待机走整机重启重新初始化网络。未启动网络时为空操作。
- */
-void net_link_suspend(void);
-
 /** @brief 拷一份当前链路状态（可从任意任务调用）。 */
 void net_link_get_status(net_link_status_t *out);
 

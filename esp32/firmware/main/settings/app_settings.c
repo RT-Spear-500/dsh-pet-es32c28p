@@ -22,7 +22,7 @@ static const char *TAG = "cfg";
 #define CFG_KEY_WIPS "wips"
 #define CFG_KEY_BDIV "bdiv"
 #define CFG_KEY_IDLEAN "idlean" /* 待机小动作开关（第 18 批） */
-#define CFG_KEY_SLEEP "slp_s"   /* 息屏后自动进时钟待机的秒数（0 = 关，第 32 批；第 37 批起为时钟待机） */
+#define CFG_KEY_SLEEP "slp_s"   /* 息屏后自动关机的秒数（0 = 关，第 32 批深睡；第 38 批起为真关机） */
 #define CFG_KEY_FPS "fps"       /* 舞台 FPS 显示开关 */
 #define CFG_KEY_VALID "ok"
 

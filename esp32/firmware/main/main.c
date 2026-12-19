@@ -20,6 +20,7 @@
 #include "bsp/bsp_battery.h"
 #include "bsp/bsp_display.h"
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
@@ -38,7 +39,6 @@
 #include "idle_anim.h"
 #include "power/power_mgr.h"
 #include "power/deep_sleep.h"
-#include "power/clock_sleep.h"
 #include "assets/local_play.h"
 #include "pet_menu.h"
 #include "app_debug.h"
@@ -418,7 +418,7 @@ static void on_settings_action(ui_set_action_t action, int delta, void *user)
             }
             break;
         case UI_SET_SLEEP: {
-            /* 轮换当前息屏档位允许的深睡时间（候选始终不短于息屏时间）。 */
+            /* 轮换当前息屏档位允许的自动关机时间（候选不短于息屏时间）。 */
             const int n = app_settings_sleep_step_count();
             int idx = 0;
             for (int i = 0; i < n; i++) {
@@ -432,11 +432,11 @@ static void on_settings_action(ui_set_action_t action, int delta, void *user)
                 changed = true;
                 char note[64];
                 if (next == 0) {
-                    snprintf(note, sizeof(note), "深度睡眠：关");
+                    snprintf(note, sizeof(note), "自动关机：关");
                 } else if (next < 3600) {
-                    snprintf(note, sizeof(note), "深度睡眠：息屏 %d 分钟后", next / 60);
+                    snprintf(note, sizeof(note), "自动关机：息屏 %d 分钟后", next / 60);
                 } else {
-                    snprintf(note, sizeof(note), "深度睡眠：息屏 %d 小时后", next / 3600);
+                    snprintf(note, sizeof(note), "自动关机：息屏 %d 小时后", next / 3600);
                 }
                 bubble_show(note, BUBBLE_SRC_LOCAL);
             }
@@ -1670,17 +1670,34 @@ void app_debug_ui_status(int32_t *ring, int *fps, int *bat_percent, bool *bat_va
 }
 
 /*────────────────────────────────────────────────────────────────────────────
- * 第 32 批起 · 深度睡眠档位；第 37 批改成「低功耗时钟待机」
+ * 第 32 批起 · 深度睡眠档位；第 38 批改成「自动关机」（真 deep sleep）
  *
- * 旧实现（真 deep sleep）会把屏幕全灭、唤醒=整机重启，待机时没有时钟可看。现在
- * 息屏满 N 分钟（默认 15 分钟，设置页可关）且电池有效时进入时钟待机：
- *   - 关闭 WiFi 射频 / 状态灯 / TF 卡 / 音频 / 唤醒词；
- *   - 屏幕只保留大字时钟（12% 背光），其余时间 CPU 走 light sleep；
- *   - 触摸 INT(GPIO17) 或 BOOT(GPIO0) 低电平唤醒 → 重启回正常模式；BOOT 松开后才重启，
- *     避免拉低 GPIO0 复位进下载模式；整点用 RTC 定时器醒一下刷新分钟。
- * 真 deep sleep（无唤醒源）只保留给低电安全关机 `power_off_graceful()`。
+ * 熄屏满 N 分钟（默认 15 分钟，设置页可关）且电池有效、不忙时进入关机：
+ *   - 落盘、停播放、卸 TF、关音频/唤醒词/背光/状态灯；
+ *   - 触摸 RST 拉低 hold（FT6336G 进复位省电）、PA 高 hold、BOOT(GPIO0) EXT1 低唤醒；
+ *   - 真 deep sleep：CPU/WiFi/屏幕全停，只留 RTC 域走时（墙钟基准 RTC_NOINIT；
+ *     唤醒后即使还没连上 bridge，UI 底部时钟也正确）；唤醒源只有 BOOT 键
+ *     （串口 sleep 的 timer=N 验收定时器除外）。
+ * 低电安全关机 `power_off_graceful()` 仍直接深睡、无唤醒源。
  *──────────────────────────────────────────────────────────────────────────*/
 static uint32_t s_screen_off_since_ms;
+
+/** 真正关机：清理 → 关外设 → 进 deep sleep（不返回）。 */
+static void power_off_now(const char *why, uint32_t timer_s)
+{
+    ESP_LOGW(TAG, "[sleep] %s → 自动关机（深度睡眠，BOOT 唤醒）", why);
+    app_settings_save();
+    audio_out_stream_reset();
+    local_play_stop_wait(400);
+    (void)local_assets_reload(); /* 释放 TF 卡上可能开着的 FILE* */
+    sd_card_unmount();           /* 卸载 FATFS，避免关机后文件系统脏 */
+    wake_word_shutdown();        /* 停唤醒任务 + 关 RX（也避免音频任务抢 I2S） */
+    audio_out_suspend();         /* 关功放/I2S/codec */
+    led_status_set_level(LED_LEVEL_OFF);
+    dsh_hal_led_set(0, 0, 0);
+    bsp_display_set_brightness(0);
+    deep_sleep_enter(why, timer_s);
+}
 
 static void deep_sleep_tick(void)
 {
@@ -1690,7 +1707,7 @@ static void deep_sleep_tick(void)
     }
     int test_timer_s = 0;
     if (app_debug_take_deep_sleep(&test_timer_s)) {
-        clock_sleep_enter("串口调试请求", (uint32_t)test_timer_s);
+        power_off_now("串口调试请求", (uint32_t)test_timer_s);
     }
     const app_settings_t *cfg = app_settings_get();
     if (cfg->sleep_after_s == 0U) {
@@ -1716,11 +1733,11 @@ static void deep_sleep_tick(void)
     const uint32_t now = app_now_ms();
     if (s_screen_off_since_ms == 0U) {
         s_screen_off_since_ms = (now != 0U) ? now : 1U;
-        ESP_LOGI(TAG, "[sleep] 息屏计时开始（%u s 后深睡）", (unsigned)cfg->sleep_after_s);
+        ESP_LOGI(TAG, "[sleep] 息屏计时开始（%u s 后自动关机）", (unsigned)cfg->sleep_after_s);
         return;
     }
     if ((uint32_t)(now - s_screen_off_since_ms) >= (uint32_t)cfg->sleep_after_s * 1000U) {
-        clock_sleep_enter("息屏超时", 0);
+        power_off_now("息屏超时", 0);
     }
 }
 
@@ -2127,18 +2144,11 @@ void app_main(void) {
         }
         ESP_LOGW(TAG, "本次启动复位原因：%s（esp_reset_reason=%d）", why, (int)rr);
     }
-    /* 深睡唤醒：ESP_RST_DEEPSLEEP 只说明"从深睡回来"，具体是触摸还是其它 EXT1
-     * 源要看 esp_sleep_get_ext1_wakeup_status()。这里只读一次并缓存，后面 UI
-     * 起来后用它决定要不要打招呼。 */
+    /* 关机唤醒：ESP_RST_DEEPSLEEP 只说明"从深睡回来"，具体是 BOOT 还是验收定时器
+     * 要看 esp_sleep_get_wakeup_causes()/ext1 status。这里只读一次并缓存。 */
     const deep_sleep_wake_t wake_why = deep_sleep_wake_cause();
-    ESP_LOGW(TAG, "深睡唤醒原因：%s", deep_sleep_wake_name(wake_why));
-    {
-        const clock_sleep_wake_t clock_why = clock_sleep_last_wake();
-        if (clock_why != CLOCK_SLEEP_WAKE_NONE) {
-            ESP_LOGW(TAG, "上次时钟待机由「%s」唤醒（累计退出 %u 次）",
-                     clock_sleep_wake_name(clock_why), (unsigned)clock_sleep_wake_count());
-        }
-    }
+    ESP_LOGW(TAG, "关机唤醒原因：%s（累计 %u 次）",
+             deep_sleep_wake_name(wake_why), (unsigned)deep_sleep_wake_count());
 
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -2158,7 +2168,14 @@ void app_main(void) {
      *   - 屏幕显示触摸光标：圆圈 + 映射后的屏幕坐标
      * 触摸映射已实测标定为 SWAP_MIRROR_Y（见 bsp_touch.h），日常启动不开这些，
      * 免得日志被刷爆、屏幕上多一个圆圈。 */
-    s_bringup_touch = boot_key_held();
+    /* 深睡唤醒的 GPIO0/GPIO17 会留在 RTC IO 配置；先还给数字域。BOOT 唤醒时
+     * 按键可能还按着：不能把这次按住误当成"开机按住 BOOT 进触摸诊断"，否则会
+     * 同时进调试模式并刷触摸日志。 */
+    if (wake_why != DEEP_SLEEP_WAKE_NONE) {
+        (void)rtc_gpio_deinit(BSP_KEY_BOOT);
+        (void)rtc_gpio_deinit(BSP_TP_INT);
+    }
+    s_bringup_touch = (wake_why == DEEP_SLEEP_WAKE_NONE) && boot_key_held();
     dsh_hal_esp32_set_touch_debug(s_bringup_touch);
     if (s_bringup_touch) {
         ESP_LOGW(TAG, "BOOT 键按住：触摸诊断模式（串口打印候选映射 + 屏幕触摸光标）");
@@ -2194,11 +2211,6 @@ void app_main(void) {
     /* 电池电量：读不到（未装电池）不算错误，只影响"低电提醒"。 */
     bsp_battery_init();
     power_mgr_init();
-    if (wake_why == DEEP_SLEEP_WAKE_TOUCH) {
-        bubble_show("醒啦～摸摸我继续", BUBBLE_SRC_LOCAL);
-        ESP_LOGI(TAG, "从深度睡眠被触摸唤醒，已恢复待机");
-    }
-
     /* 气泡分页停留时长：先按默认值（10 s/页、500 ms/字）定下来，bridge 的 welcome.ui
      * 稍后会下发真正的配置（在下面每 15 拍的状态投影里应用）；没下发就一直用默认值。 */
     ui_bubble_set_page_timing(10000, 500);

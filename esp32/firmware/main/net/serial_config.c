@@ -41,7 +41,6 @@
 #include "hal/hal_esp32.h"
 #include "net/net_link.h"
 #include "power/deep_sleep.h"
-#include "power/clock_sleep.h"
 #include "power/power_mgr.h"
 #include "pet_menu.h"
 #include "app_debug.h"
@@ -529,7 +528,7 @@ static bool handle_line(char *line)
             return false;
         }
         if (strcmp(cmd->valuestring, "sleepafter") == 0) {
-            /* 设置"息屏后多久自动深睡"（秒，0=关）。例：{"cmd":"sleepafter","s":60} */
+            /* 设置"息屏后多久自动关机"（秒，0=关）。例：{"cmd":"sleepafter","s":60} */
             const cJSON *sv = cJSON_GetObjectItemCaseSensitive(root, "s");
             const int sec = cJSON_IsNumber(sv) ? (int)sv->valuedouble : -1;
             cJSON_Delete(root);
@@ -545,7 +544,7 @@ static bool handle_line(char *line)
             return false;
         }
         if (strcmp(cmd->valuestring, "sleep") == 0) {
-            /* 立即深睡（验收用）：真正的清理在 LVGL 任务里做，这里只置标志。
+            /* 立即关机（真 deep sleep，验收用）：清理在 LVGL 任务里做，这里只置标志。
              * 可选 timer=N（秒）：N 秒后 RTC 定时唤醒，用于无人值守的自动化验收。 */
             const cJSON *tv2 = cJSON_GetObjectItemCaseSensitive(root, "timer");
             const int timer_s = cJSON_IsNumber(tv2) ? (int)tv2->valuedouble : 0;
@@ -555,18 +554,17 @@ static bool handle_line(char *line)
             return false;
         }
         if (strcmp(cmd->valuestring, "sleepinfo") == 0) {
-            /* 时钟待机诊断：上次退出时钟待机的原因 + 累计次数 + 当前时间是否已校准。 */
+            /* 关机/唤醒诊断：本次唤醒来源 + 累计次数 + RTC 墙钟是否已校准 + unixMs。 */
             const deep_sleep_wake_t why = deep_sleep_wake_cause();
-            const clock_sleep_wake_t cwk = clock_sleep_last_wake();
             char line[256];
             snprintf(line, sizeof(line),
-                     "PROV:SLEEPINFO {\"mode\":\"clock\",\"wake\":\"%s\",\"count\":%u,\"boot\":%u,"
-                     "\"reset\":%d,\"clockWake\":\"%s\",\"clockWakeCount\":%u,"
-                     "\"timeValid\":%d,\"sleepAfter\":%d,\"screenOff\":%d}",
+                     "PROV:SLEEPINFO {\"mode\":\"off\",\"wake\":\"%s\",\"count\":%u,\"boot\":%u,"
+                     "\"reset\":%d,\"timeValid\":%d,\"unixMs\":%lld,"
+                     "\"sleepAfter\":%d,\"screenOff\":%d}",
                      deep_sleep_wake_name(why), (unsigned)deep_sleep_wake_count(),
                      (unsigned)deep_sleep_boot_seq(),
-                     (int)esp_reset_reason(), clock_sleep_wake_name(cwk),
-                     (unsigned)clock_sleep_wake_count(), dsh_hal_esp32_time_valid() ? 1 : 0,
+                     (int)esp_reset_reason(), dsh_hal_esp32_time_valid() ? 1 : 0,
+                     (long long)dsh_hal_time_unix_ms(),
                      (int)app_settings_get()->sleep_after_s,
                      power_mgr_screen_off() ? 1 : 0);
             cJSON_Delete(root);

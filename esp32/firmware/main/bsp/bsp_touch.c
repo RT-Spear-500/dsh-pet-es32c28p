@@ -28,8 +28,6 @@
 static const char *TAG = "bsp.touch";
 
 #define TP_REG_TD_STATUS 0x02
-/** 中断模式：0x00 轮询（INT 保持低直到读走），0x01 触发（默认，短脉冲）。 */
-#define TP_REG_G_MODE 0xA4
 /** 状态字节 + 1 个触点的 4 字节坐标 */
 #define TP_READ_LEN 5
 #define TP_I2C_TIMEOUT_MS 50
@@ -151,20 +149,6 @@ esp_err_t bsp_touch_read_raw(bsp_touch_raw_t *out) {
 
 bool bsp_touch_irq_active(void) {
     return gpio_get_level(BSP_TP_INT) == 0;
-}
-
-esp_err_t bsp_touch_set_irq_polling(bool polling)
-{
-    if (s_dev == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    const uint8_t buf[2] = {TP_REG_G_MODE, (uint8_t)(polling ? 0x00 : 0x01)};
-    const esp_err_t err = i2c_master_transmit(s_dev, buf, sizeof(buf), TP_I2C_TIMEOUT_MS);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "设置触摸中断模式（0xA4=%s）失败：%s", polling ? "轮询" : "触发",
-                 esp_err_to_name(err));
-    }
-    return err;
 }
 
 esp_err_t bsp_touch_set_transform(bsp_touch_transform_t mode) {

@@ -1244,7 +1244,7 @@ void audio_in_selftest_echo(int ms)
 bool audio_out_stream_busy(void) { return s_stream_active; }
 
 /**
- * 时钟待机：关掉整套音频（功放、I2S TX/RX、codec）。
+ * 自动关机前：关掉整套音频（功放、I2S TX/RX、codec）。
  *
  * 退出待机走整机重启，所以这里不需要可恢复：音频任务挂起、codec 关闭、
  * 功放使能拉高关断，之后 s_ready=false 让所有上行播放/录音入口直接丢弃。
@@ -1266,5 +1266,5 @@ void audio_out_suspend(void)
     }
     gpio_set_level(BSP_AUDIO_EN, 1); /* 高 = 功放关断 */
     s_ready = false;
-    ESP_LOGI(TAG, "音频已关闭（时钟待机）：功放关断、I2S 停、codec 关闭");
+    ESP_LOGI(TAG, "音频已关闭（关机前）：功放关断、I2S 停、codec 关闭");
 }

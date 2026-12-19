@@ -3598,6 +3598,8 @@ PC 模拟器新增 `--fps`，并可用 `--bubble ""` 看无气泡时的状态栏
 
 ## 第 37 批 · 深度睡眠改「低功耗时钟待机」+ RTC 时间保持 / bridge 周期校时
 
+> **已被第 38 批取代**：用户随后决定不要时钟界面，把「深度睡眠」档位改成真正的关机（BOOT 唤醒、RTC 继续走时）。本批的 clock_sleep/ui_clock/数字字库/模拟器 --clock 已在第 38 批删除；桥接周期校时与 RTC_NOINIT 墙钟保留。当前行为看 §38。
+
 用户要求：深度睡眠全面优化——**仅保留时钟**与必要唤醒（BOOT 按键 / 触摸），WiFi、状态灯、
 TF 卡、音频全部关闭；连接到 bridge 后同步时间；flash 不够再砍热点配网。
 
@@ -3696,3 +3698,75 @@ TF 卡、音频全部关闭；连接到 bridge 后同步时间；flash 不够再
 - 时间依赖 RTC 慢时钟维持：电池/供电掉电后基准丢失，需等 bridge 连接重新校时；桥不可达且从未校准时显示 `--:--` / `等待同步时间`；未校时不显示 1970。
 - 触摸待机模式下写 `G_MODE=0x00`，退出后 `bsp_touch_init()` 硬件复位恢复默认；若更换触摸芯片/引脚需重新确认 0xA4 语义。BOOT 唤醒必须等按键松开才重启，长按不会触发下载模式。
 - 旧 `power/deep_sleep` 的 EXT1 触摸定时验收入口已删除；`sleepinfo` 的 `wake/count/boot` 仅描述真 deep sleep，时钟待机请看 `clockWake/clockWakeCount`。
+
+---
+
+## 第 38 批 · 「自动关机」取代时钟待机 + BOOT 开机 + 关机期间 RTC 走时
+
+用户决定把第 37 批的时钟待机改成**真正的关机**（ESP32-S3 deep sleep）：
+屏幕显示不做；关机期间时钟继续计时；靠 **BOOT 按键开机**；触摸是否保留取决于
+电容触摸功耗；熄屏后自动关机作为省电项；唤醒后没连上 bridge 也要保持正确时间。
+第 37 批的 `clock_sleep` / `ui_clock` / 80 px 数字字库 / light sleep 时钟 UI 全部移除。
+
+### 38.1 方案取舍
+
+- **关机 = `esp_deep_sleep_start()`**：CPU、WiFi、屏幕/背光、状态灯、音频、TF 卡全部停，
+  只保留 RTC 域；唤醒 = 整机复位重启（约 2 s，重新联网/唤醒词）。
+- **唤醒只保留 BOOT（GPIO0 EXT1 低电平）**。不做触摸唤醒：FT6336G 数据手册工作电流为
+  Active 4.32 mA / Monitor 220 µA / Hibernation 55 µA（[FT6336G datasheet](https://crystalfontz.com/controllers/uploaded/FocalTech_FT6336G_v1.0.pdf)），
+  而 ESP32-S3 深睡只有 ~10 µA 级——留着触摸检测会让待机电流高几十倍。进关机前把
+  `TP_RST(GPIO18)` **拉低 + hold** 让触摸进复位，并把 `TP_INT(GPIO17)` 隔离，
+  这样既不靠触摸唤醒、也避免触摸芯片吃电。
+- **BOOT 唤醒安全**：深睡唤醒不会重新采样 Boot 模式 strapping（锁存值保持上电时的
+  SPI Boot），所以 BOOT 按键不会像"上电时按住"那样进入下载模式。上板实测短按 BOOT
+  正常开机。另加保护：`wake_why != NONE` 时跳过 `boot_key_held()` 的开机触摸诊断入口，
+  避免 BOOT 还按着时误进触摸调试模式；唤醒后先 `rtc_gpio_deinit(GPIO0/17)` 把 RTC IO
+  还给数字域。
+- **关机期间保持时间**：`hal_esp32.c` 的墙钟锚点本来就在 `RTC_NOINIT` + RTC 慢时钟上，
+  真 deep sleep 期间 RTC 计数器继续走，唤醒后 `esp_rtc_get_time_us()` 差值直接得到当前
+  Unix 时间。**HAL 初始化即报 `时间=已校准`**，此时 WiFi/ bridge 都还没起来，UI 底部
+  时钟显示的就是正确时间；随后连上 bridge 时 `welcome.time` 再校准、连接期间每 5 分钟
+  `time` 周期校时保持不变。只有整机断电/电池耗尽才丢时间，需要下次连 bridge 校准。
+- **设置与触发**：设置页「深度睡眠」改名 **「自动关机」**（NVS 键仍 `slp_s`，默认 900 s，
+  档位 关/5/15/30/60/120 min）。触发条件不变：息屏满档 + 电池读数有效 + 没有录音/朗读/
+  设置页/配网；自动触发和串口 `{"cmd":"sleep"}` 都走 `power_off_now()` → `deep_sleep_enter()`。
+  串口 `{"cmd":"sleep","timer":N}` 的 RTC 定时唤醒只用于自动化验收，生产不设。
+- 睡前清理顺序：`app_settings_save()` → `audio_out_stream_reset()` → `local_play_stop_wait()`
+  → `local_assets_reload()`（释放卡上 FILE*）→ `sd_card_unmount()` → `wake_word_shutdown()`
+  → `audio_out_suspend()`（关 codec/I2S/PA）→ 关灯 → 背光 0 → `deep_sleep_enter()`。
+  不再需要第 37 批的 `net_link_suspend()`（深睡直接断电，不必等 socket 收尾）。
+
+### 38.2 代码/接口变化
+
+| 位置 | 变化 |
+|---|---|
+| `power/deep_sleep.c/.h` | 重新成为真 deep sleep 入口：`deep_sleep_enter(reason, test_timer_s)`；保持 TP_RST 低、PA 高、BOOT EXT1 低唤醒、可选验收 timer；`deep_sleep_wake_t` 改为 `NONE/BOOT/TIMER/OTHER`，唤醒原因从 GPIO0 ext1 status 识别 |
+| `main.c` | 设置页「自动关机」、气泡文案、`power_off_now()`；`deep_sleep_tick` 自动/串口都调它；启动时不把 BOOT 唤醒误判成触摸诊断，`rtc_gpio_deinit` |
+| `net/serial_config.c` | `sleepinfo` 改为 `{"mode":"off","wake":"…","count":N,"boot":N,"reset":R,"timeValid":0|1,"unixMs":…,"sleepAfter":S,"screenOff":0|1}`；`sleep/sleepafter` 语义改为关机；`sleep` 的 `timer=N` 仍是验收 |
+| `hal/hal_esp32.c` | 墙钟仍用 `RTC_NOINIT` + `esp_rtc_get_time_us`（注释改为跨关机）；这是"唤醒后没连 bridge 也有时间"的关键 |
+| `shared/ui/ui_settings.c` | 设置项文字「深度睡眠」→「自动关机」 |
+| `audio/audio_out.c/.h`、`voice/wake_word.c/.h` | 保留睡前 `audio_out_suspend()` / `wake_word_shutdown()`（关机前关音频/停麦克风 RX） |
+| 删除 | `power/clock_sleep.c/.h`、`shared/ui/ui_clock.c/.h`、`shared/ui/fonts/dsh_pet_font_clock_80.c`、`pc-sim/docs/clock-sleep.png`、`pc-sim --clock`、`bsp_touch` 的 G_MODE 接口、`net_link_suspend()`、双 CMake 里的时钟条目 |
+| 保留 | bridge 的 `welcome.time` + 每 5 分钟 `time` 周期校时（net_link 解析）与 `sleepinfo` 的 `timeValid/unixMs`——关机唤醒后靠它们把 RTC 再校准 |
+
+### 38.3 验证（固件 `0x2a0300`，app 分区 `0x300000` 剩 `0x5fd00`=12%）
+
+| 项目 | 方法 | 结果 |
+|---|---|---|
+| 构建 | `idf.bat -DDSH_WEB_PROVISION=OFF build` | 0 error / 0 warning；`0x2a0300`；比第 37 批小（删掉时钟 UI/字体）；热点配网仍默认 OFF |
+| 定时唤醒（验收） | 19:42:53 串口 `{"cmd":"sleep","timer":10}` | 日志 `[sleep] 串口调试请求 → 自动关机（深度睡眠，BOOT 唤醒）`；COM3 断开；19:43:03 重新枚举；19:43:04.858 `关机唤醒原因：验收定时器（累计 1 次）`；`reset=8 boot=2`；**19:43:05.016 `HAL 就绪…时间=已校准`**（当时尚未连 bridge）；19:43:05.162 app 时间已校准；19:43:09.857 bridge `welcome.time` 再校准；19:43:11 `sleepinfo`：`wake=验收定时器, count=1, timeValid=1, reset=8, unixMs=1797680591047` |
+| 关机期间走时 | 19:42:41.467 `unixMs=1797680561358` → 19:43:11.089 `unixMs=1797680591047`；墙钟推进 29.68 s，与 host 时间戳差 ~29.6 s 一致 | RTC 慢时钟在真 deep sleep 期间继续累加；唤醒后 `unixMs` 与 PC 时间误差在 1 s 内（随后 bridge 校时） |
+| BOOT 开机 | 19:43:25 串口 `{"cmd":"sleep"}`；用户短按 BOOT；19:43:52.590 COM3 重新枚举 | 19:43:53.868 `关机唤醒原因：BOOT 按键（累计 2 次）`；19:43:54.025 `HAL 就绪…时间=已校准`；19:43:54.175 app 时间已校准；19:44:14 `sleepinfo`：`wake=BOOT 按键, count=2, boot=3, reset=8, timeValid=1, unixMs=1797680654707`；用户确认“按 BOOT 已开机”，未进下载模式；随后触摸菜单/设置页可正常操作（触摸复位后恢复） |
+| 无 bridge 时时间 | BOOT 唤醒后 WiFi 因 AP 认证限流短暂重试（日志 `WiFi 断开 reason=2`），bridge 直到更晚才重连；但 19:43:54.025/54.175 已在无 bridge 状态下报时间已校准且 `unixMs` 正确 | 满足“唤醒时没连 bridge 也保持时间”；连上后由 `welcome.time` + 周期 `time` 校准 |
+| 周期校时 | 上一批已用 bridge 日志 `周期校时已下发` + 设备 `时间已校准（RTC 保持）` 验证；本批未改 bridge 逻辑 | 保持 |
+| bridge 测试 | `npm test`（上一批同一 ws.mjs 时间逻辑 + 语音测试） | 6/6 + 3/3 通过；本批未改 bridge |
+| 触摸/时钟 UI 移除 | 删除 `clock_sleep/ui_clock/字库` 后编译通过；上板只有关机/重启行为，无时钟画面 | PASS |
+
+### 38.4 限制 / 注意
+
+- **关机（真 deep sleep）会断开 USB-Serial/JTAG**：PC 上 COM3 消失、串口日志停止；BOOT 开机后重新枚举。需要串口调试时请在开机状态操作，不能靠"关机后还开着串口"记录唤醒日志（本轮用串口重连 + bridge 日志抓的）。
+- **触摸唤醒未启用**：想要触摸开机可另做一版——需保持 FT6336G 供电并把 GPIO17 EXT1 配置成低唤醒，待机电流会多约 220 µA+（有效触摸时更高）；当前按"功耗大"选择了 BOOT-only，并把 TP_RST 拉低/GPIO17 隔离来省电。如果实测你更想要触摸，告诉我可加一个开关/改法。
+- 自动关机需要电池读数有效（USB 单独供电/无电池时不会自动进入）；低电安全关机 `power_off_graceful()` 仍走独立深睡路径、无唤醒源（按 KEY1 复位）。
+- 关机后 RTC 走时靠电池/RTC 域供电；如果完全断电或电池耗尽，时间丢失，需等下次 bridge 连接校时；未校时 UI 显示 `--:--`。
+- `sleep` 的 `timer=N` 是验收专用，正式不要给；`sleepinfo` 的 `mode` 现为 `off`，`wake/count/boot/reset/timeValid/unixMs/sleepAfter/screenOff` 含义见上；旧的 `clockWake/clockWakeCount` 字段已移除。
+- 自动触发路径与串口 `sleep` 共用 `power_off_now()`/`deep_sleep_enter()`；本轮用串口即时关机与 RTC timer 验证了深睡/唤醒/时间链路，自动「息屏满 N 分钟后关机」的条件逻辑沿用第 32/37 批已验证路径（需电池读数有效、息屏且不忙）。

@@ -107,7 +107,7 @@ void audio_out_stream_reset(void);
 /** 是否正在放流式 PCM（TTS 朗读）；指示灯/状态显示用。 */
 bool audio_out_stream_busy(void);
 
-/** @brief 时钟待机：关闭功放、I2S 与 codec（单向；退出待机走重启）。 */
+/** @brief 自动关机前：关闭功放、I2S 与 codec（单向；唤醒走重启）。 */
 void audio_out_suspend(void);
 
 /* ─────────── 录音（M5 语音入口用）───────────
