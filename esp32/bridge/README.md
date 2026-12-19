@@ -25,6 +25,10 @@
 > 派活回馈：设备屏小，`task{done}` 只显示 100 字摘要；**全文与历史**在 HTTP 面板
 > `http://<电脑 IP>:8790/panel?t=<token>` 里看（同一端口、同一把 token，不新增端口）。
 
+> 校时：`welcome.time` 在每次握手时下发 PC 墙钟；连接期间 `ws.mjs` 每 5 分钟再推一条
+> `{"t":"time","time":<Unix ms>}`（`TIME_SYNC_INTERVAL_MS`，日志 `周期校时已下发`），
+> 设备据此重定 RTC 墙钟基准（`protocol.md §2/§5`）。旧固件忽略未知 `t`，兼容。
+
 ---
 
 ## 1. 目录

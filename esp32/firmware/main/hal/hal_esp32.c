@@ -24,7 +24,9 @@
 #include "bsp/bsp_pins.h"
 #include "bsp/bsp_touch.h"
 #include "power/power_mgr.h"
+#include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_rtc_time.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "esp_timer.h"
@@ -36,14 +38,24 @@
 
 static const char *TAG = "hal";
 
+/**
+ * 墙钟基准放 RTC 内存：深度睡眠/时钟待机/软重启后 RTC 慢时钟仍在走，
+ * 所以醒来不用等 bridge 握手就能先显示正确时间；bridge 连接后用 welcome.time
+ * 重新校准（每 5 分钟 bridge 还会推一条 time 兜住慢时钟漂移）。
+ */
+/* 用 RTC_NOINIT：RTC_DATA_ATTR 会在每次正常启动（含 esp_restart）被启动代码
+ * 重新初始化为 0，只有 deep sleep 唤醒才保留；时钟待机退出走的是软重启。 */
+#define RTC_TIME_MAGIC 0x4453485F54494D45ULL /* "DSH_TIME" */
+static RTC_NOINIT_ATTR uint64_t s_rtc_time_magic;
+static RTC_NOINIT_ATTR int64_t s_rtc_unix_ms;
+static RTC_NOINIT_ATTR uint64_t s_rtc_anchor_us;
+
 /** 触摸轮询最小间隔：LVGL 的 indev 周期通常 30ms，限制到 8ms 足够且不打爆 I2C。 */
 #define TOUCH_MIN_INTERVAL_US (8 * 1000)
 
 static struct {
     bool inited;
     int64_t boot_us;          /**< 上电时刻（用于 uptime） */
-    int64_t unix_base_ms;     /**< 校准时刻的 Unix ms；0 = 未校准 */
-    int64_t base_uptime_ms;   /**< 校准时对应的 uptime，用于算差值 */
     bool touch_ready;
     bool touch_debug;
     bool touch_swallow;       /**< 息屏唤醒的"那一下"触摸：吞掉，不传给 LVGL */
@@ -91,7 +103,7 @@ int dsh_hal_init(void) {
     ESP_LOGI(TAG, "HAL 就绪：%s %dx%d，触摸=%s，时间=%s",
              dsh_hal_platform_name(), HAL_DISPLAY_WIDTH, HAL_DISPLAY_HEIGHT,
              s_hal.touch_ready ? "OK" : "FAIL",
-             s_hal.unix_base_ms != 0 ? "已校准" : "未校准");
+             dsh_hal_esp32_time_valid() ? "已校准" : "未校准");
     return 0;
 }
 
@@ -159,25 +171,32 @@ void dsh_hal_delay_ms(uint32_t ms) {
 }
 
 void dsh_hal_esp32_set_unix_ms(int64_t unix_ms) {
-    s_hal.unix_base_ms = unix_ms;
-    s_hal.base_uptime_ms = (esp_timer_get_time() - s_hal.boot_us) / 1000;
-    ESP_LOGI(TAG, "时间已校准：unix_ms=%lld", (long long)unix_ms);
+    if (unix_ms <= 0) {
+        return;
+    }
+    s_rtc_unix_ms = unix_ms;
+    s_rtc_anchor_us = esp_rtc_get_time_us();
+    s_rtc_time_magic = RTC_TIME_MAGIC;
+    ESP_LOGI(TAG, "时间已校准（RTC 保持）：unix_ms=%lld", (long long)unix_ms);
 }
 
 bool dsh_hal_esp32_time_valid(void) {
-    return s_hal.unix_base_ms != 0;
+    return s_rtc_time_magic == RTC_TIME_MAGIC && s_rtc_unix_ms > 1600000000000LL &&
+           s_rtc_unix_ms < 4000000000000LL;
 }
 
 int64_t dsh_hal_time_unix_ms(void) {
-    if (s_hal.unix_base_ms == 0) {
+    if (!dsh_hal_esp32_time_valid()) {
         return 0;
     }
-    const int64_t uptime_ms = (esp_timer_get_time() - s_hal.boot_us) / 1000;
-    return s_hal.unix_base_ms + (uptime_ms - s_hal.base_uptime_ms);
+    const uint64_t now_us = esp_rtc_get_time_us();
+    const int64_t elapsed_ms =
+        (now_us >= s_rtc_anchor_us) ? (int64_t)((now_us - s_rtc_anchor_us) / 1000ULL) : 0;
+    return s_rtc_unix_ms + elapsed_ms;
 }
 
 bool dsh_hal_time_local(dsh_hal_datetime_t *out) {
-    if (out == NULL || s_hal.unix_base_ms == 0) {
+    if (out == NULL) {
         return false;
     }
     const int64_t unix_ms = dsh_hal_time_unix_ms();

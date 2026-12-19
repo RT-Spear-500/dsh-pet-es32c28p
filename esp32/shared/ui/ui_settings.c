@@ -506,8 +506,8 @@ void ui_settings_create(lv_obj_t *parent)
         s_val[F_IDLE_ANIM] = lv_obj_get_child(s_val[F_IDLE_ANIM], 0);
     }
     {
-        /* 深度睡眠：轮换候选由固件按当前息屏时间筛选，0 表示关闭。
-         * 只改"息屏后多久自动深睡"，真正进深睡还要电池读数有效 + 没有录音/TTS。 */
+        /* 深度睡眠（第 37 批起 = 时钟待机）：轮换候选由固件按当前息屏时间筛选，
+         * 0 表示关闭。只改"息屏后多久自动进入"，真正进入还要电池读数有效 + 没有录音/TTS。 */
         lv_obj_t *row = make_row("深度睡眠");
         make_button(row, SET_TOGGLE_X, SET_TOGGLE_W, "关", UI_SET_SLEEP, 0);
         s_val[F_SLEEP] = lv_obj_get_child(row, lv_obj_get_child_count(row) - 1);

@@ -32,6 +32,9 @@ extern const lv_font_t dsh_pet_font_16;
 /** 14px 黑体：菜单项、次要文字。对齐 FONTS_DEFAULT.small */
 extern const lv_font_t dsh_pet_font_14;
 
+/** 80px 时钟数字（仅 0-9、冒号、减号）：时钟待机大字时间。 */
+extern const lv_font_t dsh_pet_font_clock_80;
+
 #ifdef __cplusplus
 }
 #endif

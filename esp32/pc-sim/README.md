@@ -96,6 +96,7 @@ cd esp32\pc-sim
 | `--mood <name>` | `idle` / `happy` / `thinking` / `working` / `sleeping` |
 | `--ring <0..1000>` | 状态环千分比，默认 720 |
 | `--fps` | 打开 FPS 显示（验证状态栏里的 `FPS nn` 排布） |
+| `--clock` | 显示时钟待机遮罩（深色大字 `HH:MM` + 日期/星期 + 唤醒提示，验证时钟睡眠排版） |
 | `--ptt` | 启动即按住 PTT（视觉验证） |
 | `--demo-swipe` | 注入一次「底部上滑」合成事件 |
 | `--picture` | 弹出图片浮层（合成 220×220 测试图；真机图来自 JPEG 解码，模拟器无 tjpgd） |
@@ -114,6 +115,7 @@ PNG 由内置的最小编码器写出（zlib stored 块，不压缩，无第三�
 | [`docs/dock.png`](docs/dock.png) | 互动菜单展开：**13 项**中文（睡觉/醒来/吃饭/玩耍/工作/余额/回应/节日/特效/日常/碎碎念/图片/设置）、**5×3** 网格、标题行、遮罩 |
 | [`docs/confirm.png`](docs/confirm.png) | 语音确认条（M7.16 三个按钮：**派活 / 对话 / 算了**），与真机共用 `ui_stage.c` |
 | [`docs/picture.png`](docs/picture.png) | 图片浮层（M7.15）：全屏 scrim + 居中 220×220 图片 + 底部「点一下继续」；与真机共用同一份 `ui_stage.c` |
+| [`docs/clock-sleep.png`](docs/clock-sleep.png) | 时钟待机（M7.25）：深色底 + 80 px `HH:MM` + 日期/星期 + 底部唤醒提示；与真机共用 `ui_clock.c` 与 `dsh_pet_font_clock_80` |
 
 ![dock](docs/dock.png)
 

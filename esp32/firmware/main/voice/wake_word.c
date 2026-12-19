@@ -66,6 +66,8 @@ static volatile bool s_ready;    /**< 模型加载完成、可开始监听 */
 static volatile bool s_pause_req; /**< 请求让出麦克风 */
 static volatile bool s_parked;    /**< 已让出：RX 关着、不在 read */
 static volatile bool s_rx_open;   /**< 本模块当前持有 RX */
+static volatile bool s_stop_req;  /**< 时钟待机：永久停止监听并释放 RX */
+static volatile bool s_stopped;   /**< 监听任务已退出 */
 static volatile bool s_clean_req; /**< 录音结束：请求 wake 任务 clean 模型（串行访问 MultiNet） */
 static volatile uint32_t s_hits;
 /** 待交给 LVGL 任务的命中事件（-1 = 没有）。 */
@@ -256,6 +258,7 @@ static void wake_task(void *arg)
 {
     (void)arg;
     if (wake_setup() != ESP_OK) {
+        s_stopped = true;
         vTaskDelete(NULL);
         return;
     }
@@ -263,6 +266,9 @@ static void wake_task(void *arg)
     s_ready = true;
 
     for (;;) {
+        if (s_stop_req) {
+            break;
+        }
         if (!s_rx_open) {
             if (!audio_in_start()) {
                 vTaskDelay(pdMS_TO_TICKS(500));
@@ -273,6 +279,9 @@ static void wake_task(void *arg)
         /* 读一帧 PCM。audio_in_read 是阻塞读（凑够样本才返回），这里按模型的
          * chunk 大小读，正好一帧喂一次 detect。 */
         const int got = audio_in_read(s_pcm, s_chunk_samples);
+        if (s_stop_req) {
+            break;
+        }
         /* 录音期间：同一份 PCM 塞进共享环给 voice_task，跳过识别（避免把用户的
          * 命令词再当唤醒词）。这样录音和监听走同一条 I2S 通路，电平保持一致。 */
         if (got > 0 && s_capture) {
@@ -315,6 +324,13 @@ static void wake_task(void *arg)
         s_pause_req = true;
         wake_park();
     }
+    if (s_rx_open) {
+        audio_in_stop();
+        s_rx_open = false;
+    }
+    s_ready = false;
+    s_stopped = true;
+    vTaskDelete(NULL);
 }
 
 esp_err_t wake_word_init(void)
@@ -360,6 +376,24 @@ void wake_word_park_wait(uint32_t timeout_ms)
 void wake_word_resume(void)
 {
     s_pause_req = false;
+}
+
+void wake_word_shutdown(void)
+{
+    if (s_task == NULL) {
+        return;
+    }
+    s_stop_req = true;
+    s_pause_req = true;
+    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(2000);
+    while (!s_stopped && xTaskGetTickCount() < deadline) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (s_stopped) {
+        ESP_LOGI(TAG, "唤醒监听已停止（时钟待机：麦克风 RX 已关）");
+    } else {
+        ESP_LOGW(TAG, "唤醒监听未在 2 s 内退出（时钟待机继续，下一步会关 I2S）");
+    }
 }
 
 bool wake_word_take_event(int32_t *command_id, int32_t *prob_milli)

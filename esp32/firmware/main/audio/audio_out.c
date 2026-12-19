@@ -18,6 +18,7 @@
 
 #include "bsp/bsp_pins.h"
 #include "bsp/bsp_touch.h"
+#include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
 #include "esp_check.h"
@@ -1241,3 +1242,29 @@ void audio_in_selftest_echo(int ms)
  * 只读一个 volatile 标志，不加锁、不阻塞音频任务。
  */
 bool audio_out_stream_busy(void) { return s_stream_active; }
+
+/**
+ * 时钟待机：关掉整套音频（功放、I2S TX/RX、codec）。
+ *
+ * 退出待机走整机重启，所以这里不需要可恢复：音频任务挂起、codec 关闭、
+ * 功放使能拉高关断，之后 s_ready=false 让所有上行播放/录音入口直接丢弃。
+ * 顺序上必须先于 WiFi/显示待机，且调用前先停掉 wake_word（它在读 RX）。
+ */
+void audio_out_suspend(void)
+{
+    if (!s_ready && s_task == NULL) {
+        return;
+    }
+    audio_out_stream_reset();
+    vTaskDelay(pdMS_TO_TICKS(50)); /* 给音频任务一拍清空流式环并 mute */
+    if (s_task != NULL) {
+        vTaskSuspend(s_task);
+    }
+    if (s_dev != NULL) {
+        (void)esp_codec_dev_set_out_mute(s_dev, true);
+        (void)esp_codec_dev_close(s_dev);
+    }
+    gpio_set_level(BSP_AUDIO_EN, 1); /* 高 = 功放关断 */
+    s_ready = false;
+    ESP_LOGI(TAG, "音频已关闭（时钟待机）：功放关断、I2S 停、codec 关闭");
+}

@@ -107,6 +107,9 @@ void audio_out_stream_reset(void);
 /** 是否正在放流式 PCM（TTS 朗读）；指示灯/状态显示用。 */
 bool audio_out_stream_busy(void);
 
+/** @brief 时钟待机：关闭功放、I2S 与 codec（单向；退出待机走重启）。 */
+void audio_out_suspend(void);
+
 /* ─────────── 录音（M5 语音入口用）───────────
  *
  * ES8311 的 ADC 与 DAC 共用 I2S0：BCLK/LRCK/MCLK 一套，但数据线分开

@@ -3593,3 +3593,106 @@ PC 模拟器新增 `--fps`，并可用 `--bubble ""` 看无气泡时的状态栏
 - 复测时看串口：`听到人声：第 N ms` 的 N = 用户开口前等待 + ~200 ms 判定；如果 bridge
   `durationMs` 与 `durMsFromDevice` 的差距约等于 `(N - 200) ms`，说明所有语音都完整上传了，
   没有再丢采样。
+
+---
+
+## 第 37 批 · 深度睡眠改「低功耗时钟待机」+ RTC 时间保持 / bridge 周期校时
+
+用户要求：深度睡眠全面优化——**仅保留时钟**与必要唤醒（BOOT 按键 / 触摸），WiFi、状态灯、
+TF 卡、音频全部关闭；连接到 bridge 后同步时间；flash 不够再砍热点配网。
+
+### 37.1 为什么不是原来的 `esp_deep_sleep_start()`
+
+原深睡（第 32 批）会把屏幕全灭、唤醒 = 整机重启，待机时看不到任何时钟；用户要的是
+**睡眠时屏幕仍是一面低亮时钟**。因此生产待机改为 `power/clock_sleep.c` 的**时钟待机**：
+
+- 进入条件不变：设置页「深度睡眠」档非关（NVS `slp_s`，默认 15 min）、`power_mgr` 已息屏、
+  没在录音/朗读/设置页/配网、电池读数有效。自动触发（`deep_sleep_tick` 息屏超时）或串口
+  `{"cmd":"sleep"}` 都进 `clock_sleep_enter()`。
+- 进入时依次：`app_settings_save()` → 停流式/本地播放 → `local_assets_reload()` →
+  `sd_card_unmount()` → `wake_word_shutdown()`（停唤醒任务并关麦克风 RX）→
+  `audio_out_suspend()`（mute、关 codec/I2S、PA GPIO1 拉高）→ `net_link_suspend()`
+  （让 net_task 退出并 `esp_wifi_stop()` + `esp_wifi_deinit()`）→ 关状态灯 →
+  `ui_clock_show()` 全屏时钟（80 px 数字字体 `dsh_pet_font_clock_80`，日期/星期 + 提示）→
+  背光 12%。
+- **电池供电**：CPU 进 `esp_light_sleep_start()`，RTC 定时器最长 200 ms 醒一次（轮询 I2C 触点，
+  兜住触摸 INT 脉冲），整分刷新 HH:MM；触摸 / BOOT 低电平立即唤醒。
+- **USB 接电脑（SOF 在线）**：用户明确「USB 如果耗电不大就不纳入深睡」——`usb_serial_jtag_is_connected()`
+  为真时不进 light sleep（CPU 保持运行、串口可调试），但 WiFi/LED/TF/音频照常全关。USB 被拔掉
+  后等待循环 20 ms 内发现，立即切 light sleep；插回 USB 后不自动退出时钟待机（仍等触摸/BOOT）。
+- **唤醒**：BOOT(GPIO0) 低电平（等松开再 `esp_restart()`，避免低电平复位进下载模式）或触摸。
+  触摸修复：FT6336G 默认 `G_MODE(0xA4)=0x01`（触发模式，INT 只是瞬时脉冲，轮询/light sleep
+  会漏）；进入待机前写入 `0xA4=0x00`（中断轮询模式，触摸期间 INT 保持低），循环里同时直接用
+  `bsp_touch_read_raw()` 读 I2C 触点。退出后重启，`bsp_touch_init()` 硬件复位恢复默认。
+- 退出 = 写 RTC 唤醒来源（`clock_sleep.c` 的 `RTC_NOINIT` 标记）→ `esp_restart()`（约 2 s），
+  正常模式重新联网、同步时间。真 deep sleep 只保留低电安全关机 `power_off_graceful()`；
+  旧 `deep_sleep_enter()/deep_sleep_set_test_timer()` 已移除（`deep_sleep.c` 只剩唤醒原因诊断）。
+
+### 37.2 时间：RTC 跨重启保持 + bridge 握手/周期校时
+
+- **RTC 墙钟基准**（`hal/hal_esp32.c`）：`set_unix_ms` 保存 `unix_ms + esp_rtc_get_time_us()` 锚点；
+  `time_valid` / `time_unix_ms` 都按 RTC 慢时钟走。**关键坑**：`RTC_DATA_ATTR` 在普通/软件重启时
+  会被启动代码重新初始化清零（只有 deep sleep 唤醒才保留），时钟待机退出走 `esp_restart()`，
+  所以改用 `RTC_NOINIT_ATTR` + 64 位魔数校验。修复后时钟待机退出/重启，**HAL 初始化即报
+  `时间=已校准`**，UI 不用等 bridge 就有正确时间（未校冷启动仍显示 `--:--`）。
+- **连接后校时**：`welcome.time` 每次握手校准（已有）；bridge 新增每 5 分钟一条
+  `{"t":"time","time":<ms>}`（`TIME_SYNC_INTERVAL_MS=300000`，`heartbeatTick` 里发，日志
+  `周期校时已下发`），设备 `net_link.c` 解析 `time` 类型重新定 RTC 基准。连接期间漂移被压住，
+  重连/时钟待机唤醒后立即恢复正确时间。
+- `sleepinfo` 扩展为：
+  `{"mode":"clock","wake":"…","count":N,"boot":N,"reset":R,"clockWake":"…","clockWakeCount":N,"timeValid":0|1,"sleepAfter":S,"screenOff":0|1}`，
+  `clockWake` = 上次退出时钟待机的原因（`触摸屏幕` / `BOOT 按键` / `验收定时器` / `无`）。
+
+### 37.3 新增 / 改动接口
+
+| 位置 | 变化 |
+|---|---|
+| `power/clock_sleep.c/.h`（新） | `clock_sleep_enter(reason, test_timer_s)`、`clock_sleep_last_wake()` / `_name()` / `_count()`；LCD 时钟、light sleep、GPIO/触摸/定时器退出 |
+| `shared/ui/ui_clock.c/.h`（新） | `ui_clock_show()/update()/visible()` 全屏时钟遮罩；`fonts/dsh_pet_font_clock_80.c`（仅 0-9、`:`、`-`，80 px） |
+| `firmware/main/bsp/bsp_touch.c/.h` | 新增 `bsp_touch_set_irq_polling(bool)`（写 0xA4 G_MODE） |
+| `firmware/main/audio/audio_out.c/.h` | 新增 `audio_out_suspend()`（关功放/I2S/codec，单向） |
+| `firmware/main/voice/wake_word.c/.h` | 新增 `wake_word_shutdown()`（停任务 + 关 RX） |
+| `firmware/main/net/net_link.c/.h` | 新增 `net_link_suspend()`（停 net_task + WiFi stop/deinit）；解析 `time` 下行 |
+| `firmware/main/hal/hal_esp32.c` | 墙钟锚点改 `RTC_NOINIT` + RTC 慢时钟保持 |
+| `firmware/main/power/deep_sleep.c/.h` | 移除旧深睡进入入口；只保留唤醒原因诊断 |
+| `firmware/main/main.c` | `deep_sleep_tick` / 串口 `sleep` 改写为 `clock_sleep_enter()`；启动日志记录时钟待机唤醒来源 |
+| `firmware/main/net/serial_config.c` | `sleepinfo` 增加 mode/clockWake/timeValid 字段 |
+| `pc-sim/src/main.c` + CMake | 新增 `--clock` 预览时钟待机（`docs/clock-sleep.png`）；两处 CMake 编入 `ui_clock.c` 与数字字体 |
+| `bridge/ws.mjs` | 新增 `TIME_SYNC_INTERVAL_MS` 周期 `time`；`welcome` 更新 `lastTimeSyncAt`；握手/重连先由 `welcome.time` 校时 |
+| `docs/protocol.md` | 记录 `welcome.time` 的 RTC 保持语义与周期 `time` 消息 |
+
+### 37.4 同批工作树带入的语音修复（上一轮未提交）
+
+- **VAD 门槛降低**：`VOICE_AUTO_SPEECH_PEAK` 20 → 10‰（底噪 4~8‰），新增 250 ms 提示音保护窗
+  `VOICE_AUTO_PROMPT_GUARD_MS`（窗口内音频只进预录、不参与 VAD 判定），预录 200 → 500 ms
+  （`VOICE_PREROLL_CHUNKS` 10 → 25，覆盖保护窗 + 200 ms 判定窗，唤醒即开口不丢第一个字）；
+  录音结束新增 `[voice] VAD：…` 诊断行（阈值、保护窗峰值、≥阈值帧/最长连续、首末时刻、峰值位置、
+  各电平帧数）。对应文件 `main.c`。
+- **TTS 打断**：bridge 收到 `asr_begin`/录音分片时 `cancelSpeech()` 清空朗读队列、结束当前播放
+  （`speechEpoch++` 让合成中的旧台词过期），录音期间跳过 `queueSpeech`/`pumpSpeech`；设备端开始
+  录音（自动/PTT）即 `audio_out_stream_reset()` 停播，`handle_pcm_chunk()` 在 `s_tx_active` 时丢弃
+  并立即 ack TTS 分片（避免喇叭盖住用户说话 / 6 s 无人声窗口白耗）。
+- bridge `npm test` 本轮复跑全绿（fake-device 6/6、voice-session 3/3）；真实语音复测仍可由用户继续。
+
+### 37.5 验证
+
+| 项目 | 方法 | 结果 |
+|---|---|---|
+| 固件构建 | `idf.bat -DDSH_WEB_PROVISION=OFF build` | 0 error / 0 warning；**`0x2a3a30`**，app 分区 `0x300000`，剩 **`0x5c5d0`（12%）** → 不需要砍配网；热点配网仍默认 OFF（`DSH_WEB_PROVISION=OFF`，USB 串口/TF 卡配网保留） |
+| PC 模拟器 | `pc-sim/build.ps1`；`--clock --frames 8 --shot docs/clock-sleep.png` | 截图确认深色底 + 80 px `HH:MM` + `2026年12月18日 周五` + 底部提示；层级盖住宠物/状态栏 |
+| bridge | `npm test`（含本轮 ws.mjs 周期校时/旧 TTS 打断测试） | 6/6 + 3/3 通过 |
+| 时钟显示 + 定时退出 | 17:07:00 `sleep timer=10`；17:07:11 `退出时钟待机：验收定时器`；重启 | 17:07:13 `HAL 就绪…时间=已校准`（RTC 从 NOINIT 恢复，未等 bridge），17:07:16 bridge `welcome.time` 再校准；`sleepinfo`：`clockWake=验收定时器, clockWakeCount=1, timeValid=1` |
+| BOOT 唤醒 | 17:07:41 入时钟待机；用户按 BOOT；18:37:56 日志 `退出时钟待机：BOOT 按键` | 重启后 `上次时钟待机由「BOOT 按键」唤醒（累计退出 2 次）`，`时间=已校准`，bridge 18:38:00 重连成功 |
+| 触摸唤醒 | 修复前：用户看到时钟但触摸无反应（INT 是瞬时脉冲，轮询漏）；改 FT6336 `G_MODE` + I2C 轮询后：18:41:34 入待机，用户轻点，18:47:18 `退出时钟待机：触摸屏幕` | 重启 `上次时钟待机由「触摸屏幕」唤醒（累计退出 3 次）`，`时间=已校准`，18:47:23 bridge 重连并校时；用户确认“触摸已唤醒” |
+| 电池 + light sleep | 18:57:55 入时钟待机（USB 在线）；用户拔掉 USB、等数秒后触摸屏幕 | bridge 10:57:55Z 断开 → 11:02:40Z（本地 19:02:40）重新连接并握手；USB 未插时设备已重启回宠物界面/联网；用户确认“拔 USB 后触摸已唤醒”；随后插回 USB 充电 |
+| 自动入时钟待机 | 23:13:00 日志 `进入时钟待机（息屏超时）`（`sleepafter=90` 验收后曾改回 900；持久值已恢复） | 自动路径与串口路径共用 `clock_sleep_enter()`；bridge 记录设备断开，用户看到时钟界面 |
+| 周期校时 | 连接保持时 bridge 每 5 分钟发 `time` | 19:10:04.161 bridge 日志 `周期校时已下发 {"session":"1b064a2c","time":1797678604160}`；19:10:04.251 设备串口 `hal: 时间已校准（RTC 保持）：unix_ms=1797678604160`；周期=300000 ms 验证通过 |
+
+### 37.6 使用与限制
+
+- **USB 接电脑时不进 light sleep**：这是按用户要求「USB 不纳入深睡」保留串口调试；WiFi/LED/TF/音频仍然全关。拔掉 USB（纯电池）后自动进入 light sleep，每 200 ms 醒一次读触摸，整分刷新时钟；BOOT/触摸 INT 仍可立即唤醒。
+- **不是 μA 级深睡**：为保留屏幕时钟，LCD 与背光（12%）持续供电，CPU 在电池供电时 light sleep（USB 调试时保持运行）。真正的 `esp_deep_sleep_start()` 仅剩低电关机（无唤醒源，按复位键恢复）。
+- 时钟只显示 `HH:MM` + 日期/星期（不显示秒）；背光固定 12%（宏 `CLOCK_SLEEP_BRIGHT_PERCENT`）。
+- 时间依赖 RTC 慢时钟维持：电池/供电掉电后基准丢失，需等 bridge 连接重新校时；桥不可达且从未校准时显示 `--:--` / `等待同步时间`；未校时不显示 1970。
+- 触摸待机模式下写 `G_MODE=0x00`，退出后 `bsp_touch_init()` 硬件复位恢复默认；若更换触摸芯片/引脚需重新确认 0xA4 语义。BOOT 唤醒必须等按键松开才重启，长按不会触发下载模式。
+- 旧 `power/deep_sleep` 的 EXT1 触摸定时验收入口已删除；`sleepinfo` 的 `wake/count/boot` 仅描述真 deep sleep，时钟待机请看 `clockWake/clockWakeCount`。

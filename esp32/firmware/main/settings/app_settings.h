@@ -35,7 +35,7 @@ typedef struct app_settings {
     uint8_t wifi_ps;     /**< WiFi 省电（1 = WIFI_PS_MIN_MODEM，0 = NONE） */
     uint16_t batt_div;   /**< 电池分压比分母（NUM=1000：2000 = 2.00:1，本板实测） */
     uint8_t idle_anim;   /**< 待机小动作（随机播放资源包里的彩蛋动画）：1=开 0=关（默认开） */
-    uint16_t sleep_after_s; /**< 息屏后多久进深度睡眠（秒；0 = 永不自动深睡；默认 900） */
+    uint16_t sleep_after_s; /**< 息屏后多久进时钟待机（原深度睡眠档位；秒；0 = 关；默认 900） */
     uint8_t show_fps;    /**< 舞台 FPS 显示开关（默认关） */
 } app_settings_t;
 
@@ -63,7 +63,7 @@ bool app_settings_set_idle_anim(bool on);
 bool app_settings_set_sleep_after(int seconds);
 bool app_settings_set_show_fps(bool on);
 
-/** 深度睡眠档位表（供设置页轮换）：0 = 关，其余为分钟数。 */
+/** 深度睡眠（时钟待机）档位表（供设置页轮换）：0 = 关，其余为秒数。 */
 int app_settings_sleep_step_count(void);
 int app_settings_sleep_step(int index); /**< 返回秒数（0 = 关） */
 

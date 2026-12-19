@@ -38,6 +38,7 @@
 #include "idle_anim.h"
 #include "power/power_mgr.h"
 #include "power/deep_sleep.h"
+#include "power/clock_sleep.h"
 #include "assets/local_play.h"
 #include "pet_menu.h"
 #include "app_debug.h"
@@ -103,13 +104,14 @@ static bool boot_key_held(void) {
 #define VOICE_AUTO_MAX_MS 12000
 #define VOICE_AUTO_SILENCE_MS 800  /**< 说完后静音这么久收尾 */
 #define VOICE_AUTO_NO_SPEECH_MS 6000 /**< 唤醒后最多等这么久开口（用户可停顿 2~3 s） */
-#define VOICE_AUTO_SPEECH_PEAK 20 /**< 峰值阈值（实测正常说话 30~150，环境底噪 4~8；留足小声余量） */
+#define VOICE_AUTO_SPEECH_PEAK 10 /**< 峰值阈值（‰）：底噪实测 4~8、正常说话 30~150，原来 20 对小声偏高，降到 10 */
+#define VOICE_AUTO_PROMPT_GUARD_MS 250 /**< 唤醒提示音（release 108 ms + 房间混响/任务延迟）窗口不参与 VAD */
 #define VOICE_AUTO_MIN_MS 600      /**< 短于这个就当成噪声，不送 ASR */
-/** 唤醒自动录音的预录：听到人声前先留最近 200 ms，确认人声后连同预录一起上送。
- *  这样既不会把提示音/环境噪声推给 bridge，也不会丢掉第一个字；200 ms 正好覆盖
- *  VAD 的 200 ms 判定窗（语音起始的每一帧都在预录里）。上行环已改放 PSRAM 128 KB，
- *  一次补发 6.4 KB 留有很大余量。 */
-#define VOICE_PREROLL_CHUNKS 10
+/** 唤醒自动录音的预录：听到人声前先留最近 500 ms，确认人声后连同预录一起上送。
+ *  除了覆盖 VAD 200 ms 判定窗，还要盖住 250 ms 的提示音保护窗，这样用户一唤醒
+ *  就开口、提示音还没播完时说的第一个字也不会丢。预录在 PSRAM（25×320 采样=16 KB），
+ *  上行环 128 KB 一次补发留有很大余量。 */
+#define VOICE_PREROLL_CHUNKS 25
 
 static volatile bool s_rec_active; /**< 录音进行中（LVGL 任务读，用来画进度） */
 static volatile bool s_rec_auto;
@@ -542,6 +544,7 @@ static void on_ptt_press(void *user) {
     s_rec_active = true;
     /* 新一句开始：上一句迟到的识别结果作废（见 net_link_audio_begin 注释）。 */
     net_link_audio_begin();
+    audio_out_stream_reset(); /* 按住说话同样先打断正在播的 TTS */
     bubble_show("我在听…松开结束", BUBBLE_SRC_LOCAL);
     ui_set_mood(UI_MOOD_THINKING);
     /* 让唤醒监听先停下：两边不能同时读同一个 I2S DMA。voice_task 开录前还会
@@ -572,6 +575,10 @@ static void voice_start_auto(void) {
     s_rec_active = true;
     /* 新一句开始：上一句迟到的识别结果作废。 */
     net_link_audio_begin();
+    /* 开始录音先停掉正在播的 TTS（bridge 收到 asr_begin 也会取消朗读）：
+     * 不打断的话喇叭声会盖住提示音和用户的话，自动录音的 6 s 无人声窗口
+     * 也会在 TTS 播放期间白白流逝（实测播 13.5 s 回答时喊唤醒，6 s 后放弃）。 */
+    audio_out_stream_reset();
     xTaskNotifyGive(s_voice_task);
 }
 
@@ -598,8 +605,9 @@ static void handle_wake_event(int32_t cmd, int32_t prob) {
     if (ui_stage_confirm_visible()) {
         ui_stage_hide_confirm(); /* 新说的一句覆盖还没确认的旧结果 */
     }
-    ESP_LOGI(TAG, "[wake] 唤醒命中（cmd=%d prob=%d.%03d）：提示音 + 自动录音", (int)cmd,
-             (int)prob / 1000, (int)prob % 1000);
+    ESP_LOGI(TAG, "[wake] 唤醒命中（cmd=%d prob=%d.%03d）：提示音 + 自动录音%s", (int)cmd,
+             (int)prob / 1000, (int)prob % 1000,
+             audio_out_stream_busy() ? "（打断正在播放的 TTS）" : "");
     dsh_hal_audio_play(DSH_HAL_SOUND_RELEASE);
     bubble_show("我在听…说完停一下", BUBBLE_SRC_LOCAL);
     ui_set_mood(UI_MOOD_THINKING);
@@ -888,6 +896,18 @@ static void voice_task(void *arg) {
         uint32_t speech_ms = 0;  /* 自动模式：连续超过阈值的语音累计（防提示音误触发） */
         bool heard = false;      /* 自动模式：是否听到过人声 */
         int peak_max = 0;        /* 本次录音最大电平（诊断用） */
+        uint32_t peak_at_ms = 0; /* 峰值出现的时刻（诊断用） */
+        uint32_t loud_frames = 0; /* 高于阈值的帧数（诊断用） */
+        uint32_t loud_run_ms = 0; /* 当前连续高于阈值的时长 */
+        uint32_t loud_run_max = 0;/* 最长连续高于阈值（查音频是否被切成碎片） */
+        uint32_t loud_first_ms = 0;
+        uint32_t loud_last_ms = 0;
+        uint32_t guard_peak_max = 0; /* 提示音保护窗里的最大电平（诊断用） */
+        uint32_t frames_ge8 = 0;     /* 阈值分布（诊断用，只统计保护窗之后） */
+        uint32_t frames_ge12 = 0;
+        uint32_t frames_ge16 = 0;
+        uint32_t frames_ge20 = 0;
+        uint32_t frames_ge30 = 0;
         size_t pre_head = 0;
         size_t pre_count = 0;
         const uint32_t max_ms = auto_mode ? VOICE_AUTO_MAX_MS : VOICE_MAX_MS;
@@ -914,9 +934,6 @@ static void voice_task(void *arg) {
             if (s_rec_level > 1000) {
                 s_rec_level = 1000;
             }
-            if (s_rec_level > peak_max) {
-                peak_max = s_rec_level;
-            }
             const bool was_heard = heard;
             /* 自动模式还没听到人声：先放进本地预录环，不往 bridge 送。 */
             if (auto_mode && !was_heard && pre_roll != NULL) {
@@ -930,31 +947,61 @@ static void voice_task(void *arg) {
                 pre_count++;
             }
             const uint32_t frame_ms = (uint32_t)((got * 1000) / 16000);
+            const uint32_t frame_start_ms = s_rec_ms;
             s_rec_ms += frame_ms;
+            const bool vad_guard = auto_mode && frame_start_ms < VOICE_AUTO_PROMPT_GUARD_MS;
+            if (s_rec_level > peak_max) {
+                peak_max = s_rec_level;
+                peak_at_ms = s_rec_ms;
+            }
+            if (vad_guard) {
+                if (s_rec_level > guard_peak_max) {
+                    guard_peak_max = s_rec_level;
+                }
+            } else if (auto_mode) {
+                if (s_rec_level >= 8) frames_ge8++;
+                if (s_rec_level >= 12) frames_ge12++;
+                if (s_rec_level >= 16) frames_ge16++;
+                if (s_rec_level >= 20) frames_ge20++;
+                if (s_rec_level >= 30) frames_ge30++;
+                if (s_rec_level >= VOICE_AUTO_SPEECH_PEAK) {
+                    loud_frames++;
+                    loud_run_ms += frame_ms;
+                    if (loud_run_ms > loud_run_max) {
+                        loud_run_max = loud_run_ms;
+                    }
+                    if (loud_first_ms == 0) {
+                        loud_first_ms = s_rec_ms;
+                    }
+                    loud_last_ms = s_rec_ms;
+                } else {
+                    loud_run_ms = 0;
+                }
+            }
             /* 唤醒自动录音：听不到人声就早点放弃；听到后静音 800 ms 收尾。 */
             if (auto_mode) {
-                if (s_rec_level >= VOICE_AUTO_SPEECH_PEAK) {
-                    if (!heard) {
-                        /* 提示音（约 150 ms）也会被麦克风收到：要求连续 200 ms
-                         * 超过阈值才算"人开始说话"，避免"叮"一声就把录音收掉。 */
-                        speech_ms += frame_ms;
-                        if (speech_ms >= 200) {
-                            heard = true;
+                if (!vad_guard) {
+                    if (s_rec_level >= VOICE_AUTO_SPEECH_PEAK) {
+                        if (!heard) {
+                            speech_ms += frame_ms;
+                            if (speech_ms >= 200) {
+                                heard = true;
+                                silence_ms = 0;
+                            }
+                        } else {
                             silence_ms = 0;
                         }
+                    } else if (heard) {
+                        silence_ms += frame_ms;
+                        if (silence_ms >= VOICE_AUTO_SILENCE_MS) {
+                            ESP_LOGI(TAG, "[voice] 静音 %u ms，自动收尾", (unsigned)silence_ms);
+                            break;
+                        }
                     } else {
-                        silence_ms = 0;
+                        /* 没超过阈值时按同等时长衰减：稀疏噪声不会越积越多；说话中间的
+                         * 正常换气不会被当成"没人说"。提示音窗口已经由 vad_guard 整段跳过。 */
+                        speech_ms = (speech_ms > frame_ms) ? (speech_ms - frame_ms) : 0;
                     }
-                } else if (heard) {
-                    silence_ms += frame_ms;
-                    if (silence_ms >= VOICE_AUTO_SILENCE_MS) {
-                        ESP_LOGI(TAG, "[voice] 静音 %u ms，自动收尾", (unsigned)silence_ms);
-                        break;
-                    }
-                } else {
-                    /* 没超过阈值时按同等时长衰减：提示音（150 ms）不会独自凑满 200 ms，
-                     * 稀疏噪声也不会越积越多；说话中间的正常换气不会被当成"没人说"。 */
-                    speech_ms = (speech_ms > frame_ms) ? (speech_ms - frame_ms) : 0;
                 }
                 if (s_rec_ms >= VOICE_AUTO_MAX_MS) {
                     ESP_LOGI(TAG, "[voice] 到达自动录音上限 %d ms，收尾", VOICE_AUTO_MAX_MS);
@@ -995,6 +1042,19 @@ static void voice_task(void *arg) {
         const uint32_t rec_ms = s_rec_ms;
         ESP_LOGI(TAG, "[voice] 录音结束：%u ms，上送 %.1f KB，峰值电平 %d（%s）", (unsigned)rec_ms,
                  (double)(rec_ms * 32) / 1000.0, peak_max, use_wake ? "共享环" : "自开 RX");
+        if (auto_mode) {
+            /* 排查"说话了却没听到"：看高于阈值的帧数、最长连续时长、首末时刻与峰值位置。
+             * 峰值 154 但最长连续 <200 ms 说明声音被切碎/只是瞬时噪声；首末都在末尾
+             * 说明说话时间不在录音窗口内。 */
+            ESP_LOGI(TAG,
+                     "[voice] VAD：阈值 %d‰；提示音窗 %u ms 峰值 %u；≥阈值帧 %u（最长连续 %u ms）；"
+                     "首/末 %u/%u ms；峰值 %d @ %u ms；≥8/12/16/20/30 帧 %u/%u/%u/%u/%u",
+                     VOICE_AUTO_SPEECH_PEAK, (unsigned)VOICE_AUTO_PROMPT_GUARD_MS,
+                     (unsigned)guard_peak_max, (unsigned)loud_frames, (unsigned)loud_run_max,
+                     (unsigned)loud_first_ms, (unsigned)loud_last_ms, peak_max,
+                     (unsigned)peak_at_ms, (unsigned)frames_ge8, (unsigned)frames_ge12,
+                     (unsigned)frames_ge16, (unsigned)frames_ge20, (unsigned)frames_ge30);
+        }
         if (auto_mode && rec_ms < VOICE_AUTO_MIN_MS) {
             ESP_LOGW(TAG, "[voice] 自动录音太短（%u ms），不送 ASR", (unsigned)rec_ms);
             net_link_audio_abort();
@@ -1610,31 +1670,17 @@ void app_debug_ui_status(int32_t *ring, int *fps, int *bat_percent, bool *bat_va
 }
 
 /*────────────────────────────────────────────────────────────────────────────
- * 第 32 批 · 深度睡眠（电池供电下的长待机）
+ * 第 32 批起 · 深度睡眠档位；第 37 批改成「低功耗时钟待机」
  *
- * 为什么需要：息屏只关背光，CPU/WiFi/唤醒词仍在跑（实测几十 mA），电池撑不过一天。
- * deep sleep 电流 μA 级，代价是"唤醒=整机重启"（约 2 s，WiFi 重连）且唤醒词不可用，
- * 所以只在**息屏满 N 分钟 + 电池读数有效**时进入；默认 15 分钟，设置页可关。
- *
- * 为什么不用 BOOT(GPIO0) 当唤醒键：按住 GPIO0 上电会进下载模式，误触的代价太大；
- * 触摸 INT(GPIO17) 由 FT6336G 常供，低电平唤醒最自然。唤醒方式：**摸一下屏幕**。
+ * 旧实现（真 deep sleep）会把屏幕全灭、唤醒=整机重启，待机时没有时钟可看。现在
+ * 息屏满 N 分钟（默认 15 分钟，设置页可关）且电池有效时进入时钟待机：
+ *   - 关闭 WiFi 射频 / 状态灯 / TF 卡 / 音频 / 唤醒词；
+ *   - 屏幕只保留大字时钟（12% 背光），其余时间 CPU 走 light sleep；
+ *   - 触摸 INT(GPIO17) 或 BOOT(GPIO0) 低电平唤醒 → 重启回正常模式；BOOT 松开后才重启，
+ *     避免拉低 GPIO0 复位进下载模式；整点用 RTC 定时器醒一下刷新分钟。
+ * 真 deep sleep（无唤醒源）只保留给低电安全关机 `power_off_graceful()`。
  *──────────────────────────────────────────────────────────────────────────*/
 static uint32_t s_screen_off_since_ms;
-
-/** 真正进深睡：先落盘/停播放/卸卡，再交给 deep_sleep 模块（不返回）。 */
-static void deep_sleep_now(const char *why)
-{
-    ESP_LOGW(TAG, "[sleep] %s → 进入深度睡眠（摸屏幕唤醒）", why);
-    app_settings_save();
-    audio_out_stream_reset();
-    local_play_stop_wait(400);
-    (void)local_assets_reload(); /* 释放 TF 卡上可能开着的 FILE* */
-    sd_card_unmount();           /* 卸载 FATFS，避免深睡后文件系统脏 */
-    bsp_display_set_brightness(0);
-    led_status_set_level(LED_LEVEL_OFF);
-    dsh_hal_led_set(0, 0, 0);
-    deep_sleep_enter(why);
-}
 
 static void deep_sleep_tick(void)
 {
@@ -1644,8 +1690,7 @@ static void deep_sleep_tick(void)
     }
     int test_timer_s = 0;
     if (app_debug_take_deep_sleep(&test_timer_s)) {
-        deep_sleep_set_test_timer((uint32_t)test_timer_s);
-        deep_sleep_now("串口调试请求");
+        clock_sleep_enter("串口调试请求", (uint32_t)test_timer_s);
     }
     const app_settings_t *cfg = app_settings_get();
     if (cfg->sleep_after_s == 0U) {
@@ -1675,7 +1720,7 @@ static void deep_sleep_tick(void)
         return;
     }
     if ((uint32_t)(now - s_screen_off_since_ms) >= (uint32_t)cfg->sleep_after_s * 1000U) {
-        deep_sleep_now("息屏超时");
+        clock_sleep_enter("息屏超时", 0);
     }
 }
 
@@ -2087,6 +2132,13 @@ void app_main(void) {
      * 起来后用它决定要不要打招呼。 */
     const deep_sleep_wake_t wake_why = deep_sleep_wake_cause();
     ESP_LOGW(TAG, "深睡唤醒原因：%s", deep_sleep_wake_name(wake_why));
+    {
+        const clock_sleep_wake_t clock_why = clock_sleep_last_wake();
+        if (clock_why != CLOCK_SLEEP_WAKE_NONE) {
+            ESP_LOGW(TAG, "上次时钟待机由「%s」唤醒（累计退出 %u 次）",
+                     clock_sleep_wake_name(clock_why), (unsigned)clock_sleep_wake_count());
+        }
+    }
 
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {

@@ -75,6 +75,16 @@ esp_err_t bsp_touch_read_raw(bsp_touch_raw_t *out);
 bool bsp_touch_irq_active(void);
 
 /**
+ * @brief 设置 FT6336G 的中断模式（寄存器 0xA4 G_MODE）。
+ *
+ * @param polling true = 0x00 中断轮询模式（有触摸时 INT 保持低，直到主机读走）；
+ *                false = 0x01 中断触发模式（默认，仅在触摸沿产生短脉冲）。
+ *
+ * 时钟待机用轮询模式让低电平唤醒可靠；退出待机走重启，bsp_touch_init 会硬件复位恢复。
+ */
+esp_err_t bsp_touch_set_irq_polling(bool polling);
+
+/**
  * @brief 设置 raw → 屏幕 的变换方式；不设则用 `BSP_TOUCH_DEFAULT_TRANSFORM`。
  *
  * @param mode 变换方式；越界时忽略并返回 ESP_ERR_INVALID_ARG。

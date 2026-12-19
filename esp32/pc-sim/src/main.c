@@ -18,6 +18,7 @@
 #include "sim_display.h"
 #include "ui/ui_app.h"
 #include "ui/ui_bubble.h" /* --page-hold / --page-per-char：分页停留时长自检 */
+#include "ui/ui_clock.h"  /* --clock：时钟待机预览 */
 #include "ui/fonts/dsh_pet_fonts.h"
 #include "ui/ui_settings.h"
 #include "ui/ui_stage.h" /* M5：--confirm 预览确认条 */
@@ -35,6 +36,7 @@ typedef struct sim_options {
     int scale;             /**< --scale：窗口放大倍数 */
     bool open_dock;        /**< --dock：截图前打开 Dock */
     bool open_settings;    /**< --settings：截图前打开板载设置页（验证 M7 布局） */
+    bool clock_mode;       /**< --clock：显示时钟待机界面（验证深睡时钟排版） */
     bool menu_settings;    /**< --menu-tap：让 MENU 按钮打开设置页（验证 按钮→设置 接线），配合 --tap 292,220 */
     bool demo_swipe;       /**< --demo-swipe：注入一次「从底部上滑」合成事件 */
     bool ptt_pressed;      /**< --ptt：启动时把「按住说话」置为按下态（视觉验证） */
@@ -111,7 +113,8 @@ static void print_usage(const char *argv0)
            "  --shot <path>        write a .png / .ppm of the panel and exit\n"
            "  --frames N           frames to render before capture (default 90, ~16ms each)\n"
            "  --dock               open the Dock before capturing\n"
-    "  --settings           open the on-board settings page before capturing\n"
+           "  --settings           open the on-board settings page before capturing\n"
+           "  --clock              show the clock standby overlay (deep-sleep clock preview)\n"
     "  --menu-tap           let the MENU button open the settings page (pair with --tap 292,220)\n"
            "  --bubble <text>      initial speech-bubble line (UTF-8; long text is auto-wrapped/paged)\n"
            "  --bubble-clear <n>   clear the bubble at frame N (verifies the empty-bubble frame is hidden)\n"
@@ -207,6 +210,8 @@ static int parse_args(int argc, char **argv, sim_options_t *opt)
             opt->open_dock = true;
         } else if (strcmp(arg, "--settings") == 0) {
             opt->open_settings = true;
+        } else if (strcmp(arg, "--clock") == 0) {
+            opt->clock_mode = true;
         } else if (strcmp(arg, "--menu-tap") == 0) {
             opt->menu_settings = true;
         } else if (strcmp(arg, "--tap") == 0 && i + 1 < argc) {
@@ -967,6 +972,9 @@ int main(int argc, char **argv)
     /* 分页停留时长：命令行优先，缺省与固件一致（12 s 上限、190 ms/字 = 实测语速）。
      * 必须在第一次 ui_set_bubble_text() 之前设好 —— page_begin() 里就按它算本页时长。 */
     ui_bubble_set_page_timing(opt.page_hold_ms, opt.page_per_char_ms);
+    if (opt.clock_mode) {
+        ui_clock_show();
+    }
 
     s_demo_mood = opt.mood;
     ui_set_mood(opt.mood);

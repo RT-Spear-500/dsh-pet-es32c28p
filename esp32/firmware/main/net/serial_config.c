@@ -38,8 +38,10 @@
 #include "settings/app_settings.h"
 #include "storage/sd_card.h"
 #include "hal/hal.h"
+#include "hal/hal_esp32.h"
 #include "net/net_link.h"
 #include "power/deep_sleep.h"
+#include "power/clock_sleep.h"
 #include "power/power_mgr.h"
 #include "pet_menu.h"
 #include "app_debug.h"
@@ -553,16 +555,19 @@ static bool handle_line(char *line)
             return false;
         }
         if (strcmp(cmd->valuestring, "sleepinfo") == 0) {
-            /* 深睡诊断：本次启动的唤醒原因 + RTC 里累计的深睡唤醒次数。
-             * 深睡后 USB CDC 会重新枚举，抓不到开机日志时用这条确认"确实是被触摸/定时器叫醒的"。 */
+            /* 时钟待机诊断：上次退出时钟待机的原因 + 累计次数 + 当前时间是否已校准。 */
             const deep_sleep_wake_t why = deep_sleep_wake_cause();
-            char line[160];
+            const clock_sleep_wake_t cwk = clock_sleep_last_wake();
+            char line[256];
             snprintf(line, sizeof(line),
-                     "PROV:SLEEPINFO {\"wake\":\"%s\",\"count\":%u,\"boot\":%u,\"reset\":%d,"
-                     "\"sleepAfter\":%d,\"screenOff\":%d}",
+                     "PROV:SLEEPINFO {\"mode\":\"clock\",\"wake\":\"%s\",\"count\":%u,\"boot\":%u,"
+                     "\"reset\":%d,\"clockWake\":\"%s\",\"clockWakeCount\":%u,"
+                     "\"timeValid\":%d,\"sleepAfter\":%d,\"screenOff\":%d}",
                      deep_sleep_wake_name(why), (unsigned)deep_sleep_wake_count(),
                      (unsigned)deep_sleep_boot_seq(),
-                     (int)esp_reset_reason(), (int)app_settings_get()->sleep_after_s,
+                     (int)esp_reset_reason(), clock_sleep_wake_name(cwk),
+                     (unsigned)clock_sleep_wake_count(), dsh_hal_esp32_time_valid() ? 1 : 0,
+                     (int)app_settings_get()->sleep_after_s,
                      power_mgr_screen_off() ? 1 : 0);
             cJSON_Delete(root);
             reply(line);

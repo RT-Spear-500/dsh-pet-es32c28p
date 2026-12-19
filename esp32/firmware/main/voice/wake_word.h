@@ -41,6 +41,9 @@ void wake_word_park_wait(uint32_t timeout_ms);
 /** 恢复监听（录音结束/处理完唤醒事件后调用）。 */
 void wake_word_resume(void);
 
+/** 时钟待机：永久停止监听并关闭麦克风 RX（退出待机走重启，不需要恢复）。 */
+void wake_word_shutdown(void);
+
 /**
  * 取一条唤醒事件。
  *

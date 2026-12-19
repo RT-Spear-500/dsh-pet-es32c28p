@@ -43,8 +43,10 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
   - 设备可用 `pageHoldMs + pageHoldPerCharMs × 字数` 估算一页应停留多久；两个字段名是跨端契约，不要改名；
   - 旧固件忽略该对象即可（§3 的前向兼容）。
 - 心跳：设备每 **5 秒**发 `ping`；bridge 连续 **15 秒**收不到任何消息即判死并关闭。设备侧同样在 15 秒无下行时主动重连（用于发现半开连接）。
-- `welcome.time` 是 PC 侧墙钟（Unix epoch 毫秒）。设备没有 RTC/NTP，靠它在每次握手时校准一次，
-  之后用 `esp_timer` 走时；没有该字段的旧 bridge 直接跳过（UI 继续显示 `--:--`，不会显示 1970）。
+- `welcome.time` 是 PC 侧墙钟（Unix epoch 毫秒）。设备没有 NTP，靠它在每次握手时校准一次；
+  墙钟基准存 RTC 慢速内存（`RTC_NOINIT` + `esp_rtc_get_time_us`），深度睡眠/软件重启后仍能保留，
+  bridge 连接后再次以 `welcome.time` 校准。桥接每 5 分钟还会主动发一条 `time`（见 §5）压住 RTC 慢时钟漂移；
+  没有该字段的旧 bridge 直接跳过（UI 继续显示 `--:--`，不会显示 1970）。
 
 ---
 
@@ -83,6 +85,7 @@ ws://<PC 的 WLAN IP>:8790/?t=<token>
 | t | 字段 | 说明 |
 |---|---|---|
 | `welcome` | `srv`, `tick`, `maxfps`, `ui`, `time`, `state` | §2。`ui: {pageHoldMs, pageHoldPerCharMs}` 是设备端 UI 节奏（钳制后的值，见 §2）；`time` 是 PC 墙钟 Unix ms，用于校准设备时钟（可选，见 §2） |
+| `time` | `time` | PC 墙钟 Unix ms。连接期间每 5 分钟一条（`TIME_SYNC_INTERVAL_MS`）；设备收到后重定 RTC 墙钟基准，与 `welcome.time` 行为相同。旧固件忽略未知 `t`，兼容 |
 | `pong` | `ts` | 心跳回应 |
 | `state` | `state` | 完整状态快照（结构见 §7）。**变化即推，不限频率**，设备自行丢弃过期的 |
 | `anim` | `name`, `fps`, `loop`(bool), `source` | 指示设备播某个动画。`source:"local"` = 本地已有帧，直接从 TF 卡播；`source:"stream"` = bridge 随后会推帧 |

@@ -36,6 +36,8 @@ export const HELLO_TIMEOUT_MS = 2000;
 /** 判死时间：15 秒收不到任何消息（protocol.md §2）。 */
 export const DEAD_AFTER_MS = 15_000;
 /** 15s 超时在设备侧是"半开连接"检测，因此 bridge 15s 也应主动断开。 */
+/** 连接期间周期校时（ms）：设备主时钟是 RTC 慢时钟，靠它压住长时间漂移。 */
+export const TIME_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 
 /** 上行单条 WS 消息上限：设备分片不可能这么大，超了说明对面有问题。 */
 const MAX_PAYLOAD_BYTES = 64 * 1024;
@@ -145,6 +147,8 @@ export function createBridgeWsServer(opts) {
       ws,
       connectedAt: Date.now(),
       lastRecvAt: Date.now(),
+      /** 最近一次校时（welcome.time 或周期 time）；连接后每 5 分钟补发一条。 */
+      lastTimeSyncAt: Date.now(),
       helloDone: false,
       device: null,
       /** hello.caps 转成 Set，供 `anim:<名字>` 本地动画判定。 */
@@ -172,6 +176,8 @@ export function createBridgeWsServer(opts) {
       /** 朗读队列：合成与播放并行，连续台词之间不留"等 ffmpeg"的空档。 */
       speechQueue: [],
       speechRunning: false,
+      /** 朗读代次：设备开始录音时 +1，让"正在合成、还没入队"的旧台词过期丢弃。 */
+      speechEpoch: 0,
       /** TTS 连续失败次数（>=3 后本会话关闭自动朗读）。 */
       ttsFailures: 0,
       ttsDisabled: false,
@@ -302,6 +308,7 @@ export function createBridgeWsServer(opts) {
   /** 发 welcome（`state` 是完整快照，protocol.md §2）。 */
   function sendWelcome(session, projection = getProjection()) {
     const ui = config.ui ?? {};
+    session.lastTimeSyncAt = Date.now();
     session.sendJson({
       t: 'welcome',
       srv: SRV_VERSION,
@@ -366,6 +373,7 @@ export function createBridgeWsServer(opts) {
   function handleAudioChunk(session, payload) {
     if (payload.length <= 1) return;
     if (!session.recorder) {
+      cancelSpeech(session, '录音分片');
       session.recorder = audio.createRecorder();
       /* 新一句的第一个分片 = 上一条 asr_text 已经过期：哪怕它还在路上，
        * 也按 asrLatest=0 在回来时丢掉，避免"显示上一次识别内容"。 */
@@ -375,6 +383,26 @@ export function createBridgeWsServer(opts) {
     const result = session.recorder.append(payload.subarray(1));
     if (!result.accepted) {
       session.sendJson({ t: 'error', code: 'recording_full', msg: '录音太长，已截断' });
+    }
+  }
+
+  /**
+   * 设备开始录音时打断朗读：停掉当前播放、清空排队、让正在合成的旧台词过期。
+   *
+   * 不做这件事时，TTS 会一直盖着用户说话（实测设备在播 13.5 s 回答时喊唤醒，
+   * 6 s 无人声窗口在 TTS 播放期间就耗完了）。已经发给设备的分片不用等 ack：
+   * 设备的录音态会直接把收到的 TTS 分片丢弃并立刻 audio_ack。
+   *
+   * @param {object} session
+   * @param {string} reason - 日志里的打断来源。
+   */
+  function cancelSpeech(session, reason) {
+    const queued = session.speechQueue.length;
+    session.speechQueue.length = 0;
+    session.speechEpoch += 1;
+    if (session.playback) {
+      log.info('打断朗读', { session: session.id, reason, queued });
+      session.playback.finish('cancelled');
     }
   }
 
@@ -391,6 +419,9 @@ export function createBridgeWsServer(opts) {
       log.warn('过期的 asr_begin，忽略', { session: session.id, utt, latest: session.asrLatest });
       return;
     }
+    /* 录音一开始就停掉正在播的 TTS：不打断的话提示音/用户的话都被喇叭盖住，
+     * 自动录音的 6 s 无人声窗口也会在 TTS 播放期间白白流逝。 */
+    cancelSpeech(session, 'asr_begin');
     session.asrLatest = utt ?? 0;
     session.recorder = audio.createRecorder();
     log.info('开始录音会话', { session: session.id, utt: utt ?? '—' });
@@ -1124,10 +1155,18 @@ export function createBridgeWsServer(opts) {
     if (session.ttsDisabled) return;
     const say = typeof text === 'string' ? text.trim() : '';
     if (say === '') return;
+    /* 设备正在录音：这句朗读跳过（气泡文字照常显示），别在用户说话时开喇叭。 */
+    if (session.recorder) {
+      log.info('设备录音中，跳过朗读', { session: session.id, source });
+      return;
+    }
+    const epoch = session.speechEpoch;
     void (async () => {
       try {
         const { pcm, durationMs } = await audio.speakToPcm(say);
         if (session.ttsDisabled || session.ws.readyState !== WebSocket.OPEN) return;
+        /* 合成期间设备开始录音/换了新一句：旧台词已经过期，不再入队。 */
+        if (epoch !== session.speechEpoch || session.recorder) return;
         session.speechQueue.push({ pcm, durationMs, source });
         while (session.speechQueue.length > 2) {
           const dropped = session.speechQueue.shift();
@@ -1154,6 +1193,10 @@ export function createBridgeWsServer(opts) {
   /** 队列泵：同一时刻只播一段，播完立刻接下一段（不重新合成）。 */
   function pumpSpeech(session) {
     if (session.speechRunning || session.speechQueue.length === 0) return;
+    if (session.recorder) {
+      session.speechQueue.length = 0;
+      return;
+    }
     const item = session.speechQueue.shift();
     session.speechRunning = true;
     void (async () => {
@@ -1293,6 +1336,13 @@ export function createBridgeWsServer(opts) {
           /* ignore */
         }
         disposeSession(session);
+        continue;
+      }
+      /* 已连接期间周期校时：设备把墙钟基准放 RTC 内存，收到后立刻重定基准。 */
+      if (now - session.lastTimeSyncAt >= TIME_SYNC_INTERVAL_MS) {
+        session.lastTimeSyncAt = now;
+        session.sendJson({ t: 'time', time: now });
+        log.info('周期校时已下发', { session: session.id, time: now });
       }
     }
   }
